@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,33 @@ import (
 )
 
 const maxManifestBytes = aran.MaxManifestBytes
+
+func redactSourceURL(raw string) string {
+	if IsAranURL(raw) {
+		if info, err := ParseAranURL(raw); err == nil {
+			return info.ManifestURL
+		}
+	}
+	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+		if u, err := url.Parse(raw); err == nil {
+			u.User = nil
+			q := u.Query()
+			changed := false
+			for k := range q {
+				switch strings.ToLower(k) {
+				case "key", "pass", "password", "token", "api_key", "kem_private_key":
+					q.Del(k)
+					changed = true
+				}
+			}
+			if changed {
+				u.RawQuery = q.Encode()
+			}
+			return u.String()
+		}
+	}
+	return raw
+}
 
 func readBoundedManifest(r io.Reader) ([]byte, error) {
 	raw, err := io.ReadAll(io.LimitReader(r, int64(maxManifestBytes)+1))
@@ -292,7 +320,7 @@ func inspectManifestWithClient(ctx context.Context, source string, httpClient *h
 	}
 
 	res := &ManifestInspection{
-		Source:       src,
+		Source:       redactSourceURL(src),
 		Method:       m.Method,
 		Size:         m.Size,
 		BlockSize:    m.BlockSize,

@@ -567,9 +567,15 @@ func cmdConfig(args []string) error {
 			patch["cache_dir"] = *cacheDir
 		}
 		if *cacheMem != "" {
+			if _, err := protocol.ParseByteSize(*cacheMem); err != nil {
+				return fmt.Errorf("无效的 --cache-mem %q: %w", *cacheMem, err)
+			}
 			patch["cache_mem_bytes"] = *cacheMem
 		}
 		if *cacheDisk != "" {
+			if _, _, err := protocol.ParseDiskCacheLimit(*cacheDisk); err != nil {
+				return fmt.Errorf("无效的 --cache-disk %q: %w", *cacheDisk, err)
+			}
 			patch["cache_disk_bytes"] = *cacheDisk
 		}
 		if *prefetch >= 0 {

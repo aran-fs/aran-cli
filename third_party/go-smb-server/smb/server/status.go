@@ -7,7 +7,7 @@ import (
 	"io/fs"
 	"os"
 
-	"github.com/sonroyaalmerol/go-smb-server/smb/wire"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/wire"
 )
 
 var errEOF = io.EOF

@@ -211,6 +211,19 @@ func TestCmdKeygenForceAndHelpFlag(t *testing.T) {
 	}
 }
 
+func TestCmdConfigValidationRejectsInvalidCacheLimits(t *testing.T) {
+	if err := cmdConfig([]string{"set", "--cache-disk", "150%"}); err == nil || !strings.Contains(err.Error(), "cache-disk") {
+		t.Fatalf("expected invalid --cache-disk error, got %v", err)
+	}
+	if err := cmdConfig([]string{"set", "--cache-disk", "0%"}); err == nil || !strings.Contains(err.Error(), "cache-disk") {
+		t.Fatalf("expected invalid 0%% --cache-disk error, got %v", err)
+	}
+	if err := cmdConfig([]string{"set", "--cache-mem", "not-a-size"}); err == nil || !strings.Contains(err.Error(), "cache-mem") {
+		t.Fatalf("expected invalid --cache-mem error, got %v", err)
+	}
+}
+
+
 
 func TestStartManagerHTTPNoAuthOptIn(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())

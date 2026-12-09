@@ -9,9 +9,9 @@ import (
 	"testing"
 
 	client "github.com/hirochachacha/go-smb2"
-	"github.com/sonroyaalmerol/go-smb-server/smb/auth"
-	"github.com/sonroyaalmerol/go-smb-server/smb/ntlmssp"
-	"github.com/sonroyaalmerol/go-smb-server/smb/vfs"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/auth"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/ntlmssp"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/vfs"
 )
 
 func startNTLMServer(t *testing.T) (addr string, backend *memBackend, stop func()) {

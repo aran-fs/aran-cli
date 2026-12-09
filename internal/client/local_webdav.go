@@ -980,7 +980,7 @@ func (s *LocalServer) commitFileToVault(ctx context.Context, vault, logical stri
 
 func (s *LocalServer) commitFileToVaultWithOpts(ctx context.Context, vault, logical string, rawMode bool, r io.Reader, opts CommitOptions) error {
 	if rawMode {
-		raw, err := io.ReadAll(r)
+		raw, err := readBoundedManifest(r)
 		if err != nil {
 			return err
 		}
