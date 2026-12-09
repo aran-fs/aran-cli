@@ -1,5 +1,7 @@
 # aran-cli
 
+> Website: **https://aran.ivjn.us** · GitHub: **https://github.com/aran-fs/aran-cli**
+
 Cross-platform CLI & local cache client for **Aran MetaServer** (`aran-client`), distributed as a single self-contained npm package with zero dependencies, zero `postinstall` scripts, and no external `rclone` requirement.
 
 ## Quick Start (`npx`)

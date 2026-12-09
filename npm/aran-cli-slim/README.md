@@ -1,6 +1,8 @@
 # aran-cli-slim
 
-Lightweight (~5 KB) `npx` launcher for **Aran MetaServer** (`aran-client`). Downloads only your current platform's binary on first run from GitHub Releases with SHA-256 verification and caches it locally for instant subsequent launches.
+> Website: **https://aran.ivjn.us** · GitHub: **https://github.com/aran-fs/aran-cli**
+
+Lightweight (~4.5 KB) `npx` launcher for **Aran MetaServer** (`aran-client`). Downloads only your current platform's binary on first run from GitHub Releases with fail-closed SHA-256 verification and caches it locally for instant subsequent launches.
 
 > Need an offline all-in-one package that works purely through npm / npmmirror without GitHub access? Use [`aran-cli`](https://www.npmjs.com/package/aran-cli) instead.
 
