@@ -109,13 +109,13 @@ func printUsage() {
 
 用法:
   aran-client         (默认启动系统托盘常驻；未登录时自动打开 Web 登录页)
-  aran-client tray    [--listen 127.0.0.1:18080] [--auto-mount] [--mount ...] [--raw] [--open] [--no-open]
-  aran-client ui      [--listen 127.0.0.1:18080] [--no-open] [--auth user:pass]
+  aran-client tray    [--listen 127.0.0.1:18080] [--auto-mount] [--mount ...] [--raw] [--open] [--no-open] [--auth user:pass | --no-auth]
+  aran-client ui      [--listen 127.0.0.1:18080] [--no-open] [--auth user:pass | --no-auth]
   aran-client login   --server https://meta.ivjn.us --email you@example.com [--password ...] [--token ms_live_xxx]
   aran-client logout
   aran-client status
   aran-client config  show | pull | set [--vault ...] [--listen ...] [--mode both|decrypted|raw] [--mount ...] [--cache-mem 128MB] [--cache-disk 4GB] [--p2p true|false] [--smb true|false] [--smb-listen 127.0.0.1:14450] [--nfs true|false] [--nfs-listen 127.0.0.1:12049]
-  aran-client serve   [--listen 127.0.0.1:18080] [--vault ...] [--mode both|decrypted|raw] [--auth user:pass]
+  aran-client serve   [--listen 127.0.0.1:18080] [--vault ...] [--mode both|decrypted|raw] [--auth user:pass | --no-auth]
   aran-client mount   [--mount Z:|~/Aran|~/aran] [--driver auto|winfsp|webclient|native|rclone|davfs2|gio] [--raw] [--print-only]
   aran-client unmount [--mount ...]
   aran-client winfsp  status | install [--yes]
@@ -147,6 +147,7 @@ func cmdTray(args []string) error {
 	cacheMem := fs.String("cache-mem", "", "内存缓存上限")
 	cacheDisk := fs.String("cache-disk", "", "磁盘缓存上限")
 	auth := fs.String("auth", "", "可选本地 Basic Auth (user:pass)")
+	noAuth := fs.Bool("no-auth", false, "允许非回环地址无认证监听（仅限可信局域网）")
 	_ = fs.Parse(args)
 
 	prof, _ := client.LoadProfile(*profilePath)
@@ -154,7 +155,7 @@ func cmdTray(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	mgr, httpSrv, boundAddr, err := startManagerHTTP(ctx, prof, *profilePath, *listen, "", "", *cacheDir, *cacheMem, *cacheDisk, *auth)
+	mgr, httpSrv, boundAddr, err := startManagerHTTP(ctx, prof, *profilePath, *listen, "", "", *cacheDir, *cacheMem, *cacheDisk, *auth, *noAuth)
 	if err != nil {
 		return err
 	}
@@ -191,7 +192,7 @@ func isLoopbackListenAddr(addr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func startManagerHTTP(ctx context.Context, prof *client.Profile, profilePath, listen, vault, mode, cacheDir, cacheMem, cacheDisk, auth string) (*client.Manager, *http.Server, string, error) {
+func startManagerHTTP(ctx context.Context, prof *client.Profile, profilePath, listen, vault, mode, cacheDir, cacheMem, cacheDisk, auth string, noAuth bool) (*client.Manager, *http.Server, string, error) {
 	var authUser, authPass string
 	if auth != "" {
 		parts := strings.SplitN(auth, ":", 2)
@@ -209,7 +210,10 @@ func startManagerHTTP(ctx context.Context, prof *client.Profile, profilePath, li
 		addr = "127.0.0.1:18080"
 	}
 	if !isLoopbackListenAddr(addr) && authUser == "" && authPass == "" {
-		return nil, nil, "", fmt.Errorf("拒绝无认证监听非回环地址 %q：请传 --auth user:pass 或绑定 127.0.0.1", addr)
+		if !noAuth {
+			return nil, nil, "", fmt.Errorf("拒绝无认证监听非回环地址 %q：请传 --auth user:pass、--no-auth（仅限可信局域网），或绑定 127.0.0.1", addr)
+		}
+		log.Printf("[aran-client] 警告: 已启用 --no-auth 在 %s 无认证监听，请确保仅在可信局域网内访问", addr)
 	}
 
 	ln, err := net.Listen("tcp", addr)
@@ -249,6 +253,7 @@ func cmdUI(args []string) error {
 	cacheMem := fs.String("cache-mem", "", "内存缓存上限")
 	cacheDisk := fs.String("cache-disk", "", "磁盘缓存上限")
 	auth := fs.String("auth", "", "可选本地 Basic Auth (user:pass)")
+	noAuth := fs.Bool("no-auth", false, "允许非回环地址无认证监听（仅限可信局域网）")
 	_ = fs.Parse(args)
 
 	// Profile is optional in `ui` mode: user can log in directly in the browser!
@@ -257,7 +262,7 @@ func cmdUI(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	mgr, httpSrv, boundAddr, err := startManagerHTTP(ctx, prof, *profilePath, *listen, "", "", *cacheDir, *cacheMem, *cacheDisk, *auth)
+	mgr, httpSrv, boundAddr, err := startManagerHTTP(ctx, prof, *profilePath, *listen, "", "", *cacheDir, *cacheMem, *cacheDisk, *auth, *noAuth)
 	if err != nil {
 		return err
 	}
@@ -688,6 +693,7 @@ func cmdServe(args []string) error {
 	cacheMem := fs.String("cache-mem", "", "内存缓存上限")
 	cacheDisk := fs.String("cache-disk", "", "磁盘缓存上限")
 	auth := fs.String("auth", "", "可选本地 Basic Auth (user:pass)")
+	noAuth := fs.Bool("no-auth", false, "允许非回环地址无认证监听（仅限可信局域网）")
 	_ = fs.Parse(args)
 
 	prof, _ := client.LoadProfile(*profilePath)
@@ -695,7 +701,7 @@ func cmdServe(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	mgr, httpSrv, boundAddr, err := startManagerHTTP(ctx, prof, *profilePath, *listen, *vault, *mode, *cacheDir, *cacheMem, *cacheDisk, *auth)
+	mgr, httpSrv, boundAddr, err := startManagerHTTP(ctx, prof, *profilePath, *listen, *vault, *mode, *cacheDir, *cacheMem, *cacheDisk, *auth, *noAuth)
 	if err != nil {
 		return err
 	}
@@ -768,7 +774,7 @@ func cmdMount(args []string) error {
 			mountListen = "127.0.0.1:18080"
 		}
 	}
-	mgr, httpSrv, boundAddr, err := startManagerHTTP(ctx, prof, *profilePath, mountListen, *vault, "both", *cacheDir, *cacheMem, *cacheDisk, "")
+	mgr, httpSrv, boundAddr, err := startManagerHTTP(ctx, prof, *profilePath, mountListen, *vault, "both", *cacheDir, *cacheMem, *cacheDisk, "", false)
 	if err != nil {
 		return err
 	}

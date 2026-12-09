@@ -1213,11 +1213,19 @@ function renderStatus(){
   document.getElementById('kServerMeta').textContent = `配置 v${cfg.version||1} · ${st.mode||'both'} · 直连块源 ${(st.block_sources||[]).length} 个`;
 
   const memPct = c.mem_max_bytes > 0 ? Math.min(100, (c.mem_bytes / c.mem_max_bytes)*100) : 0;
-  const diskPct = c.disk_max_bytes > 0 ? Math.min(100, (c.disk_bytes / c.disk_max_bytes)*100) : 0;
+  let diskPct = 0;
+  let diskValText = `${fmtBytes(c.disk_bytes)} / ${fmtBytes(c.disk_max_bytes)}`;
+  if (c.disk_max_percent > 0) {
+    const usedPct = Number(c.disk_volume_used_percent || 0);
+    diskPct = Math.min(100, Math.max(0, usedPct));
+    diskValText = `${fmtBytes(c.disk_bytes)} · 盘 ${usedPct.toFixed(1)}% / ${c.disk_max_percent}%`;
+  } else if (c.disk_max_bytes > 0) {
+    diskPct = Math.min(100, (c.disk_bytes / c.disk_max_bytes)*100);
+  }
   document.getElementById('kMemVal').textContent = `${fmtBytes(c.mem_bytes)} / ${fmtBytes(c.mem_max_bytes)}`;
   document.getElementById('kMemPct').textContent = memPct.toFixed(0) + '%';
   document.getElementById('kMemBar').style.width = memPct.toFixed(1) + '%';
-  document.getElementById('kDiskVal').textContent = `${fmtBytes(c.disk_bytes)} / ${fmtBytes(c.disk_max_bytes)}`;
+  document.getElementById('kDiskVal').textContent = diskValText;
   document.getElementById('kDiskPct').textContent = diskPct.toFixed(0) + '%';
   document.getElementById('kDiskBar').style.width = diskPct.toFixed(1) + '%';
   document.getElementById('kHitRate').textContent = ((c.hit_rate||0)*100).toFixed(1) + '%';
@@ -1367,10 +1375,13 @@ function renderStatus(){
   }
 
   // Cache & sources tab
+  const diskLimitDesc = c.disk_max_percent > 0
+    ? `动态水位 ${c.disk_max_percent}%（当前盘已用 ${Number(c.disk_volume_used_percent||0).toFixed(1)}%，${fmtBytes(c.disk_volume_used_bytes)} / ${fmtBytes(c.disk_volume_total_bytes)}，有效缓存上限 ${fmtBytes(c.disk_max_bytes)}）`
+    : fmtBytes(c.disk_max_bytes);
   document.getElementById('cacheDetail').innerHTML =
     `缓存目录：<code>${esc(c.disk_dir||'-')}</code><br>`+
     `内存 LRU：<strong>${fmtBytes(c.mem_bytes)}</strong> / ${fmtBytes(c.mem_max_bytes)}（${c.mem_items||0} 块，命中 ${c.mem_hits||0} / 未命中 ${c.mem_misses||0}）<br>`+
-    `磁盘 LRU：<strong>${fmtBytes(c.disk_bytes)}</strong> / ${fmtBytes(c.disk_max_bytes)}（命中 ${c.disk_hits||0} / 未命中 ${c.disk_misses||0}）`;
+    `磁盘 LRU：<strong>${fmtBytes(c.disk_bytes)}</strong> / ${diskLimitDesc}（命中 ${c.disk_hits||0} / 未命中 ${c.disk_misses||0}）`;
   const srcs = st.block_sources || [];
   document.getElementById('srcRows').innerHTML = srcs.length ? srcs.map(s=>`<tr>
     <td><strong>${esc(s.name)}</strong></td>

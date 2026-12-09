@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -209,3 +212,30 @@ func TestCmdKeygenForceAndHelpFlag(t *testing.T) {
 }
 
 
+func TestStartManagerHTTPNoAuthOptIn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Without --auth and without --no-auth, non-loopback must be rejected.
+	if _, _, _, err := startManagerHTTP(ctx, nil, "", "0.0.0.0:0", "", "", "", "", "", "", false); err == nil {
+		t.Fatalf("expected non-loopback without auth/no-auth to fail")
+	}
+
+	// With --no-auth, 0.0.0.0:0 binds cleanly and serves /_ui/ for LAN IP Host headers.
+	mgr, httpSrv, _, err := startManagerHTTP(ctx, nil, "", "0.0.0.0:0", "", "", "", "", "", "", true)
+	if err != nil {
+		t.Fatalf("startManagerHTTP with noAuth=true failed: %v", err)
+	}
+	defer func() {
+		mgr.Shutdown()
+		_ = httpSrv.Close()
+	}()
+
+	req := httptest.NewRequest(http.MethodGet, "http://192.168.1.168:18080/_ui/", nil)
+	req.Host = "192.168.1.168:18080"
+	rec := httptest.NewRecorder()
+	mgr.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /_ui/ with LAN Host header, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
