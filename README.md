@@ -1,10 +1,10 @@
 # aran-cli
 
-Cross-platform local caching client for **Aran MetaServer** (`aran-client`), powered by [aran-core](https://github.com/aran-fs/aran-core) and distributable via **`npx aran-cli`** with zero `postinstall` scripts and no external `rclone` requirement.
+Cross-platform local caching client for **Aran MetaServer** (`aran-client`), powered by [aran-core](https://github.com/aran-fs/aran-core) and distributed as a single self-contained **`npx aran-cli`** npm package with zero dependencies, zero `postinstall` scripts, and no external `rclone` requirement.
 
 ## Highlights
 
-- **Zero-install `npx` launch**: Prebuilt Go binaries distributed through npm `optionalDependencies` (`win32-x64`, `win32-arm64`, `darwin-arm64`, `darwin-x64`, `linux-x64`, `linux-arm64`).
+- **Zero-install single-package `npx` launch**: Prebuilt Go binaries for `win32-x64`, `win32-arm64`, `darwin-arm64`, `darwin-x64`, `linux-x64`, and `linux-arm64` are bundled directly inside the single `aran-cli` package.
 - **Native mounting without `rclone`**:
   - **Windows**: Native WinFsp direct mount (`go-winfsp`, no 50 MB WebClient limit, smooth GB-scale video seeking) + guided WinFsp installer.
   - **macOS**: Native `mount_webdav` / built-in NFSv3 / built-in SMB2/3.
@@ -41,13 +41,13 @@ go build -o aran-cli ./cmd/aran-cli
 ### Build & Verify npm Packages Locally
 
 ```bash
-# Build TS launcher + cross-compile all 6 Go binaries into npm/platforms/*
+# Build TS launcher + cross-compile all 6 Go binaries into npm/aran-cli/binaries/
 node npm/scripts/build.mjs
 
 # End-to-end local npm pack + install + npx smoke test
 node npm/scripts/verify.mjs
 
-# Dry-run npm publish (publishes platform sub-packages first, then aran-cli)
+# Dry-run npm publish
 node npm/scripts/publish.mjs --dry-run
 ```
 

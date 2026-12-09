@@ -1,18 +1,17 @@
 import type { SpawnOptions } from "node:child_process";
 
-export interface PlatformPackageTarget {
-  readonly pkg: string;
-  readonly binRelPath: string;
+export interface PlatformBinaryTarget {
+  readonly fileName: string;
   readonly os: NodeJS.Platform;
   readonly cpu: string;
 }
 
-export declare const PLATFORM_PACKAGES: Record<string, PlatformPackageTarget>;
+export declare const PLATFORM_BINARIES: Record<string, PlatformBinaryTarget>;
 
 export declare function resolvePlatformTarget(
   platform?: NodeJS.Platform,
   arch?: string,
-): PlatformPackageTarget | undefined;
+): PlatformBinaryTarget | undefined;
 
 export declare function getBinaryPath(
   platform?: NodeJS.Platform,

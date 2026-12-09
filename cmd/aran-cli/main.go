@@ -24,7 +24,7 @@ import (
 	"github.com/aran-fs/aran-cli/internal/client"
 )
 
-const version = "0.6.0"
+const version = "0.6.1"
 
 func main() {
 	// Launching with no arguments (e.g. double-clicking aran-client-gui.exe) starts resident system tray mode.

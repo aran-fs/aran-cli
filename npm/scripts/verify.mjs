@@ -7,9 +7,8 @@ import { fileURLToPath } from "node:url";
 import { TARGETS } from "./build.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const npmRoot = path.resolve(__dirname, "..");
-const mainPkgDir = path.join(npmRoot, "aran-cli");
-const platformsRoot = path.join(npmRoot, "platforms");
+const mainPkgDir = path.resolve(__dirname, "..", "aran-cli");
+const binariesDir = path.join(mainPkgDir, "binaries");
 
 function runCmd(cmd, args, opts = {}) {
   const isWin = process.platform === "win32";
@@ -34,9 +33,8 @@ function main() {
     throw new Error(`Unsupported host platform for verification: ${currentKey}`);
   }
 
-  const platformPkgDir = path.join(platformsRoot, target.dir);
-  if (!fs.existsSync(path.join(platformPkgDir, "bin", target.binName))) {
-    throw new Error(`Missing built binary for ${target.pkg}. Run: node npm/scripts/build.mjs`);
+  if (!fs.existsSync(path.join(binariesDir, target.fileName))) {
+    throw new Error(`Missing built binary ${target.fileName}. Run: node npm/scripts/build.mjs --only-current`);
   }
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aran-cli-verify-"));
@@ -46,9 +44,8 @@ function main() {
   fs.mkdirSync(testDir, { recursive: true });
 
   try {
-    const platformTgz = packToDir(platformPkgDir, packDir);
     const mainTgz = packToDir(mainPkgDir, packDir);
-    console.log(`[verify] Packed:\n  - ${path.basename(platformTgz)}\n  - ${path.basename(mainTgz)}`);
+    console.log(`[verify] Packed single self-contained package: ${path.basename(mainTgz)}`);
 
     fs.writeFileSync(
       path.join(testDir, "package.json"),
@@ -59,8 +56,7 @@ function main() {
     const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
     const npxCmd = process.platform === "win32" ? "npx.cmd" : "npx";
 
-    // Install both local tarballs without touching the network for optionalDependencies.
-    runCmd(npmCmd, ["install", "--no-audit", "--no-fund", "--offline", platformTgz, mainTgz], {
+    runCmd(npmCmd, ["install", "--no-audit", "--no-fund", "--offline", mainTgz], {
       cwd: testDir,
       stdio: "inherit",
     });
@@ -92,7 +88,7 @@ function main() {
       throw new Error(`Resolved binary does not exist: ${apiOut}`);
     }
 
-    console.log("[verify] All npm / npx smoke tests PASSED!");
+    console.log("[verify] Single-package npm / npx smoke tests PASSED!");
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

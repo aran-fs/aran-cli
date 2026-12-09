@@ -1,48 +1,41 @@
 import fs from "node:fs";
 import path from "node:path";
-import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
-export interface PlatformPackageTarget {
-  readonly pkg: string;
-  readonly binRelPath: string;
+export interface PlatformBinaryTarget {
+  readonly fileName: string;
   readonly os: NodeJS.Platform;
   readonly cpu: string;
 }
 
-export const PLATFORM_PACKAGES: Record<string, PlatformPackageTarget> = {
+export const PLATFORM_BINARIES: Record<string, PlatformBinaryTarget> = {
   "win32-x64": {
-    pkg: "@aran-fs/cli-win32-x64",
-    binRelPath: "bin/aran-client.exe",
+    fileName: "aran-client-windows-amd64.exe",
     os: "win32",
     cpu: "x64",
   },
   "win32-arm64": {
-    pkg: "@aran-fs/cli-win32-arm64",
-    binRelPath: "bin/aran-client.exe",
+    fileName: "aran-client-windows-arm64.exe",
     os: "win32",
     cpu: "arm64",
   },
   "darwin-x64": {
-    pkg: "@aran-fs/cli-darwin-x64",
-    binRelPath: "bin/aran-client",
+    fileName: "aran-client-darwin-amd64",
     os: "darwin",
     cpu: "x64",
   },
   "darwin-arm64": {
-    pkg: "@aran-fs/cli-darwin-arm64",
-    binRelPath: "bin/aran-client",
+    fileName: "aran-client-darwin-arm64",
     os: "darwin",
     cpu: "arm64",
   },
   "linux-x64": {
-    pkg: "@aran-fs/cli-linux-x64",
-    binRelPath: "bin/aran-client",
+    fileName: "aran-client-linux-amd64",
     os: "linux",
     cpu: "x64",
   },
   "linux-arm64": {
-    pkg: "@aran-fs/cli-linux-arm64",
-    binRelPath: "bin/aran-client",
+    fileName: "aran-client-linux-arm64",
     os: "linux",
     cpu: "arm64",
   },
@@ -53,13 +46,14 @@ const FALLBACK_KEYS: Record<string, string[]> = {
   "win32-arm64": ["win32-x64"],
 };
 
-const require = createRequire(import.meta.url);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const binariesDir = path.resolve(__dirname, "..", "binaries");
 
 export function resolvePlatformTarget(
   platform: NodeJS.Platform = process.platform,
   arch: string = process.arch,
-): PlatformPackageTarget | undefined {
-  return PLATFORM_PACKAGES[`${platform}-${arch}`];
+): PlatformBinaryTarget | undefined {
+  return PLATFORM_BINARIES[`${platform}-${arch}`];
 }
 
 function ensureExecutable(binPath: string, platform: NodeJS.Platform): void {
@@ -72,22 +66,9 @@ function ensureExecutable(binPath: string, platform: NodeJS.Platform): void {
     try {
       fs.chmodSync(binPath, 0o755);
     } catch {
-      // Ignore if the package directory is read-only; spawn will report any real permission issue.
+      // Ignore if read-only; spawn will surface any real permission issue.
     }
   }
-}
-
-function tryResolvePackageBinary(target: PlatformPackageTarget): string | undefined {
-  try {
-    const pkgJsonPath = require.resolve(`${target.pkg}/package.json`);
-    const binPath = path.join(path.dirname(pkgJsonPath), target.binRelPath);
-    if (fs.existsSync(binPath)) {
-      return binPath;
-    }
-  } catch {
-    // Package not installed.
-  }
-  return undefined;
 }
 
 export function getBinaryPath(
@@ -104,37 +85,34 @@ export function getBinaryPath(
   }
 
   const key = `${platform}-${arch}`;
-  const primary = PLATFORM_PACKAGES[key];
+  const primary = PLATFORM_BINARIES[key];
   if (!primary) {
-    const supported = Object.keys(PLATFORM_PACKAGES).join(", ");
+    const supported = Object.keys(PLATFORM_BINARIES).join(", ");
     throw new Error(
       `Unsupported platform "${key}" for aran-cli. Supported targets: ${supported}. ` +
-        `You can build aran-client from source with Go and point ARAN_CLIENT_BINARY to it.`,
+        `You can build aran-client from source with Go and set ARAN_CLIENT_BINARY=/path/to/aran-client.`,
     );
   }
 
-  const candidates: PlatformPackageTarget[] = [primary];
+  const candidates: PlatformBinaryTarget[] = [primary];
   for (const fbKey of FALLBACK_KEYS[key] ?? []) {
-    const fb = PLATFORM_PACKAGES[fbKey];
+    const fb = PLATFORM_BINARIES[fbKey];
     if (fb) {
       candidates.push(fb);
     }
   }
 
   for (const target of candidates) {
-    const resolved = tryResolvePackageBinary(target);
-    if (resolved) {
-      ensureExecutable(resolved, platform);
-      return resolved;
+    const candidatePath = path.join(binariesDir, target.fileName);
+    if (fs.existsSync(candidatePath)) {
+      ensureExecutable(candidatePath, platform);
+      return candidatePath;
     }
   }
 
   throw new Error(
-    `Could not find prebuilt binary package "${primary.pkg}" for ${key}.\n` +
-      `This usually happens if optionalDependencies were disabled (e.g. --no-optional / --omit=optional).\n` +
-      `Fix:\n` +
-      `  1. Re-run without --no-optional: npx aran-cli ...\n` +
-      `  2. Or install the platform package explicitly: npm install ${primary.pkg}\n` +
-      `  3. Or set ARAN_CLIENT_BINARY=/path/to/aran-client`,
+    `Missing bundled binary "${primary.fileName}" in ${binariesDir} for ${key}.\n` +
+      `If running from a source checkout, run: node npm/scripts/build.mjs\n` +
+      `Or set ARAN_CLIENT_BINARY=/path/to/aran-client.`,
   );
 }

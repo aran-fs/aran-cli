@@ -6,8 +6,9 @@
 *.out
 coverage.html
 
-# npm staged platform packages & tarballs
+# npm staged binaries & tarballs
 /npm/platforms/
+/npm/aran-cli/binaries/
 /npm/aran-cli/bin/
 /npm/aran-cli/dist/*.js
 *.tgz

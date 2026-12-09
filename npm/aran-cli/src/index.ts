@@ -1,9 +1,9 @@
 import { spawn, type SpawnOptions } from "node:child_process";
 import os from "node:os";
-import { getBinaryPath, PLATFORM_PACKAGES, resolvePlatformTarget } from "./resolve.js";
+import { getBinaryPath, PLATFORM_BINARIES, resolvePlatformTarget } from "./resolve.js";
 
-export { getBinaryPath, PLATFORM_PACKAGES, resolvePlatformTarget };
-export type { PlatformPackageTarget } from "./resolve.js";
+export { getBinaryPath, PLATFORM_BINARIES, resolvePlatformTarget };
+export type { PlatformBinaryTarget } from "./resolve.js";
 
 export interface RunOptions {
   cwd?: string;

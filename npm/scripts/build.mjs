@@ -7,17 +7,16 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
-const npmRoot = path.join(repoRoot, "npm");
-const mainPkgDir = path.join(npmRoot, "aran-cli");
-const platformsRoot = path.join(npmRoot, "platforms");
+const mainPkgDir = path.join(repoRoot, "npm", "aran-cli");
+const binariesDir = path.join(mainPkgDir, "binaries");
 
 export const TARGETS = [
-  { key: "win32-x64", dir: "cli-win32-x64", pkg: "@aran-fs/cli-win32-x64", os: "win32", cpu: "x64", goos: "windows", goarch: "amd64", binName: "aran-client.exe" },
-  { key: "win32-arm64", dir: "cli-win32-arm64", pkg: "@aran-fs/cli-win32-arm64", os: "win32", cpu: "arm64", goos: "windows", goarch: "arm64", binName: "aran-client.exe" },
-  { key: "darwin-x64", dir: "cli-darwin-x64", pkg: "@aran-fs/cli-darwin-x64", os: "darwin", cpu: "x64", goos: "darwin", goarch: "amd64", binName: "aran-client" },
-  { key: "darwin-arm64", dir: "cli-darwin-arm64", pkg: "@aran-fs/cli-darwin-arm64", os: "darwin", cpu: "arm64", goos: "darwin", goarch: "arm64", binName: "aran-client" },
-  { key: "linux-x64", dir: "cli-linux-x64", pkg: "@aran-fs/cli-linux-x64", os: "linux", cpu: "x64", goos: "linux", goarch: "amd64", binName: "aran-client" },
-  { key: "linux-arm64", dir: "cli-linux-arm64", pkg: "@aran-fs/cli-linux-arm64", os: "linux", cpu: "arm64", goos: "linux", goarch: "arm64", binName: "aran-client" },
+  { key: "win32-x64", goos: "windows", goarch: "amd64", fileName: "aran-client-windows-amd64.exe" },
+  { key: "win32-arm64", goos: "windows", goarch: "arm64", fileName: "aran-client-windows-arm64.exe" },
+  { key: "darwin-x64", goos: "darwin", goarch: "amd64", fileName: "aran-client-darwin-amd64" },
+  { key: "darwin-arm64", goos: "darwin", goarch: "arm64", fileName: "aran-client-darwin-arm64" },
+  { key: "linux-x64", goos: "linux", goarch: "amd64", fileName: "aran-client-linux-amd64" },
+  { key: "linux-arm64", goos: "linux", goarch: "arm64", fileName: "aran-client-linux-arm64" },
 ];
 
 function parseArgs(argv) {
@@ -58,7 +57,6 @@ function compileTypeScriptLauncher() {
   fs.mkdirSync(distDir, { recursive: true });
   fs.mkdirSync(binDir, { recursive: true });
 
-  // Prefer tsc if available in PATH; otherwise use Node's built-in stripTypeScriptTypes (Node >= 22.13).
   let usedTsc = false;
   try {
     execFileSync(process.platform === "win32" ? "tsc.cmd" : "tsc", ["-p", path.join(mainPkgDir, "tsconfig.json")], {
@@ -66,7 +64,7 @@ function compileTypeScriptLauncher() {
     });
     usedTsc = true;
   } catch {
-    // Fall back to Node built-in type stripping.
+    // Fall back to Node built-in type stripping (Node >= 22.13).
   }
 
   if (!usedTsc) {
@@ -91,35 +89,26 @@ function compileTypeScriptLauncher() {
   console.log(`[build] Compiled TypeScript launcher (${usedTsc ? "tsc" : "node stripTypeScriptTypes"})`);
 }
 
-function syncMainPackageJson(version) {
+function syncPackageJson(version) {
   const pkgPath = path.join(mainPkgDir, "package.json");
   const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
   pkg.version = version;
-  pkg.optionalDependencies = {};
-  for (const t of [...TARGETS].sort((a, b) => a.pkg.localeCompare(b.pkg))) {
-    pkg.optionalDependencies[t.pkg] = version;
-  }
+  delete pkg.optionalDependencies;
   fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n", "utf8");
   console.log(`[build] Synced npm/aran-cli/package.json -> v${version}`);
 }
 
-function buildTarget(target, version, opts) {
-  const pkgDir = path.join(platformsRoot, target.dir);
-  const binDir = path.join(pkgDir, "bin");
-  const outBin = path.join(binDir, target.binName);
-  fs.mkdirSync(binDir, { recursive: true });
+function buildTarget(target, opts) {
+  fs.mkdirSync(binariesDir, { recursive: true });
+  const outBin = path.join(binariesDir, target.fileName);
 
   if (opts.prebuiltDir) {
-    const candidateNames = [
-      `aran-client-${target.goos}-${target.goarch}${target.goos === "windows" ? ".exe" : ""}`,
-      `aran-cli-${target.goos}-${target.goarch}${target.goos === "windows" ? ".exe" : ""}`,
-    ];
-    const found = candidateNames.map((n) => path.join(opts.prebuiltDir, n)).find((p) => fs.existsSync(p));
-    if (!found) {
-      throw new Error(`Missing prebuilt binary for ${target.key} in ${opts.prebuiltDir} (tried ${candidateNames.join(", ")})`);
+    const found = path.join(opts.prebuiltDir, target.fileName);
+    if (!fs.existsSync(found)) {
+      throw new Error(`Missing prebuilt binary ${target.fileName} in ${opts.prebuiltDir}`);
     }
     fs.copyFileSync(found, outBin);
-    console.log(`[build] Copied prebuilt ${path.basename(found)} -> ${path.relative(repoRoot, outBin)}`);
+    console.log(`[build] Copied prebuilt ${target.fileName} -> ${path.relative(repoRoot, outBin)}`);
   } else if (!opts.skipGo) {
     console.log(`[build] go build ${target.goos}/${target.goarch} -> ${path.relative(repoRoot, outBin)}`);
     const env = {
@@ -138,26 +127,6 @@ function buildTarget(target, version, opts) {
   if (process.platform !== "win32" && fs.existsSync(outBin)) {
     fs.chmodSync(outBin, 0o755);
   }
-
-  const pkgJson = {
-    name: target.pkg,
-    version,
-    description: `Prebuilt aran-client binary for ${target.key} (used by aran-cli)`,
-    license: "MIT",
-    os: [target.os],
-    cpu: [target.cpu],
-    files: ["bin/", "README.md"],
-    repository: {
-      type: "git",
-      url: "git+https://github.com/aran-fs/aran-cli.git",
-    },
-  };
-  fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify(pkgJson, null, 2) + "\n", "utf8");
-  fs.writeFileSync(
-    path.join(pkgDir, "README.md"),
-    `# ${target.pkg}\n\nPlatform binary package (${target.key}) for [aran-cli](https://www.npmjs.com/package/aran-cli).\n\nInstall and run via:\n\n\`\`\`bash\nnpx aran-cli\n\`\`\`\n`,
-    "utf8",
-  );
 }
 
 function main() {
@@ -165,7 +134,11 @@ function main() {
   const version = opts.version || readGoVersion();
 
   compileTypeScriptLauncher();
-  syncMainPackageJson(version);
+  syncPackageJson(version);
+
+  if (!opts.skipGo && !opts.onlyCurrent) {
+    fs.rmSync(binariesDir, { recursive: true, force: true });
+  }
 
   const selected = opts.onlyCurrent
     ? TARGETS.filter((t) => t.key === `${process.platform}-${process.arch}`)
@@ -176,10 +149,10 @@ function main() {
   }
 
   for (const target of selected) {
-    buildTarget(target, version, opts);
+    buildTarget(target, opts);
   }
 
-  console.log(`[build] Done (v${version}, ${selected.length} platform package(s) ready).`);
+  console.log(`[build] Done (v${version}, ${selected.length} bundled binary/binaries ready in npm/aran-cli/binaries).`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

@@ -1,6 +1,6 @@
 # aran-cli
 
-Cross-platform CLI & local cache client for **Aran MetaServer** (`aran-client`), distributed via npm `optionalDependencies` with zero `postinstall` scripts and no external `rclone` requirement.
+Cross-platform CLI & local cache client for **Aran MetaServer** (`aran-client`), distributed as a single self-contained npm package with zero dependencies, zero `postinstall` scripts, and no external `rclone` requirement.
 
 ## Quick Start (`npx`)
 
@@ -35,16 +35,13 @@ aran-cli tray
 aran-client status
 ```
 
-## Supported Platforms
+## Bundled Platforms
 
-Prebuilt native Go binaries are automatically selected by npm via `optionalDependencies`:
+Prebuilt native Go binaries for all major platforms are bundled directly inside `aran-cli`:
 
-- `@aran-fs/cli-win32-x64` (Windows x64 — native WinFsp, SMB2/3, NFSv3, WebDAV, P2P, System Tray)
-- `@aran-fs/cli-win32-arm64` (Windows ARM64)
-- `@aran-fs/cli-darwin-arm64` (macOS Apple Silicon)
-- `@aran-fs/cli-darwin-x64` (macOS Intel)
-- `@aran-fs/cli-linux-x64` (Linux x64, static binary — works on glibc & musl)
-- `@aran-fs/cli-linux-arm64` (Linux ARM64, static binary)
+- Windows x64 & ARM64 (native WinFsp, SMB2/3, NFSv3, WebDAV, P2P, System Tray)
+- macOS Apple Silicon (native menu bar tray) & Intel
+- Linux x64 & ARM64 (static binaries — works on glibc & musl)
 
 ## Programmatic Usage (Node.js / TypeScript)
 
