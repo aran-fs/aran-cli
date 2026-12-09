@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Aran — 加密块存储与全平台本地挂载生态</title>
-  <meta name="description" content="Aran (.Aran) 加密块存储开源生态：aran-core Go 核心库与 aran-cli 全平台客户端，支持 npx 一行启动、免 rclone 原生 WinFsp/WebDAV/SMB2/NFSv3 挂载、P2P UDP 协同加速与 cdn.ivjn.us 直连解密。" />
+  <meta name="description" content="Aran (.Aran) 加密块存储开源生态：aran-core 多语言核心库 (Go / Rust / Android) 与 aran-cli 全平台客户端，支持 npx 一行启动、免 rclone 原生 WinFsp/WebDAV/SMB2/NFSv3 挂载、P2P UDP 协同加速与 cdn.ivjn.us 直连解密。" />
   <meta property="og:title" content="Aran — Encrypted Block Filesystem & Cross-Platform Client" />
-  <meta property="og:description" content="Open-source .Aran encrypted block ecosystem: aran-core Go SDK & aran-cli (npx ready, zero-rclone WinFsp / WebDAV / SMB2 / NFSv3 / P2P)." />
+  <meta property="og:description" content="Open-source .Aran encrypted block ecosystem: aran-core (Go / Rust / Android SDKs) & aran-cli (npx ready, zero-rclone WinFsp / WebDAV / SMB2 / NFSv3 / P2P)." />
   <meta property="og:url" content="https://aran.ivjn.us" />
   <meta property="og:type" content="website" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
@@ -538,7 +538,7 @@
             <button class="cmd-tab active" data-qs="cdn" type="button" data-i18n="qt_cdn">1. 从 cdn.ivjn.us 直下解密</button>
             <button class="cmd-tab" data-qs="auth" type="button" data-i18n="qt_auth">2. 登录后上传与下载</button>
             <button class="cmd-tab" data-qs="mount" type="button" data-i18n="qt_mount">3. 挂载磁盘 &amp; 托盘常驻</button>
-            <button class="cmd-tab" data-qs="sdk" type="button" data-i18n="qt_sdk">4. Go SDK (aran-core)</button>
+            <button class="cmd-tab" data-qs="sdk" type="button" data-i18n="qt_sdk">4. 多语言 SDK (Go / Rust / Android)</button>
           </div>
 
           <div class="qs-panel active" id="qs-cdn">
@@ -599,14 +599,17 @@ npx aran-cli ui --no-open --listen 0.0.0.0:18080 --auth admin:strongpass</code><
           <div class="qs-panel" id="qs-sdk">
             <div class="code-block">
               <button class="btn btn-sm copy-abs" data-copy-target="code-sdk" type="button" data-i18n="copy">复制</button>
-              <pre><code id="code-sdk">go get github.com/aran-fs/aran-core@v0.1.2
+              <pre><code id="code-sdk"># Go SDK
+go get github.com/aran-fs/aran-core
+go run ./examples/cdn-download -manifest ./demo.mp4.Aran -cdn https://cdn.ivjn.us -out ./demo.mp4
 
-# 运行自带的 cdn.ivjn.us 下载解密示例：
-git clone https://github.com/aran-fs/aran-core.git
-cd aran-core
-go run ./examples/cdn-download -manifest ./demo.mp4.Aran -cdn https://cdn.ivjn.us -out ./demo.mp4</code></pre>
+# Rust SDK (Cargo.toml)
+aran-core = { git = "https://github.com/aran-fs/aran-core.git", tag = "v0.1.4" }
+
+# Android / Kotlin SDK (Gradle)
+implementation 'org.fos.aran:aran:0.1.3'</code></pre>
             </div>
-            <p class="qs-note" data-i18n-html="qs_sdk_note"><code>aran-core</code> 暴露 <code>aran</code>、<code>cache</code>、<code>p2p</code>、<code>protocol</code> 四个零重依赖 Go 包，可直接嵌入服务端、边缘网关或客户端。</p>
+            <p class="qs-note" data-i18n-html="qs_sdk_note"><code>aran-core</code> 提供 Go（<code>aran</code> / <code>cache</code> / <code>p2p</code> / <code>protocol</code>）、异步 Rust Crate（<code>rust-sdk/</code>）与原生 Android/Kotlin 库（<code>android-sdk/</code>），可直接嵌入桌面、移动端与服务端。</p>
           </div>
         </div>
       </div>
@@ -630,12 +633,12 @@ go run ./examples/cdn-download -manifest ./demo.mp4.Aran -cdn https://cdn.ivjn.u
             </ul>
           </div>
           <div class="arch-col">
-            <h4 data-i18n="a2_t">公共核心库 (aran-core)</h4>
+            <h4 data-i18n="a2_t">多语言核心库 (aran-core)</h4>
             <ul>
               <li data-i18n="a2_1">.Aran 清单解析、流式加解密与随机 ReadAt</li>
               <li data-i18n="a2_2">内存 + 磁盘二级 LRU 块缓存（防路径穿越）</li>
               <li data-i18n="a2_3">UDP STUN v2 + 0xADAD P2P 块协议与限速做种</li>
-              <li data-i18n="a2_4">跨端配置同步与路径规范化协议类型</li>
+              <li data-i18n="a2_4">Go Packages + Rust Crate + Android/Kotlin SDK</li>
             </ul>
           </div>
           <div class="arch-col">
@@ -661,15 +664,18 @@ go run ./examples/cdn-download -manifest ./demo.mp4.Aran -cdn https://cdn.ivjn.u
         <div class="grid-2">
           <div class="card">
             <h3>github.com/aran-fs/aran-core</h3>
-            <p data-i18n="r1_d">Go 公共核心库：包含 .Aran 格式加解密引擎、二级块缓存、P2P UDP 协同传输与共享协议模型，供客户端、服务端与第三方工具直接复用。</p>
+            <p data-i18n="r1_d">多语言公共核心库（Go / Rust / Android）：包含 .Aran 格式加解密引擎、二级块缓存、P2P UDP 协同传输与共享协议模型，供客户端、移动端、服务端与第三方工具复用。</p>
             <div class="repo-meta">
               <span class="pill">Go &gt;= 1.24</span>
-              <span class="pill pill-green">v0.1.2</span>
-              <span class="pill">MIT</span>
+              <span class="pill">Rust Crate</span>
+              <span class="pill">Android / Kotlin</span>
+              <span class="pill pill-green">MIT</span>
             </div>
             <div style="display:flex;gap:10px;flex-wrap:wrap">
               <a class="btn btn-sm btn-primary" href="https://github.com/aran-fs/aran-core" target="_blank" rel="noopener">GitHub Repo</a>
               <a class="btn btn-sm" href="https://pkg.go.dev/github.com/aran-fs/aran-core" target="_blank" rel="noopener">Go Docs</a>
+              <a class="btn btn-sm" href="https://github.com/aran-fs/aran-core/tree/main/rust-sdk" target="_blank" rel="noopener">Rust SDK</a>
+              <a class="btn btn-sm" href="https://github.com/aran-fs/aran-core/tree/main/android-sdk" target="_blank" rel="noopener">Android SDK</a>
             </div>
           </div>
           <div class="card">
@@ -724,7 +730,7 @@ go run ./examples/cdn-download -manifest ./demo.mp4.Aran -cdn https://cdn.ivjn.u
         stat_proto: "Local Mount Protocols (WinFsp / WebDAV / SMB2 / NFSv3)",
         stat_cipher: "Cipher Suites (AES / SM4 / Blowfish / RSA / PBKDF2-GCM)",
         feat_title: "Built for Random-Access Encrypted Streaming",
-        feat_desc: "Fully open-source stack from core Go block cryptography to zero-install desktop tray and CLI.",
+        feat_desc: "Fully open-source stack from multi-language block cryptography (Go / Rust / Android) to zero-install desktop tray and CLI.",
         f1_t: ".Aran Content-Addressed Crypto",
         f1_d: "Supports AES-256-CBC, SM4, Blowfish, RSA, and PBKDF2-SHA256 + AES-256-GCM key_wrap with SHA-1 block deduplication and instant HTTP Range 206 seeking.",
         f2_t: "Native Mounts Without rclone",
@@ -742,11 +748,11 @@ go run ./examples/cdn-download -manifest ./demo.mp4.Aran -cdn https://cdn.ivjn.u
         qt_cdn: "1. Direct Download from cdn.ivjn.us",
         qt_auth: "2. Login, Upload & Download",
         qt_mount: "3. Drive Mount & System Tray",
-        qt_sdk: "4. Go SDK (aran-core)",
+        qt_sdk: "4. Multi-Language SDKs (Go / Rust / Android)",
         qs_cdn_note: "No MetaServer login needed. Defaults to <code>https://cdn.ivjn.us</code> with local block caching and atomic file writes.",
         qs_auth_note: "Supports multi-vault (<code>--vault &lt;slug&gt;</code>), custom ciphers (<code>--method AES|SM4|NONE</code>), and chunk sizes (<code>--block-size 4MB</code>).",
         qs_mount_note: "Non-loopback bindings (such as <code>0.0.0.0</code>) require explicit <code>--auth user:pass</code> protection.",
-        qs_sdk_note: "<code>aran-core</code> exposes four lightweight Go packages: <code>aran</code>, <code>cache</code>, <code>p2p</code>, and <code>protocol</code>.",
+        qs_sdk_note: "<code>aran-core</code> provides Go packages (<code>aran</code>, <code>cache</code>, <code>p2p</code>, <code>protocol</code>), an async Rust crate (<code>rust-sdk/</code>), and a native Android/Kotlin library (<code>android-sdk/</code>).",
         arch_title: "Clean, Layered Open-Source Architecture",
         arch_desc: "Metadata, encrypted blocks, and client decryption are decoupled so one block pool powers WebDAV, native drives, CDN, and P2P.",
         a1_t: "Client & Mounts (aran-cli)",
@@ -754,11 +760,11 @@ go run ./examples/cdn-download -manifest ./demo.mp4.Aran -cdn https://cdn.ivjn.u
         a1_2: "Native WinFsp, WebDAV, SMB2/3, and NFSv3",
         a1_3: "Resident system tray + local Web UI",
         a1_4: "Direct CLI fetch / ls / upload / download",
-        a2_t: "Core Go Library (aran-core)",
+        a2_t: "Multi-Language Core (aran-core)",
         a2_1: ".Aran manifest parser, streaming cipher & ReadAt",
         a2_2: "Two-tier memory + disk LRU block cache",
         a2_3: "UDP STUN v2 + 0xADAD P2P swarm & rate-limited seeder",
-        a2_4: "Shared client config & path protocol helpers",
+        a2_4: "Go Packages + Rust Crate + Android/Kotlin SDK",
         a3_t: "Cloud Metadata & Block Sources",
         a3_1: "MetaServer (meta.ivjn.us): multi-tenant tree & shares",
         a3_2: "BlockServer (block.ivjn.us): deduplicated blocks & /p2p",
@@ -766,7 +772,7 @@ go run ./examples/cdn-download -manifest ./demo.mp4.Aran -cdn https://cdn.ivjn.u
         a3_4: "Dual mode: decrypted view + raw .Aran view",
         repo_title: "Aran-FS Open-Source Repositories",
         repo_desc: "MIT licensed under the aran-fs GitHub organization, published to npm with OIDC Sigstore Provenance.",
-        r1_d: "Core Go library providing .Aran cryptography, tiered block LRU cache, UDP P2P swarm, and shared protocol types.",
+        r1_d: "Multi-language core libraries (Go / Rust / Android) providing .Aran cryptography, tiered block LRU cache, UDP P2P swarm, and shared protocol types.",
         r2_d: "Cross-platform local caching client & npx launcher with WinFsp, WebDAV, SMB2/3, NFSv3, tray, and CLI transfer commands."
       }
     };
