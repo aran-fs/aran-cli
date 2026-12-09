@@ -355,6 +355,28 @@
     color: #e0f2fe;
   }
 
+  .stale-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 11px 15px;
+    margin-bottom: 14px;
+    border-radius: 11px;
+    background: rgba(251, 191, 36, 0.12);
+    border: 1px solid rgba(251, 191, 36, 0.36);
+    color: #fde68a;
+    font-size: 12.5px;
+  }
+  .text-preview {
+    max-height: 58vh;
+    overflow: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+    margin: 0;
+  }
+
   .crumb {
     display: flex;
     gap: 4px;
@@ -576,15 +598,15 @@
 
     <form onsubmit="event.preventDefault(); doLogin();">
       <div class="field">
-        <label>MetaServer 地址</label>
+        <label for="lServer">MetaServer 地址</label>
         <input id="lServer" value="https://meta.ivjn.us" placeholder="https://meta.ivjn.us" autocomplete="url" />
       </div>
       <div id="passFields">
-        <div class="field"><label>邮箱</label><input id="lEmail" type="email" placeholder="you@example.com" autocomplete="username" /></div>
-        <div class="field"><label>密码</label><input id="lPass" type="password" placeholder="账号密码" autocomplete="current-password" /></div>
+        <div class="field"><label for="lEmail">邮箱</label><input id="lEmail" type="email" placeholder="you@example.com" autocomplete="username" /></div>
+        <div class="field"><label for="lPass">密码</label><input id="lPass" type="password" placeholder="账号密码" autocomplete="current-password" /></div>
       </div>
       <div id="tokFields" class="hidden">
-        <div class="field"><label>API / WebDAV Token</label><input id="lToken" type="password" placeholder="ms_live_..." /></div>
+        <div class="field"><label for="lToken">API / WebDAV Token</label><input id="lToken" type="password" placeholder="ms_live_..." disabled /></div>
       </div>
       <button id="btnLogin" type="submit" style="width:100%;margin-top:6px;padding:10px 16px">登录并同步配置</button>
       <div id="loginErr" class="err"></div>
@@ -621,7 +643,7 @@
       <div class="kpi">
         <div class="kpi-head">
           <span class="kpi-label">本地 WebDAV</span>
-          <button class="sec xs" type="button" onclick="copyText(document.getElementById('kDavUrl').textContent)">复制</button>
+          <button class="sec xs" id="btnCopyDavKpi" type="button" onclick="copyFromAttr(this)">复制</button>
         </div>
         <div class="stat-val url" id="kDavUrl">-</div>
         <div class="muted" style="margin-top:5px" id="kServerMeta">-</div>
@@ -660,19 +682,19 @@
 
     <!-- Navigation Tabs -->
     <div class="tabs" role="tablist">
-      <button class="tab-btn active" type="button" data-tab="files" onclick="switchTab('files')">
+      <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="files" onclick="switchTab('files')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
         文件浏览
       </button>
-      <button class="tab-btn" type="button" data-tab="mount" onclick="switchTab('mount')">
+      <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="mount" onclick="switchTab('mount')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="7" rx="2"/><rect x="2" y="13" width="20" height="7" rx="2"/><circle cx="6" cy="7.5" r="1"/><circle cx="6" cy="16.5" r="1"/></svg>
         挂载与多协议
       </button>
-      <button class="tab-btn" type="button" data-tab="config" onclick="switchTab('config')">
+      <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="config" onclick="switchTab('config')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 .99-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51.99H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         云端配置同步
       </button>
-      <button class="tab-btn" type="button" data-tab="cache" onclick="switchTab('cache')">
+      <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="cache" onclick="switchTab('cache')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
         缓存与块源
       </button>
@@ -688,15 +710,15 @@
 
         <div class="row" style="justify-content:space-between;margin-bottom:8px">
           <div class="row">
-            <label class="muted">仓库</label>
+            <label class="muted" for="vaultSel">仓库</label>
             <select id="vaultSel" onchange="switchVault()" style="padding:6px 10px;border-radius:8px"></select>
             <input id="fileFilter" class="search-input" type="text" placeholder="筛选当前目录文件名…" oninput="renderEntries()" />
             <button class="sec sm" type="button" onclick="loadTree(curPath, true)">刷新</button>
           </div>
           <div class="row">
-            <button class="sec sm" type="button" onclick="promptMkdir()">+ 新建文件夹</button>
-            <button class="sm" type="button" onclick="document.getElementById('upPlain').click()">上传并加密</button>
-            <button class="sec sm" type="button" onclick="document.getElementById('upAran').click()">上传 .Aran</button>
+            <button class="sec sm" id="btnMkdir" type="button" onclick="promptMkdir()">+ 新建文件夹</button>
+            <button class="sm" id="btnUploadPlain" type="button" onclick="document.getElementById('upPlain').click()">上传并加密</button>
+            <button class="sec sm" id="btnUploadAran" type="button" onclick="document.getElementById('upAran').click()">上传 .Aran</button>
             <input type="file" id="upPlain" multiple class="hidden" onchange="uploadLocalPlain(this.files)" />
             <input type="file" id="upAran" multiple accept=".aran,.Aran,.ARAN,.json" class="hidden" onchange="uploadLocalAran(this.files)" />
           </div>
@@ -739,13 +761,13 @@
           <span id="mountBadge" class="pill">未挂载</span>
         </div>
 
-        <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">
+        <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr))">
           <div class="field">
-            <label>挂载点（Windows 如 Z: / macOS 如 ~/Aran / Linux 如 ~/aran）</label>
+            <label for="mPoint">挂载点（Windows 如 Z: / macOS 如 ~/Aran / Linux 如 ~/aran）</label>
             <input id="mPoint" placeholder="留空自动选择" />
           </div>
           <div class="field">
-            <label>挂载驱动</label>
+            <label for="mDriver">挂载驱动</label>
             <select id="mDriver">
               <option value="auto">auto（Windows 优先原生 WinFsp，其余自动探测）</option>
               <option value="winfsp">Windows 原生 WinFsp 直连（推荐，无 50MB 限制）</option>
@@ -756,7 +778,7 @@
             </select>
           </div>
           <div class="field">
-            <label>挂载视图</label>
+            <label for="mMode">挂载视图</label>
             <select id="mMode">
               <option value="decrypted">在线解密视图 (/)</option>
               <option value="raw">纯 .Aran 与路径结构 (/raw/)</option>
@@ -786,18 +808,18 @@
 
       <div class="card">
         <h3>本地多协议入口（WebDAV / SMB2·3 / NFSv3）</h3>
-        <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr));margin-bottom:0">
+        <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));margin-bottom:0">
           <div class="subcard">
             <div class="row" style="justify-content:space-between">
               <span class="pill ok">WebDAV 解密视图</span>
-              <button class="sec xs" type="button" onclick="copyText(document.getElementById('uDec').textContent)">复制</button>
+              <button class="sec xs" id="btnCopyDec" type="button" onclick="copyFromAttr(this)">复制</button>
             </div>
             <pre id="uDec"></pre>
           </div>
           <div class="subcard">
             <div class="row" style="justify-content:space-between">
               <span class="pill blue">WebDAV 纯 .Aran 视图</span>
-              <button class="sec xs" type="button" onclick="copyText(document.getElementById('uRaw').textContent)">复制</button>
+              <button class="sec xs" id="btnCopyRaw" type="button" onclick="copyFromAttr(this)">复制</button>
             </div>
             <pre id="uRaw"></pre>
           </div>
@@ -806,7 +828,7 @@
               <span class="pill blue">SMB2/3 (Samba)</span>
               <div class="row">
                 <span id="smbBadge" class="pill">未开启</span>
-                <button class="sec xs" type="button" onclick="copyText(document.getElementById('uSMB').textContent)">复制</button>
+                <button class="sec xs" id="btnCopySMB" type="button" onclick="copyFromAttr(this)" disabled>复制</button>
               </div>
             </div>
             <pre id="uSMB">未启用（可在「云端配置同步」页开启）</pre>
@@ -816,7 +838,7 @@
               <span class="pill blue">NFSv3</span>
               <div class="row">
                 <span id="nfsBadge" class="pill">未开启</span>
-                <button class="sec xs" type="button" onclick="copyText(document.getElementById('uNFS').textContent)">复制</button>
+                <button class="sec xs" id="btnCopyNFS" type="button" onclick="copyFromAttr(this)" disabled>复制</button>
               </div>
             </div>
             <pre id="uNFS">未启用（可在「云端配置同步」页开启）</pre>
@@ -829,6 +851,10 @@
 
     <!-- TAB: Config Sync -->
     <div id="tab-config" class="hidden">
+      <div id="cfgStaleBanner" class="stale-banner hidden">
+        <span id="cfgStaleText">云端配置已更新，当前表单存在未保存的修改。</span>
+        <button class="sec sm" type="button" onclick="reloadConfigForm()">丢弃本地草稿并加载最新</button>
+      </div>
       <div class="card">
         <div class="row" style="justify-content:space-between;margin-bottom:14px">
           <div>
@@ -940,16 +966,22 @@
 </div>
 
 <div id="modalBg" class="modal-bg hidden" onclick="if(event.target===this)closeModal()">
-  <div class="modal" id="modalBody"></div>
+  <div class="modal" id="modalBody" role="dialog" aria-modal="true" tabindex="-1"></div>
 </div>
-<div id="toast" class="toast hidden"></div>
+<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
 <script>
 let st = null;
 let curPath = '/';
+let curVault = '';
 let curEntries = [];
+let treeReqSeq = 0;
 let loginMode = 'pass';
 let cfgLoaded = false;
+let cfgBaseVersion = 0;
+let cfgDirty = false;
+let localMountBusy = false;
+let lastModalTrigger = null;
 
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function fmtBytes(n){n=Number(n||0);if(n<1024)return n+' B';const u=['KiB','MiB','GiB','TiB'];let i=-1;do{n/=1024;i++;}while(n>=1024&&i<u.length-1);return n.toFixed(n>=10?1:2)+' '+u[i];}
@@ -959,12 +991,51 @@ function toast(m, isErr=false){
   el.textContent=m;
   el.className='toast' + (isErr?' err':'');
   clearTimeout(window._tt);
-  window._tt=setTimeout(()=>el.classList.add('hidden'),3200);
+  window._tt=setTimeout(()=>el.classList.add('hidden'),3400);
 }
-async function copyText(t){try{await navigator.clipboard.writeText(t);toast('已复制到剪贴板');}catch{toast('请手动复制', true);}}
-function openModal(html){document.getElementById('modalBody').innerHTML=html;document.getElementById('modalBg').classList.remove('hidden');}
-function closeModal(){document.getElementById('modalBg').classList.add('hidden');}
+async function copyText(t){
+  if(!t){ toast('无可复制内容', true); return; }
+  try{await navigator.clipboard.writeText(t);toast('已复制到剪贴板');}catch{toast('请手动复制', true);}
+}
+function copyFromAttr(btn){
+  const val = btn.dataset.copy || '';
+  if(!val) return;
+  copyText(val);
+}
+function setCopyBtn(id, val){
+  const b = document.getElementById(id);
+  if(!b) return;
+  b.dataset.copy = val || '';
+  b.disabled = !val;
+}
+function openModal(html){
+  lastModalTrigger = document.activeElement;
+  const body = document.getElementById('modalBody');
+  body.innerHTML = html;
+  document.getElementById('modalBg').classList.remove('hidden');
+  body.focus();
+}
+function closeModal(){
+  const bg = document.getElementById('modalBg');
+  if(bg.classList.contains('hidden')) return;
+  bg.classList.add('hidden');
+  // Clear DOM immediately so <video>/<audio> stop playing when modal closes.
+  document.getElementById('modalBody').innerHTML = '';
+  if(lastModalTrigger && typeof lastModalTrigger.focus === 'function'){
+    try{ lastModalTrigger.focus(); }catch{}
+  }
+  lastModalTrigger = null;
+}
 document.addEventListener('keydown', (e)=>{ if(e.key==='Escape') closeModal(); });
+
+function fileApiURL(vault, filePath, opts={}){
+  const params = new URLSearchParams();
+  if(vault) params.set('vault', vault);
+  params.set('path', filePath);
+  if(opts.raw) params.set('raw', '1');
+  if(opts.download) params.set('download', '1');
+  return '/_api/file?' + params.toString();
+}
 
 async function api(url, opts={}){
   const r = await fetch(url, opts);
@@ -990,11 +1061,20 @@ function fileIcon(e){
 
 function switchLoginMode(m){
   loginMode = m;
-  document.getElementById('passFields').classList.toggle('hidden', m!=='pass');
-  document.getElementById('tokFields').classList.toggle('hidden', m!=='tok');
-  document.getElementById('btnModePass').className = m==='pass' ? '' : 'sec';
-  document.getElementById('btnModeTok').className = m==='tok' ? '' : 'sec';
+  const isPass = m === 'pass';
+  document.getElementById('passFields').classList.toggle('hidden', !isPass);
+  document.getElementById('tokFields').classList.toggle('hidden', isPass);
+  document.getElementById('lEmail').disabled = !isPass;
+  document.getElementById('lPass').disabled = !isPass;
+  document.getElementById('lToken').disabled = isPass;
+  document.getElementById('btnModePass').className = isPass ? '' : 'sec';
+  document.getElementById('btnModeTok').className = !isPass ? '' : 'sec';
   document.getElementById('loginErr').textContent = '';
+}
+
+function clearLoginSecrets(){
+  document.getElementById('lPass').value = '';
+  document.getElementById('lToken').value = '';
 }
 
 async function doLogin(){
@@ -1009,7 +1089,10 @@ async function doLogin(){
       body.token = document.getElementById('lToken').value;
     }
     st = await api('/_api/login', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    clearLoginSecrets();
     cfgLoaded = false;
+    cfgDirty = false;
+    cfgBaseVersion = 0;
     renderStatus();
     await loadTree('/', true);
     toast('登录并同步配置成功');
@@ -1021,14 +1104,70 @@ async function doLogin(){
 async function doLogout(){
   if(!confirm('退出登录将自动卸载当前挂载并清除本地登录态，确认继续？')) return;
   await api('/_api/logout', {method:'POST'});
+  clearLoginSecrets();
   cfgLoaded = false;
+  cfgDirty = false;
+  cfgBaseVersion = 0;
+  curEntries = [];
   await pollStatus();
 }
 
 function switchTab(name){
-  document.querySelectorAll('.tab-btn').forEach(b=>b.classList.toggle('active', b.dataset.tab===name));
+  document.querySelectorAll('.tab-btn').forEach(b=>{
+    const active = b.dataset.tab===name;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
   ['files','mount','config','cache'].forEach(t=>document.getElementById('tab-'+t).classList.toggle('hidden', t!==name));
 }
+
+function populateConfigForm(cfg){
+  cfgLoaded = true;
+  cfgDirty = false;
+  cfgBaseVersion = cfg.version || 1;
+  document.getElementById('cfgStaleBanner').classList.add('hidden');
+  document.getElementById('cVault').value = cfg.default_vault || 'default';
+  document.getElementById('cListen').value = cfg.webdav_listen || '127.0.0.1:18080';
+  document.getElementById('cMode').value = cfg.webdav_mode || 'both';
+  document.getElementById('cMount').value = cfg.mount_point || '';
+  document.getElementById('cMem').value = cfg.cache_mem_bytes || '128MB';
+  document.getElementById('cDisk').value = cfg.cache_disk_bytes || '4GB';
+  document.getElementById('cPrefetch').value = cfg.prefetch_ahead ?? 2;
+  document.getElementById('cSync').value = cfg.sync_interval_secs ?? 30;
+  document.getElementById('cDirect').checked = cfg.direct_block_fetch !== false;
+  document.getElementById('cWrite').checked = cfg.allow_write !== false;
+  document.getElementById('cP2PEnabled').checked = !!cfg.p2p_enabled;
+  document.getElementById('cP2PRace').checked = cfg.p2p_race_http !== false;
+  document.getElementById('cP2PServe').checked = cfg.p2p_serve_enabled !== false;
+  document.getElementById('cP2PGroup').value = cfg.p2p_group || 'default';
+  document.getElementById('cP2PDiscovery').value = cfg.p2p_discovery || '';
+  const tokIn = document.getElementById('cP2PToken');
+  tokIn.value = '';
+  tokIn.placeholder = cfg.has_p2p_token ? '已配置 Token（留空保持不变）' : '未配置（BlockServer 发现需填写）';
+  document.getElementById('cP2PClearTok').checked = false;
+  document.getElementById('cP2PPort').value = cfg.p2p_port ?? 0;
+  document.getElementById('cP2PTimeout').value = cfg.p2p_timeout_secs ?? 15;
+  document.getElementById('cP2PPeers').value = (cfg.p2p_peers || []).join(', ');
+  document.getElementById('cSMBEnabled').checked = !!cfg.smb_enabled;
+  document.getElementById('cSMBListen').value = cfg.smb_listen || '127.0.0.1:14450';
+  document.getElementById('cSMBUser').value = cfg.smb_user || '';
+  const smbPassIn = document.getElementById('cSMBPass');
+  smbPassIn.value = '';
+  smbPassIn.placeholder = cfg.has_smb_pass ? '已配置密码（留空保持不变）' : '留空为访客模式';
+  document.getElementById('cSMBClearPass').checked = false;
+  document.getElementById('cNFSEnabled').checked = !!cfg.nfs_enabled;
+  document.getElementById('cNFSListen').value = cfg.nfs_listen || '127.0.0.1:12049';
+}
+
+function reloadConfigForm(){
+  if(st && st.config){
+    populateConfigForm(st.config);
+    toast('已加载最新云端配置 v' + cfgBaseVersion);
+  }
+}
+
+document.getElementById('tab-config').addEventListener('input', ()=>{ cfgDirty = true; });
+document.getElementById('tab-config').addEventListener('change', ()=>{ cfgDirty = true; });
 
 async function pollStatus(){
   try{
@@ -1050,11 +1189,19 @@ function renderStatus(){
   document.getElementById('loginView').classList.add('hidden');
   document.getElementById('appView').classList.remove('hidden');
   document.getElementById('accountText').textContent = `${st.email||st.tenant_slug} @ ${st.server_url}`;
+  if(!curVault) curVault = st.vault || 'default';
+
+  const canWrite = st.allow_write !== false;
+  document.getElementById('btnMkdir').disabled = !canWrite;
+  document.getElementById('btnUploadPlain').disabled = !canWrite;
+  document.getElementById('btnUploadAran').disabled = !canWrite;
 
   const c = st.cache || {};
   const cfg = st.config || {};
-  document.getElementById('kDavUrl').textContent = st.webdav_decrypted || location.origin + '/';
-  document.getElementById('kServerMeta').textContent = `配置 v${cfg.version||1} · 直连块源 ${(st.block_sources||[]).length} 个`;
+  const primaryDav = st.webdav_decrypted || st.webdav_raw || (location.origin + '/');
+  document.getElementById('kDavUrl').textContent = primaryDav;
+  setCopyBtn('btnCopyDavKpi', primaryDav);
+  document.getElementById('kServerMeta').textContent = `配置 v${cfg.version||1} · ${st.mode||'both'} · 直连块源 ${(st.block_sources||[]).length} 个`;
 
   const memPct = c.mem_max_bytes > 0 ? Math.min(100, (c.mem_bytes / c.mem_max_bytes)*100) : 0;
   const diskPct = c.disk_max_bytes > 0 ? Math.min(100, (c.disk_bytes / c.disk_max_bytes)*100) : 0;
@@ -1101,8 +1248,9 @@ function renderStatus(){
     document.getElementById('p2pDetail').textContent = '未启用 P2P。可在「云端配置同步」页开启 P2P UDP 协同加速与本地做种。';
   }
 
-  // Mount UI
+  // Mount UI (respects both local in-flight and server busy flag)
   const m = st.mount || {};
+  const mountBusy = localMountBusy || !!m.busy;
   const topPill = document.getElementById('mountTopPill');
   const topDot = document.getElementById('mountTopDot');
   const topText = document.getElementById('mountTopText');
@@ -1112,19 +1260,25 @@ function renderStatus(){
     topText.textContent = `已挂载: ${m.mount_point}`;
     badge.className = 'pill ok'; badge.textContent = `已挂载 (${m.driver}) -> ${m.mount_point}`;
     document.getElementById('btnMount').disabled = true;
-    document.getElementById('btnUnmount').disabled = false;
+    document.getElementById('btnUnmount').disabled = mountBusy;
   } else {
     topPill.className = 'pill clickable'; topDot.className = 'dot';
-    topText.textContent = '未挂载';
-    badge.className = 'pill'; badge.textContent = '未挂载';
-    document.getElementById('btnMount').disabled = false;
+    topText.textContent = mountBusy ? '处理中…' : '未挂载';
+    badge.className = mountBusy ? 'pill warn' : 'pill';
+    badge.textContent = mountBusy ? '操作进行中…' : '未挂载';
+    document.getElementById('btnMount').disabled = mountBusy;
     document.getElementById('btnUnmount').disabled = true;
   }
   if(!document.getElementById('mPoint').value && m.default_point){
     document.getElementById('mPoint').placeholder = `默认: ${m.default_point}`;
   }
-  document.getElementById('uDec').textContent = st.webdav_decrypted || location.origin + '/';
-  document.getElementById('uRaw').textContent = st.webdav_raw || location.origin + '/raw/';
+
+  const decURL = st.webdav_decrypted || '';
+  const rawURL = st.webdav_raw || '';
+  document.getElementById('uDec').textContent = decURL || '当前 WebDAV 模式 (raw) 未启用解密视图';
+  setCopyBtn('btnCopyDec', decURL);
+  document.getElementById('uRaw').textContent = rawURL || '当前 WebDAV 模式 (decrypted) 未启用 .Aran 视图';
+  setCopyBtn('btnCopyRaw', rawURL);
   document.getElementById('uHint').textContent = m.hint || '';
 
   // WinFsp card (Windows only)
@@ -1151,30 +1305,38 @@ function renderStatus(){
     wfCard.classList.add('hidden');
   }
 
-  // SMB2/3 & NFSv3 live status cards
+  // SMB2/3 & NFSv3 live status cards (copy only the clean connection target)
   const smb = st.smb || {};
   const smbBadge = document.getElementById('smbBadge');
   if(smb.running){
+    const smbCopy = smb.connect_hint || smb.listen_addr || '';
     smbBadge.className = 'pill ok'; smbBadge.textContent = `运行中 (${smb.auth_mode==='ntlm'?'NTLMv2':'Guest'})`;
-    document.getElementById('uSMB').textContent = `${smb.connect_hint || smb.listen_addr}\n监听: ${smb.listen_addr} | 共享: ${(smb.shares||[]).join(', ')}`;
+    document.getElementById('uSMB').textContent = `${smbCopy}\n监听: ${smb.listen_addr} | 共享: ${(smb.shares||[]).join(', ')}`;
+    setCopyBtn('btnCopySMB', smbCopy);
   } else if(smb.enabled){
     smbBadge.className = 'pill warn'; smbBadge.textContent = '启动失败';
     document.getElementById('uSMB').textContent = '错误: ' + (smb.last_error || '未知错误');
+    setCopyBtn('btnCopySMB', '');
   } else {
     smbBadge.className = 'pill'; smbBadge.textContent = '未开启';
     document.getElementById('uSMB').textContent = '未启用（可在「云端配置同步」页一键热开启）';
+    setCopyBtn('btnCopySMB', '');
   }
   const nfs = st.nfs || {};
   const nfsBadge = document.getElementById('nfsBadge');
   if(nfs.running){
+    const nfsCopy = nfs.mount_hint || nfs.listen_addr || '';
     nfsBadge.className = 'pill ok'; nfsBadge.textContent = '运行中';
-    document.getElementById('uNFS').textContent = `${nfs.mount_hint || nfs.listen_addr}\n监听: ${nfs.listen_addr} | 导出: ${nfs.export_path||'/'}`;
+    document.getElementById('uNFS').textContent = `${nfsCopy}\n监听: ${nfs.listen_addr} | 导出: ${nfs.export_path||'/'}`;
+    setCopyBtn('btnCopyNFS', nfsCopy);
   } else if(nfs.enabled){
     nfsBadge.className = 'pill warn'; nfsBadge.textContent = '启动失败';
     document.getElementById('uNFS').textContent = '错误: ' + (nfs.last_error || '未知错误');
+    setCopyBtn('btnCopyNFS', '');
   } else {
     nfsBadge.className = 'pill'; nfsBadge.textContent = '未开启';
     document.getElementById('uNFS').textContent = '未启用（可在「云端配置同步」页一键热开启）';
+    setCopyBtn('btnCopyNFS', '');
   }
 
   // Vault select
@@ -1185,41 +1347,14 @@ function renderStatus(){
     vsel.value = st.vault;
   }
 
-  // Config form (load once or after sync)
-  document.getElementById('cfgVerPill').textContent = 'v' + (cfg.version||1);
-  if(!cfgLoaded && cfg){
-    cfgLoaded = true;
-    document.getElementById('cVault').value = cfg.default_vault || 'default';
-    document.getElementById('cListen').value = cfg.webdav_listen || '127.0.0.1:18080';
-    document.getElementById('cMode').value = cfg.webdav_mode || 'both';
-    document.getElementById('cMount').value = cfg.mount_point || '';
-    document.getElementById('cMem').value = cfg.cache_mem_bytes || '128MB';
-    document.getElementById('cDisk').value = cfg.cache_disk_bytes || '4GB';
-    document.getElementById('cPrefetch').value = cfg.prefetch_ahead ?? 2;
-    document.getElementById('cSync').value = cfg.sync_interval_secs ?? 30;
-    document.getElementById('cDirect').checked = cfg.direct_block_fetch !== false;
-    document.getElementById('cWrite').checked = cfg.allow_write !== false;
-    document.getElementById('cP2PEnabled').checked = !!cfg.p2p_enabled;
-    document.getElementById('cP2PRace').checked = cfg.p2p_race_http !== false;
-    document.getElementById('cP2PServe').checked = cfg.p2p_serve_enabled !== false;
-    document.getElementById('cP2PGroup').value = cfg.p2p_group || 'default';
-    document.getElementById('cP2PDiscovery').value = cfg.p2p_discovery || '';
-    const tokIn = document.getElementById('cP2PToken');
-    tokIn.value = '';
-    tokIn.placeholder = cfg.has_p2p_token ? '已配置 Token（留空保持不变）' : '未配置（BlockServer 发现需填写）';
-    document.getElementById('cP2PClearTok').checked = false;
-    document.getElementById('cP2PPort').value = cfg.p2p_port ?? 0;
-    document.getElementById('cP2PTimeout').value = cfg.p2p_timeout_secs ?? 15;
-    document.getElementById('cP2PPeers').value = (cfg.p2p_peers || []).join(', ');
-    document.getElementById('cSMBEnabled').checked = !!cfg.smb_enabled;
-    document.getElementById('cSMBListen').value = cfg.smb_listen || '127.0.0.1:14450';
-    document.getElementById('cSMBUser').value = cfg.smb_user || '';
-    const smbPassIn = document.getElementById('cSMBPass');
-    smbPassIn.value = '';
-    smbPassIn.placeholder = cfg.has_smb_pass ? '已配置密码（留空保持不变）' : '留空为访客模式';
-    document.getElementById('cSMBClearPass').checked = false;
-    document.getElementById('cNFSEnabled').checked = !!cfg.nfs_enabled;
-    document.getElementById('cNFSListen').value = cfg.nfs_listen || '127.0.0.1:12049';
+  // Config form: auto-refresh when clean, warn when dirty & remote advanced
+  const remoteVer = cfg.version || 1;
+  document.getElementById('cfgVerPill').textContent = 'v' + remoteVer;
+  if(cfg && (!cfgLoaded || (!cfgDirty && remoteVer !== cfgBaseVersion))){
+    populateConfigForm(cfg);
+  } else if(cfg && cfgDirty && remoteVer !== cfgBaseVersion){
+    document.getElementById('cfgStaleText').textContent = `云端配置已更新至 v${remoteVer}（当前编辑基于 v${cfgBaseVersion}），建议先加载最新避免覆盖其他设备修改。`;
+    document.getElementById('cfgStaleBanner').classList.remove('hidden');
   }
 
   // Cache & sources tab
@@ -1236,11 +1371,14 @@ function renderStatus(){
     <td>${s.allow_upload?'<span class="pill ok">可写</span>':'<span class="pill">只读</span>'}</td>
     <td>${s.priority}</td>
   </tr>`).join('') : '<tr><td colspan="6" class="muted" style="text-align:center;padding:24px">未配置直连块源（全部走 MetaServer 代理通道 + 本地缓存）</td></tr>';
+
+  renderEntries();
 }
 
 async function switchVault(){
   const v = document.getElementById('vaultSel').value;
   await api('/_api/vault', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({vault:v})});
+  curVault = v;
   document.getElementById('fileFilter').value = '';
   await loadTree('/', true);
   toast('已切换仓库: '+v);
@@ -1248,26 +1386,36 @@ async function switchVault(){
 
 async function loadTree(p, refresh=false){
   curPath = p || '/';
+  curEntries = [];
+  const reqSeq = ++treeReqSeq;
   renderCrumb();
   const tbody = document.getElementById('fileRows');
   tbody.innerHTML = '<tr><td colspan="5" class="muted" style="text-align:center;padding:28px">加载中…</td></tr>';
   try{
     const res = await api(`/_api/tree?path=${encodeURIComponent(curPath)}${refresh?'&refresh=1':''}`);
+    if(reqSeq !== treeReqSeq) return;
+    curVault = res.vault || (st && st.vault) || curVault;
     curEntries = res.entries || [];
     renderEntries();
   }catch(e){
+    if(reqSeq !== treeReqSeq) return;
+    curEntries = [];
     tbody.innerHTML = `<tr><td colspan="5" class="err" style="padding:18px">${esc(e.message)}</td></tr>`;
   }
 }
 
 function renderEntries(){
   const tbody = document.getElementById('fileRows');
+  if(!st || !st.logged_in) return;
+  const canWrite = st.allow_write !== false;
+  const vault = curVault || st.vault || 'default';
   const q = (document.getElementById('fileFilter').value || '').trim().toLowerCase();
   const list = q ? curEntries.filter(e => (e.name||'').toLowerCase().includes(q)) : curEntries;
   if(!list.length){
-    tbody.innerHTML = `<tr><td colspan="5" class="muted" style="text-align:center;padding:34px">${q ? '没有匹配该关键字的文件或目录' : '目录为空 — 拖入文件即可本地分块加密上传，或点击上方上传按钮'}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="5" class="muted" style="text-align:center;padding:34px">${q ? '没有匹配该关键字的文件或目录' : (canWrite ? '目录为空 — 拖入文件即可本地分块加密上传，或点击上方上传按钮' : '目录为空（当前已禁用本地写入）')}</td></tr>`;
     return;
   }
+  const writeDis = canWrite ? '' : ' disabled';
   tbody.innerHTML = list.map(e=>{
     if(e.is_dir){
       return `<tr>
@@ -1276,24 +1424,24 @@ function renderEntries(){
         <td class="muted">-</td>
         <td class="muted">${fmtTime(e.updated_at)}</td>
         <td style="text-align:right;white-space:nowrap">
-          <button class="sec xs" type="button" data-action="move" data-path="${esc(e.path)}">移动</button>
-          <button class="danger xs" type="button" data-action="del" data-path="${esc(e.path)}">删除</button>
+          <button class="sec xs" type="button" data-action="move" data-path="${esc(e.path)}"${writeDis}>移动</button>
+          <button class="danger xs" type="button" data-action="del" data-path="${esc(e.path)}"${writeDis}>删除</button>
         </td>
       </tr>`;
     }
-    const encPath = e.path.split('/').map(encodeURIComponent).join('/');
-    const rawUrl = '/raw' + encPath + '.Aran';
+    const dlUrl = fileApiURL(vault, e.path, {download:true});
+    const rawUrl = fileApiURL(vault, e.path, {raw:true, download:true});
     return `<tr>
       <td><span class="fname">${fileIcon(e)}<span>${esc(e.name)}</span></span></td>
       <td><span class="pill blue">${esc(e.cipher_method||'AES')}</span> <span class="muted">${e.block_count} 块</span></td>
       <td>${fmtBytes(e.size_bytes)}</td>
       <td class="muted">${fmtTime(e.updated_at)}</td>
       <td style="text-align:right;white-space:nowrap">
-        <button class="xs" type="button" data-action="preview" data-enc="${esc(encPath)}" data-name="${esc(e.name)}" data-ct="${esc(e.content_type||'')}">预览</button>
-        <a class="act-link ok" href="${encPath}" download="${esc(e.name)}">下载</a>
-        <a class="act-link" href="${rawUrl}" download="${esc(e.name)}.Aran">.Aran</a>
-        <button class="sec xs" type="button" data-action="move" data-path="${esc(e.path)}">移动</button>
-        <button class="danger xs" type="button" data-action="del" data-path="${esc(e.path)}">删除</button>
+        <button class="xs" type="button" data-action="preview" data-vault="${esc(vault)}" data-path="${esc(e.path)}" data-name="${esc(e.name)}" data-ct="${esc(e.content_type||'')}">预览</button>
+        <a class="act-link ok" href="${esc(dlUrl)}" download="${esc(e.name)}">下载</a>
+        <a class="act-link" href="${esc(rawUrl)}" download="${esc(e.name)}.Aran">.Aran</a>
+        <button class="sec xs" type="button" data-action="move" data-path="${esc(e.path)}"${writeDis}>移动</button>
+        <button class="danger xs" type="button" data-action="del" data-path="${esc(e.path)}"${writeDis}>删除</button>
       </td>
     </tr>`;
   }).join('');
@@ -1312,19 +1460,19 @@ function renderCrumb(){
 
 document.getElementById('fileRows').addEventListener('click', (ev)=>{
   const el = ev.target.closest('[data-action]');
-  if(!el) return;
+  if(!el || el.disabled) return;
   const act = el.dataset.action;
   if(act==='open'){ document.getElementById('fileFilter').value=''; loadTree(el.dataset.path); }
   else if(act==='move') promptMove(el.dataset.path);
   else if(act==='del') delNode(el.dataset.path);
-  else if(act==='preview') previewLocal(el.dataset.enc, el.dataset.name, el.dataset.ct);
+  else if(act==='preview') previewLocal(el.dataset.vault, el.dataset.path, el.dataset.name, el.dataset.ct);
 });
 document.getElementById('crumb').addEventListener('click', (ev)=>{
   const el = ev.target.closest('[data-action="open"]');
   if(el){ document.getElementById('fileFilter').value=''; loadTree(el.dataset.path); }
 });
 
-// Drag & Drop upload on file card
+// Drag & Drop upload on file card (explicitly rejects dropped directories)
 const dropCard = document.getElementById('fileDropCard');
 const dropOverlay = document.getElementById('dropOverlay');
 let dragDepth = 0;
@@ -1336,17 +1484,45 @@ dropCard.addEventListener('drop', (e)=>{
   dragDepth = 0;
   dropCard.classList.remove('dragover');
   dropOverlay.classList.add('hidden');
-  if(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length){
-    uploadLocalPlain(e.dataTransfer.files);
+  if(st && st.allow_write === false){
+    toast('当前配置已禁用本地写入 (allow_write=false)', true);
+    return;
+  }
+  const filesToUpload = [];
+  let skippedDirs = 0;
+  if(e.dataTransfer && e.dataTransfer.items && e.dataTransfer.items.length){
+    for(const item of e.dataTransfer.items){
+      if(item.kind !== 'file') continue;
+      const entry = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null;
+      if(entry && entry.isDirectory){
+        skippedDirs++;
+        continue;
+      }
+      const f = item.getAsFile();
+      if(f) filesToUpload.push(f);
+    }
+  } else if(e.dataTransfer && e.dataTransfer.files){
+    filesToUpload.push(...Array.from(e.dataTransfer.files));
+  }
+  if(skippedDirs > 0){
+    toast(`已跳过 ${skippedDirs} 个文件夹（暂不支持直接拖入文件夹，请先新建目录后拖入文件）`, true);
+  }
+  if(filesToUpload.length){
+    uploadLocalPlain(filesToUpload);
   }
 });
 
-function previewLocal(encPath, name, ct){
+async function previewLocal(vault, filePath, name, ct){
+  const inlineUrl = fileApiURL(vault, filePath);
+  const dlUrl = fileApiURL(vault, filePath, {download:true});
+  const rawUrl = fileApiURL(vault, filePath, {raw:true, download:true});
   let body = '';
-  if(ct.startsWith('video/')) body = `<video controls autoplay style="width:100%;max-height:60vh;border-radius:10px;background:#000" src="${encPath}"></video>`;
-  else if(ct.startsWith('audio/')) body = `<audio controls autoplay style="width:100%" src="${encPath}"></audio>`;
-  else if(ct.startsWith('image/')) body = `<img style="max-width:100%;max-height:65vh;border-radius:10px;display:block;margin:0 auto" src="${encPath}" />`;
-  else if(ct.startsWith('text/') || ct.includes('json')) body = `<iframe sandbox="" style="width:100%;height:55vh;border:1px solid var(--line);border-radius:10px;background:#060a14" src="${encPath}"></iframe>`;
+  const lowerCT = (ct || '').toLowerCase();
+  const isTextLike = (lowerCT.startsWith('text/') || lowerCT.includes('json') || lowerCT.includes('xml')) && !lowerCT.includes('svg');
+  if(lowerCT.startsWith('video/')) body = `<video controls autoplay style="width:100%;max-height:60vh;border-radius:10px;background:#000" src="${esc(inlineUrl)}"></video>`;
+  else if(lowerCT.startsWith('audio/')) body = `<audio controls autoplay style="width:100%" src="${esc(inlineUrl)}"></audio>`;
+  else if(lowerCT.startsWith('image/') && !lowerCT.includes('svg')) body = `<img style="max-width:100%;max-height:65vh;border-radius:10px;display:block;margin:0 auto" src="${esc(inlineUrl)}" />`;
+  else if(isTextLike) body = `<pre id="modalTextPreview" class="text-preview">加载文本预览中…</pre>`;
   else body = `<p class="muted">此文件类型 (<code>${esc(ct||'unknown')}</code>) 建议点击下方按钮下载查看。</p>`;
   openModal(`
     <div class="row" style="justify-content:space-between;margin-bottom:12px">
@@ -1355,10 +1531,22 @@ function previewLocal(encPath, name, ct){
     </div>
     ${body}
     <div class="row" style="margin-top:14px">
-      <a class="act-link ok" style="padding:6px 13px" href="${encPath}" download="${esc(name)}">保存解密文件</a>
-      <a class="act-link" style="padding:6px 13px" href="/raw${encPath}.Aran" download="${esc(name)}.Aran">下载 .Aran 清单</a>
+      <a class="act-link ok" style="padding:6px 13px" href="${esc(dlUrl)}" download="${esc(name)}">保存解密文件</a>
+      <a class="act-link" style="padding:6px 13px" href="${esc(rawUrl)}" download="${esc(name)}.Aran">下载 .Aran 清单</a>
     </div>
   `);
+  if(isTextLike){
+    try{
+      const r = await fetch(inlineUrl);
+      if(!r.ok) throw new Error('HTTP ' + r.status);
+      const txt = await r.text();
+      const pre = document.getElementById('modalTextPreview');
+      if(pre) pre.textContent = txt.length > 512000 ? txt.slice(0, 512000) + '\n\n…（内容过长已截断，请下载完整文件查看）' : txt;
+    }catch(e){
+      const pre = document.getElementById('modalTextPreview');
+      if(pre) pre.textContent = '预览加载失败：' + e.message;
+    }
+  }
 }
 
 async function promptMkdir(){
@@ -1371,46 +1559,57 @@ async function promptMkdir(){
   }catch(e){ toast(e.message, true); }
 }
 
-async function uploadLocalPlain(files){
-  if(!files||!files.length) return;
+async function uploadBatch(files, rawMode){
+  const list = Array.from(files || []);
+  if(!list.length) return;
+  const batchPath = curPath;
+  const batchVault = curVault || (st && st.vault) || 'default';
   const banner = document.getElementById('uploadBanner');
   const uText = document.getElementById('uploadText');
   const uCount = document.getElementById('uploadCount');
   banner.classList.remove('hidden');
   let okCount = 0;
+  const failures = [];
   try{
-    for(let i=0;i<files.length;i++){
-      const f = files[i];
-      uText.textContent = `正在本地分块加密并上传：${f.name}`;
-      uCount.textContent = `${i+1} / ${files.length}`;
-      const target = (curPath==='/'?'':curPath) + '/' + f.name;
-      const enc = target.split('/').map(encodeURIComponent).join('/');
-      const r = await fetch(enc, {method:'PUT', body:f});
-      if(!r.ok) toast(`${f.name} 上传失败: HTTP ${r.status}`, true);
-      else okCount++;
+    for(let i=0;i<list.length;i++){
+      const f = list[i];
+      uText.textContent = rawMode ? `正在上传 .Aran 清单：${f.name}` : `正在本地分块加密并上传 (${batchVault})：${f.name}`;
+      uCount.textContent = `${i+1} / ${list.length}`;
+      const target = (batchPath==='/'?'':batchPath) + '/' + f.name;
+      const url = fileApiURL(batchVault, target, {raw:rawMode});
+      try{
+        const body = rawMode ? await f.text() : f;
+        const headers = rawMode ? {'Content-Type':'application/json'} : {};
+        const r = await fetch(url, {method:'PUT', headers, body});
+        if(!r.ok){
+          let msg = 'HTTP ' + r.status;
+          try{ const j = await r.json(); if(j && j.error) msg = j.error; }catch{}
+          failures.push(`${f.name}: ${msg}`);
+        } else {
+          okCount++;
+        }
+      }catch(err){
+        failures.push(`${f.name}: ${err.message || '网络异常'}`);
+      }
     }
   }finally{
     banner.classList.add('hidden');
-    document.getElementById('upPlain').value='';
+    document.getElementById('upPlain').value = '';
+    document.getElementById('upAran').value = '';
   }
-  await loadTree(curPath, true); await pollStatus();
-  if(okCount) toast(`已完成 ${okCount} 个文件的加密上传并写入本地缓存`);
+  if(curPath === batchPath && curVault === batchVault){
+    await loadTree(curPath, true);
+  }
+  await pollStatus();
+  if(failures.length){
+    toast(`上传完成：成功 ${okCount}，失败 ${failures.length}（${failures[0]}）`, true);
+  } else if(okCount){
+    toast(rawMode ? `已上传 ${okCount} 个 .Aran 清单` : `已完成 ${okCount} 个文件的加密上传并写入本地缓存`);
+  }
 }
 
-async function uploadLocalAran(files){
-  if(!files||!files.length) return;
-  let okCount = 0;
-  for(const f of files){
-    const target = (curPath==='/'?'':curPath) + '/' + f.name;
-    const enc = '/raw' + target.split('/').map(encodeURIComponent).join('/');
-    const r = await fetch(enc, {method:'PUT', headers:{'Content-Type':'application/json'}, body:await f.text()});
-    if(!r.ok) toast(`${f.name} 上传失败: HTTP ${r.status}`, true);
-    else okCount++;
-  }
-  document.getElementById('upAran').value='';
-  await loadTree(curPath, true);
-  if(okCount) toast(`已上传 ${okCount} 个 .Aran 清单`);
-}
+function uploadLocalPlain(files){ return uploadBatch(files, false); }
+function uploadLocalAran(files){ return uploadBatch(files, true); }
 
 async function promptMove(src){
   const dst = prompt('输入新路径：', src);
@@ -1431,7 +1630,8 @@ async function delNode(p){
 
 async function doMount(){
   document.getElementById('mountErr').textContent = '';
-  const btn = document.getElementById('btnMount'); btn.disabled = true;
+  localMountBusy = true;
+  renderStatus();
   try{
     const r = await fetch('/_api/mount', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({
       mount_point: document.getElementById('mPoint').value,
@@ -1441,16 +1641,18 @@ async function doMount(){
     })});
     const d = await r.json();
     if(r.status === 428 && d.code === 'winfsp_not_installed'){
-      btn.disabled = false;
+      localMountBusy = false;
+      renderStatus();
       confirmInstallWinFsp(true);
       return;
     }
     if(!r.ok) throw new Error(d.error || ('HTTP '+r.status));
     toast(`挂载成功 (${d.driver}): ${d.mount_point}`);
-    await pollStatus();
   }catch(e){
     document.getElementById('mountErr').textContent = e.message;
-    btn.disabled = false;
+  }finally{
+    localMountBusy = false;
+    await pollStatus();
   }
 }
 
@@ -1486,17 +1688,24 @@ async function runInstallWinFsp(retryMount){
 }
 
 async function doUnmount(){
+  localMountBusy = true;
+  renderStatus();
   try{
     await api('/_api/unmount', {method:'POST'});
     toast('已卸载');
+  }catch(e){
+    toast('卸载失败: '+e.message, true);
+  }finally{
+    localMountBusy = false;
     await pollStatus();
-  }catch(e){ toast('卸载失败: '+e.message, true); }
+  }
 }
 
 async function syncNow(){
   try{
     const r = await api('/_api/sync', {method:'POST'});
     cfgLoaded = false;
+    cfgDirty = false;
     await pollStatus();
     toast('已同步最新云端配置 v'+r.version);
   }catch(e){ toast('同步失败: '+e.message, true); }
@@ -1505,6 +1714,7 @@ async function syncNow(){
 async function saveConfig(){
   try{
     const res = await api('/_api/config', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify({
+      base_version: cfgBaseVersion,
       default_vault: document.getElementById('cVault').value,
       webdav_listen: document.getElementById('cListen').value,
       webdav_mode: document.getElementById('cMode').value,
@@ -1532,6 +1742,7 @@ async function saveConfig(){
       nfs_listen: document.getElementById('cNFSListen').value.trim(),
     })});
     cfgLoaded = false;
+    cfgDirty = false;
     await pollStatus();
     toast('配置已下发至云端并热生效 (v'+res.version+')');
   }catch(e){ toast('保存失败: '+e.message, true); }
@@ -1544,6 +1755,7 @@ async function purgeCache(target){
 }
 
 (async()=>{
+  switchLoginMode('pass');
   await pollStatus();
   if(st && st.logged_in) await loadTree('/');
   setInterval(pollStatus, 5000);

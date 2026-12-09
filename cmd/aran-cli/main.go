@@ -26,7 +26,7 @@ import (
 	"github.com/aran-fs/aran-cli/internal/client"
 )
 
-var version = "0.6.2"
+var version = "0.6.3"
 
 func main() {
 	// Launching with no arguments (e.g. double-clicking aran-client-gui.exe) starts resident system tray mode.
@@ -904,6 +904,42 @@ func cmdCache(args []string) error {
 	}
 }
 
+// parseInterspersedFlags allows flags to appear before OR after positional arguments
+// (e.g. "aran-cli fetch ./demo.mp4.Aran --cdn ... -o ./demo.mp4" or "aran-cli download /a ./b --raw")
+// while preserving standard "--" termination semantics.
+func parseInterspersedFlags(fs *flag.FlagSet, args []string) error {
+	var flagArgs, posArgs []string
+	boolFlags := make(map[string]bool)
+	fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			boolFlags[f.Name] = true
+		}
+	})
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			posArgs = append(posArgs, args[i+1:]...)
+			break
+		}
+		if len(a) > 1 && a[0] == '-' {
+			flagArgs = append(flagArgs, a)
+			name := strings.TrimLeft(a, "-")
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				continue
+			}
+			if !boolFlags[name] && i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+			continue
+		}
+		posArgs = append(posArgs, a)
+	}
+	reordered := append(flagArgs, "--")
+	reordered = append(reordered, posArgs...)
+	return fs.Parse(reordered)
+}
+
 func cmdFetch(args []string) error {
 	fs := flag.NewFlagSet("fetch", flag.ExitOnError)
 	cdn := fs.String("cdn", client.DefaultCDNEndpoint, "CDN 块源地址（默认 https://cdn.ivjn.us）")
@@ -918,7 +954,7 @@ func cmdFetch(args []string) error {
 	prefetch := fs.Int("prefetch", 4, "顺序预读块数量")
 	cacheDir := fs.String("cache-dir", "", "本地块缓存目录（传 - 禁用磁盘缓存）")
 	quiet := fs.Bool("quiet", false, "静默输出进度")
-	_ = fs.Parse(args)
+	_ = parseInterspersedFlags(fs, args)
 
 	if fs.NArg() < 1 {
 		return errors.New("用法: aran-cli fetch <manifest-url-or-file> [--cdn https://cdn.ivjn.us] [-o <output>]")
@@ -962,7 +998,7 @@ func cmdLS(args []string) error {
 	profilePath := fs.String("profile", "", "配置文件路径")
 	vault := fs.String("vault", "", "仓库名（默认配置仓库）")
 	asJSON := fs.Bool("json", false, "以 JSON 格式输出")
-	_ = fs.Parse(args)
+	_ = parseInterspersedFlags(fs, args)
 
 	remotePath := "/"
 	if fs.NArg() >= 1 {
@@ -1006,7 +1042,7 @@ func cmdUpload(args []string) error {
 	key := fs.String("key", "", "可选加密密钥")
 	password := fs.String("password", "", "可选 key_wrap 保护口令")
 	raw := fs.Bool("raw", false, "直接上传已有 .Aran 清单文件（不重新加密）")
-	_ = fs.Parse(args)
+	_ = parseInterspersedFlags(fs, args)
 
 	if fs.NArg() < 1 {
 		return errors.New("用法: aran-cli upload <local-file> [remote-path] [--vault ...]")
@@ -1060,7 +1096,7 @@ func cmdDownload(args []string) error {
 	raw := fs.Bool("raw", false, "仅下载原始 .Aran 清单，不解密")
 	prefetch := fs.Int("prefetch", 4, "顺序预读块数量")
 	quiet := fs.Bool("quiet", false, "静默输出进度")
-	_ = fs.Parse(args)
+	_ = parseInterspersedFlags(fs, args)
 
 	if fs.NArg() < 1 {
 		return errors.New("用法: aran-cli download <remote-path> [local-file] [--vault ...]")

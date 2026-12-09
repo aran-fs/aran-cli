@@ -351,7 +351,7 @@
       background: #050912;
       border: 1px solid var(--line);
       border-radius: 12px;
-      padding: 18px 20px;
+      padding: 18px 84px 18px 20px;
       overflow-x: auto;
       font-family: var(--mono);
       font-size: 0.87rem;
@@ -476,7 +476,16 @@
       .grid-3, .arch { grid-template-columns: 1fr; }
       .grid-2 { grid-template-columns: 1fr; }
       .stats { grid-template-columns: repeat(2, 1fr); }
-      .nav-links { display: none; }
+      .nav { height: auto; padding: 12px 0; flex-wrap: wrap; }
+      .nav-links {
+        order: 3;
+        width: 100%;
+        gap: 16px;
+        overflow-x: auto;
+        padding-top: 6px;
+        border-top: 1px solid var(--line);
+        white-space: nowrap;
+      }
       .win-dots { display: none; }
     }
   </style>
@@ -522,10 +531,10 @@
         <div class="cmd-shell">
           <div class="cmd-tabs" role="tablist">
             <span class="win-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-            <button class="cmd-tab active" data-cmd="npx aran-cli" type="button" data-i18n="cmd_full">一行启动客户端</button>
-            <button class="cmd-tab" data-cmd="npx aran-cli-slim" type="button" data-i18n="cmd_slim">轻量版 (4.5 KB)</button>
-            <button class="cmd-tab" data-cmd="npx aran-cli mount --mount X:" type="button" data-i18n="cmd_mount">挂载本地磁盘</button>
-            <button class="cmd-tab" data-cmd="go get github.com/aran-fs/aran-core" type="button">Go SDK</button>
+            <button class="cmd-tab active" role="tab" aria-selected="true" data-cmd="npx aran-cli" type="button" data-i18n="cmd_full">一行启动客户端</button>
+            <button class="cmd-tab" role="tab" aria-selected="false" data-cmd="npx aran-cli-slim" type="button" data-i18n="cmd_slim">轻量版 (4.5 KB)</button>
+            <button class="cmd-tab" role="tab" aria-selected="false" data-cmd="npx aran-cli mount --driver winfsp --mount X:" type="button" data-i18n="cmd_mount">挂载本地磁盘</button>
+            <button class="cmd-tab" role="tab" aria-selected="false" data-cmd="go get github.com/aran-fs/aran-core" type="button">Go SDK</button>
           </div>
           <div class="cmd-body">
             <div><span class="cmd-prompt">$</span><code id="heroCmd">npx aran-cli</code></div>
@@ -618,16 +627,16 @@
 
         <div class="qs-box">
           <div class="qs-tabs" role="tablist">
-            <button class="cmd-tab active" data-qs="auth" type="button" data-i18n="qt_auth">1. 登录后上传与下载</button>
-            <button class="cmd-tab" data-qs="mount" type="button" data-i18n="qt_mount">2. 挂载磁盘 &amp; 托盘常驻</button>
-            <button class="cmd-tab" data-qs="fetch" type="button" data-i18n="qt_fetch">3. 离线清单直连解密</button>
-            <button class="cmd-tab" data-qs="sdk" type="button" data-i18n="qt_sdk">4. 多语言 SDK (Go / Rust / Android)</button>
+            <button class="cmd-tab active" role="tab" aria-selected="true" data-qs="auth" type="button" data-i18n="qt_auth">1. 登录后上传与下载</button>
+            <button class="cmd-tab" role="tab" aria-selected="false" data-qs="mount" type="button" data-i18n="qt_mount">2. 挂载磁盘 &amp; 托盘常驻</button>
+            <button class="cmd-tab" role="tab" aria-selected="false" data-qs="fetch" type="button" data-i18n="qt_fetch">3. 离线清单直连解密</button>
+            <button class="cmd-tab" role="tab" aria-selected="false" data-qs="sdk" type="button" data-i18n="qt_sdk">4. 多语言 SDK (Go / Rust / Android)</button>
           </div>
 
           <div class="qs-panel active" id="qs-auth">
             <div class="code-block">
               <button class="btn btn-sm copy-abs" data-copy-target="code-auth" type="button" data-i18n="copy">复制</button>
-              <pre><code id="code-auth"># 1. 登录云端账号并自动同步仓库与块源配置
+              <pre><code id="code-auth" data-i18n="code_auth"># 1. 登录云端账号并自动同步仓库与块源配置
 npx aran-cli login --server https://meta.ivjn.us --email you@example.com
 
 # 2. 列出云端目录与文件
@@ -640,7 +649,7 @@ npx aran-cli upload ./demo.mp4 /videos/demo.mp4
 npx aran-cli download /videos/demo.mp4 ./demo-downloaded.mp4
 
 # 仅导出原始 .Aran 清单文件
-npx aran-cli download /videos/demo.mp4 ./demo.mp4.Aran --raw</code></pre>
+npx aran-cli download --raw /videos/demo.mp4 ./demo.mp4.Aran</code></pre>
             </div>
             <p class="qs-note" data-i18n-html="qs_auth_note">支持多仓库切换（<code>--vault &lt;slug&gt;</code>）、自定义加密算法（<code>--method AES|SM4|NONE</code>）和分块大小（<code>--block-size 4MB</code>）。</p>
           </div>
@@ -648,11 +657,11 @@ npx aran-cli download /videos/demo.mp4 ./demo.mp4.Aran --raw</code></pre>
           <div class="qs-panel" id="qs-mount">
             <div class="code-block">
               <button class="btn btn-sm copy-abs" data-copy-target="code-mount" type="button" data-i18n="copy">复制</button>
-              <pre><code id="code-mount"># 启动系统托盘 + 本地 Web 控制台 (http://127.0.0.1:18080/_ui/)
+              <pre><code id="code-mount" data-i18n="code_mount"># 方式 1：启动系统托盘 + 本地 Web 控制台，在界面中一键挂载磁盘
 npx aran-cli
 
-# Windows 一键原生挂载为本地盘符（无 50MB 单文件限制）
-npx aran-cli mount --mount X:
+# 方式 2：直接通过命令行独立挂载 Windows 原生 WinFsp 盘符（无 50MB 限制）
+npx aran-cli mount --driver winfsp --mount X:
 
 # 若 Windows 尚未安装 WinFsp，可一键引导安装官方驱动
 npx aran-cli winfsp install
@@ -661,20 +670,20 @@ npx aran-cli winfsp install
 npx aran-cli config set --smb true --nfs true --p2p true
 npx aran-cli ui --no-open --listen 0.0.0.0:18080 --auth admin:strongpass</code></pre>
             </div>
-            <p class="qs-note" data-i18n-html="qs_mount_note">为保障局域网安全，监听非本机地址（如 <code>0.0.0.0</code>）时客户端会自动要求配置 <code>--auth user:pass</code>。</p>
+            <p class="qs-note" data-i18n-html="qs_mount_note">若托盘已在运行，可直接在托盘菜单或本地 Web 控制台内挂载；独立命令行挂载时也可通过 <code>--listen 127.0.0.1:18081</code> 指定独立端口。监听非本机地址时需传入 <code>--auth user:pass</code>。</p>
           </div>
 
           <div class="qs-panel" id="qs-fetch">
             <div class="code-block">
               <button class="btn btn-sm copy-abs" data-copy-target="code-fetch" type="button" data-i18n="copy">复制</button>
-              <pre><code id="code-fetch"># 方式 A：使用本地 .Aran 清单，从指定块源拉取密文块并实时解密
-npx aran-cli fetch ./demo.mp4.Aran --cdn https://your-block-cdn.example.com -o ./demo.mp4
+              <pre><code id="code-fetch" data-i18n="code_fetch"># 方式 A：使用本地 .Aran 清单，从指定块源拉取密文块并实时解密
+npx aran-cli fetch --cdn https://your-block-cdn.example.com -o ./demo.mp4 ./demo.mp4.Aran
 
 # 方式 B：直接传入远程 .Aran 清单 URL（也可用 4.5 KB 的 aran-cli-slim）
-npx aran-cli-slim fetch https://your-block-cdn.example.com/demo.mp4.Aran --cdn https://your-block-cdn.example.com -o ./demo.mp4
+npx aran-cli-slim fetch --cdn https://your-block-cdn.example.com -o ./demo.mp4 https://your-block-cdn.example.com/demo.mp4.Aran
 
 # 若清单启用了口令保护：
-npx aran-cli fetch ./secret.zip.Aran --cdn https://your-block-cdn.example.com --password "your-password" -o ./secret.zip</code></pre>
+npx aran-cli fetch --cdn https://your-block-cdn.example.com --password "your-password" -o ./secret.zip ./secret.zip.Aran</code></pre>
             </div>
             <p class="qs-note" data-i18n-html="qs_fetch_note">无需登录账号，兼容任意静态 HTTP 块源或对象存储，内置本地块缓存与原子写盘保护。</p>
           </div>
@@ -798,6 +807,7 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
   <script>
     const i18n = {
       en: {
+        page_title: "Aran — Encrypted Block Storage & Cross-Platform Ecosystem",
         nav_features: "Features",
         nav_quickstart: "Quickstart",
         nav_arch: "Architecture",
@@ -814,6 +824,7 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
         cmd_mount: "Mount Drive",
         copy: "Copy",
         copied: "Copied",
+        copy_failed: "Failed",
         stat_plat: "Desktop Targets (Win / macOS / Linux)",
         stat_sdk: "Core SDK Languages (Go / Rust / Android)",
         stat_proto: "Local Protocols (WinFsp / WebDAV / SMB / NFS)",
@@ -838,8 +849,11 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
         qt_mount: "2. Drive Mount & System Tray",
         qt_fetch: "3. Direct Manifest Decrypt",
         qt_sdk: "4. Multi-Language SDKs (Go / Rust / Android)",
+        code_auth: "# 1. Log in and sync vault & block source config\nnpx aran-cli login --server https://meta.ivjn.us --email you@example.com\n\n# 2. List cloud directories and files\nnpx aran-cli ls /\n\n# 3. Encrypt, deduplicate, and upload a local file\nnpx aran-cli upload ./demo.mp4 /videos/demo.mp4\n\n# 4. Download & decrypt (uses local cache & P2P acceleration)\nnpx aran-cli download /videos/demo.mp4 ./demo-downloaded.mp4\n\n# Export raw .Aran manifest only\nnpx aran-cli download --raw /videos/demo.mp4 ./demo.mp4.Aran",
+        code_mount: "# Option 1: Launch system tray + local Web UI and mount from the UI\nnpx aran-cli\n\n# Option 2: Standalone native WinFsp mount on Windows (no 50 MB limit)\nnpx aran-cli mount --driver winfsp --mount X:\n\n# Guided WinFsp driver installer on Windows\nnpx aran-cli winfsp install\n\n# Headless server / NAS: enable WebDAV + SMB2/3 + NFSv3 + P2P\nnpx aran-cli config set --smb true --nfs true --p2p true\nnpx aran-cli ui --no-open --listen 0.0.0.0:18080 --auth admin:strongpass",
+        code_fetch: "# Option A: Decrypt using a local .Aran manifest from any block source\nnpx aran-cli fetch --cdn https://your-block-cdn.example.com -o ./demo.mp4 ./demo.mp4.Aran\n\n# Option B: Fetch directly from a remote manifest URL (or use 4.5 KB aran-cli-slim)\nnpx aran-cli-slim fetch --cdn https://your-block-cdn.example.com -o ./demo.mp4 https://your-block-cdn.example.com/demo.mp4.Aran\n\n# With passphrase-protected manifests:\nnpx aran-cli fetch --cdn https://your-block-cdn.example.com --password \"your-password\" -o ./secret.zip ./secret.zip.Aran",
         qs_auth_note: "Supports multi-vault (<code>--vault &lt;slug&gt;</code>), custom ciphers (<code>--method AES|SM4|NONE</code>), and chunk sizes (<code>--block-size 4MB</code>).",
-        qs_mount_note: "For LAN safety, binding to non-loopback addresses (such as <code>0.0.0.0</code>) automatically requires <code>--auth user:pass</code>.",
+        qs_mount_note: "If the tray app is already running, mount directly from the tray menu or local Web UI — or pass <code>--listen 127.0.0.1:18081</code> for a standalone mount. Binding non-loopback addresses requires <code>--auth user:pass</code>.",
         qs_fetch_note: "No account login needed. Compatible with any static HTTP block source or object storage, with local caching and atomic file writes.",
         qs_sdk_note: "<code>aran-core</code> provides Go packages, an async Rust crate (<code>rust-sdk/</code>), and a native Android/Kotlin library (<code>android-sdk/</code>) for desktop, mobile, and server apps.",
         arch_title: "Clean, Layered Open-Source Architecture",
@@ -866,6 +880,7 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
       }
     };
 
+    const zhTitle = document.title;
     const zhCache = {};
     document.querySelectorAll("[data-i18n]").forEach((el) => {
       zhCache[el.dataset.i18n] = el.textContent;
@@ -876,11 +891,20 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
 
     let lang = "zh";
     const langBtn = document.getElementById("langToggle");
+    function getCopyLabel() {
+      return lang === "en" ? i18n.en.copy : (zhCache.copy || "复制");
+    }
+
     langBtn.addEventListener("click", () => {
       lang = lang === "zh" ? "en" : "zh";
       langBtn.textContent = lang === "zh" ? "EN" : "中文";
       document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+      document.title = lang === "en" ? i18n.en.page_title : zhTitle;
       document.querySelectorAll("[data-i18n]").forEach((el) => {
+        if (el._copyTimer) {
+          clearTimeout(el._copyTimer);
+          el._copyTimer = null;
+        }
         const k = el.dataset.i18n;
         el.textContent = lang === "en" ? (i18n.en[k] || zhCache[k]) : zhCache[k];
       });
@@ -894,19 +918,31 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
     const heroCmdEl = document.getElementById("heroCmd");
     document.querySelectorAll(".cmd-tabs .cmd-tab").forEach((btn) => {
       btn.addEventListener("click", () => {
-        document.querySelectorAll(".cmd-tabs .cmd-tab").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".cmd-tabs .cmd-tab").forEach((b) => {
+          b.classList.remove("active");
+          b.setAttribute("aria-selected", "false");
+        });
         btn.classList.add("active");
+        btn.setAttribute("aria-selected", "true");
         heroCmdEl.textContent = btn.dataset.cmd;
       });
     });
 
     async function copyText(text, btn) {
+      if (btn._copyTimer) {
+        clearTimeout(btn._copyTimer);
+        btn._copyTimer = null;
+      }
       try {
         await navigator.clipboard.writeText(text);
-        const orig = btn.textContent;
         btn.textContent = lang === "en" ? i18n.en.copied : "已复制";
-        setTimeout(() => { btn.textContent = orig; }, 1400);
-      } catch {}
+      } catch {
+        btn.textContent = lang === "en" ? i18n.en.copy_failed : "复制失败";
+      }
+      btn._copyTimer = setTimeout(() => {
+        btn._copyTimer = null;
+        btn.textContent = getCopyLabel();
+      }, 1400);
     }
 
     document.getElementById("copyHero").addEventListener("click", (e) => {
@@ -916,9 +952,13 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
     // Quickstart tabs
     document.querySelectorAll(".qs-tabs .cmd-tab").forEach((btn) => {
       btn.addEventListener("click", () => {
-        document.querySelectorAll(".qs-tabs .cmd-tab").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".qs-tabs .cmd-tab").forEach((b) => {
+          b.classList.remove("active");
+          b.setAttribute("aria-selected", "false");
+        });
         document.querySelectorAll(".qs-panel").forEach((p) => p.classList.remove("active"));
         btn.classList.add("active");
+        btn.setAttribute("aria-selected", "true");
         document.getElementById("qs-" + btn.dataset.qs).classList.add("active");
       });
     });

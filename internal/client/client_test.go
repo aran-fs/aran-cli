@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/aran-fs/aran-core/aran"
 	arancache "github.com/aran-fs/aran-core/cache"
@@ -271,5 +273,319 @@ func TestUploadAndDownloadFileRoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) || dlRes.Bytes != int64(len(want)) {
 		t.Fatalf("downloaded bytes mismatch: got %d want %d", len(got), len(want))
+	}
+}
+
+func newTestMetaServer(t *testing.T) (*httptest.Server, *sync.Mutex, map[string][]byte) {
+	t.Helper()
+	var mu sync.Mutex
+	blocksMap := make(map[string][]byte)
+	manifests := make(map[string][]byte) // key: vault + ":" + path
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/client/blocks/check":
+			var req struct {
+				Hashes []string `json:"hashes"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			var owned []string
+			mu.Lock()
+			for _, h := range req.Hashes {
+				if _, ok := blocksMap[strings.ToUpper(h)]; ok {
+					owned = append(owned, strings.ToUpper(h))
+				}
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"owned": owned})
+		case r.Method == http.MethodPut && r.URL.Path == "/v1/client/blocks":
+			ct, _ := io.ReadAll(r.Body)
+			h := aran.BlockHash(ct)
+			mu.Lock()
+			blocksMap[h] = ct
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"hash": h})
+		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/client/blocks/"):
+			h := strings.ToUpper(strings.TrimPrefix(r.URL.Path, "/v1/client/blocks/"))
+			mu.Lock()
+			ct, ok := blocksMap[h]
+			mu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write(ct)
+		case strings.HasPrefix(r.URL.Path, "/v1/vaults/") && strings.HasSuffix(r.URL.Path, "/manifests"):
+			parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/vaults/"), "/")
+			vault := parts[0]
+			p := r.URL.Query().Get("path")
+			if r.Method == http.MethodPut {
+				raw, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				manifests[vault+":"+p] = raw
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(TreeNode{Path: p, Name: filepath.Base(p), UpdatedAt: time.Now().UTC()})
+				return
+			}
+			if r.Method == http.MethodGet {
+				mu.Lock()
+				raw, ok := manifests[vault+":"+p]
+				mu.Unlock()
+				if !ok {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write(raw)
+				return
+			}
+		case strings.HasPrefix(r.URL.Path, "/v1/vaults/") && strings.HasSuffix(r.URL.Path, "/tree"):
+			parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/v1/vaults/"), "/")
+			vault := parts[0]
+			mu.Lock()
+			var entries []TreeNode
+			prefix := vault + ":"
+			for k, raw := range manifests {
+				if !strings.HasPrefix(k, prefix) {
+					continue
+				}
+				p := strings.TrimPrefix(k, prefix)
+				m, _ := aran.ParseManifest(raw)
+				sz := int64(0)
+				if m != nil {
+					sz = m.Size
+				}
+				entries = append(entries, TreeNode{
+					Name:          filepath.Base(p),
+					Path:          p,
+					SizeBytes:     sz,
+					ManifestBytes: len(raw),
+					UpdatedAt:     time.Now().UTC(),
+				})
+			}
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"entries": entries})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	return srv, &mu, manifests
+}
+
+func TestManagerSecurityHeadersAndCSRFGuards(t *testing.T) {
+	metaSrv, _, _ := newTestMetaServer(t)
+	defer metaSrv.Close()
+
+	cfg := protocol.DefaultClientConfig(uuid.Nil)
+	cfg.Version = 3
+	cfg.AllowWrite = false
+	cfg.CacheDir = t.TempDir()
+	prof := &Profile{
+		ServerURL:  metaSrv.URL,
+		Token:      "ms_live_test",
+		TenantSlug: "demo",
+		Bundle: &ConfigBundle{
+			Config:        cfg,
+			ProxyFallback: true,
+		},
+	}
+	mgr := NewManager(LocalServerOptions{Profile: prof}, "127.0.0.1:18080")
+	defer mgr.Shutdown()
+	h := mgr.Handler()
+
+	// 1. UI framing & security headers
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/_ui/", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /_ui/ = %d", rec.Code)
+	}
+	if rec.Header().Get("Content-Security-Policy") != "frame-ancestors 'none'" {
+		t.Fatalf("missing frame-ancestors CSP: %q", rec.Header().Get("Content-Security-Policy"))
+	}
+
+	// 2. DNS rebinding Host rejected
+	reqBadHost := httptest.NewRequest(http.MethodGet, "http://evil.attacker.test:18080/_api/status", nil)
+	recBadHost := httptest.NewRecorder()
+	h.ServeHTTP(recBadHost, reqBadHost)
+	if recBadHost.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for foreign Host header, got %d", recBadHost.Code)
+	}
+
+	// 3. Cross-origin mutation rejected
+	reqCSRF := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18080/_api/cache/purge", strings.NewReader(`{"target":"all"}`))
+	reqCSRF.Header.Set("Origin", "https://evil.example")
+	reqCSRF.Header.Set("Content-Type", "application/json")
+	recCSRF := httptest.NewRecorder()
+	h.ServeHTTP(recCSRF, reqCSRF)
+	if recCSRF.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin POST, got %d", recCSRF.Code)
+	}
+
+	// 4. allow_write=false blocks mkdir / move / delete / file PUT
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{http.MethodPost, "/_api/mkdir", `{"path":"/newdir"}`},
+		{http.MethodPost, "/_api/move", `{"src":"/a","dst":"/b"}`},
+		{http.MethodDelete, "/_api/node?path=/a", ""},
+		{http.MethodPut, "/_api/file?vault=default&path=/a.txt", "hello"},
+	} {
+		r := httptest.NewRequest(tc.method, "http://127.0.0.1:18080"+tc.path, strings.NewReader(tc.body))
+		if tc.method != http.MethodPut && tc.body != "" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("%s %s with allow_write=false: got %d, want 403", tc.method, tc.path, w.Code)
+		}
+	}
+
+	// 5. Stale config base_version returns 409 Conflict
+	reqStale := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:18080/_api/config", strings.NewReader(`{"base_version":1,"allow_write":true}`))
+	reqStale.Header.Set("Content-Type", "application/json")
+	recStale := httptest.NewRecorder()
+	h.ServeHTTP(recStale, reqStale)
+	if recStale.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for stale base_version, got %d (%s)", recStale.Code, recStale.Body.String())
+	}
+}
+
+func TestUploadWrapPasswordExplicitVaultAndActiveContentIsolation(t *testing.T) {
+	metaSrv, mu, manifests := newTestMetaServer(t)
+	defer metaSrv.Close()
+
+	cfg := protocol.DefaultClientConfig(uuid.Nil)
+	cfg.AllowWrite = true
+	cfg.WebDAVMode = "raw" // verify /_api/file works regardless of WebDAV mode!
+	cfg.DirectBlockFetch = false
+	cfg.CacheDir = t.TempDir()
+	prof := &Profile{
+		ServerURL:  metaSrv.URL,
+		Token:      "ms_live_test",
+		TenantSlug: "demo",
+		Bundle: &ConfigBundle{
+			Config:        cfg,
+			ProxyFallback: true,
+			Vaults: []VaultInfo{
+				{Slug: "default", Name: "Default", DefaultMethod: "AES", DefaultBlockSize: 1024},
+				{Slug: "secret", Name: "Secret", DefaultMethod: "AES", DefaultBlockSize: 1024, DefaultPassword: "vault-pass-123"},
+			},
+		},
+	}
+	mgr := NewManager(LocalServerOptions{Profile: prof}, "127.0.0.1:18080")
+	defer mgr.Shutdown()
+	h := mgr.Handler()
+
+	// Upload active HTML file explicitly to vault "secret" while active vault is "default"
+	htmlPayload := "<html><script>alert(1)</script></html>"
+	reqPut := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:18080/_api/file?vault=secret&path=/evil.html", strings.NewReader(htmlPayload))
+	recPut := httptest.NewRecorder()
+	h.ServeHTTP(recPut, reqPut)
+	if recPut.Code != http.StatusCreated {
+		t.Fatalf("PUT /_api/file = %d (%s)", recPut.Code, recPut.Body.String())
+	}
+
+	// Verify manifest stored in vault "secret" uses key_wrap (DefaultPassword applied!)
+	mu.Lock()
+	rawManifest, ok := manifests["secret:/evil.html"]
+	mu.Unlock()
+	if !ok {
+		t.Fatalf("manifest not stored in explicit vault 'secret'")
+	}
+	m, err := aran.ParseManifest(rawManifest)
+	if err != nil {
+		t.Fatalf("ParseManifest: %v", err)
+	}
+	if m.KeyWrap == nil {
+		t.Fatalf("expected key_wrap on manifest uploaded to password-protected vault")
+	}
+
+	// Verify GET /_api/file isolates active HTML content with nosniff, sandbox CSP, and attachment disposition
+	reqGet := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/_api/file?vault=secret&path=/evil.html", nil)
+	recGet := httptest.NewRecorder()
+	h.ServeHTTP(recGet, reqGet)
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("GET /_api/file = %d (%s)", recGet.Code, recGet.Body.String())
+	}
+	if recGet.Body.String() != htmlPayload {
+		t.Fatalf("decrypted body mismatch: got %q", recGet.Body.String())
+	}
+	if recGet.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff header")
+	}
+	if !strings.Contains(recGet.Header().Get("Content-Disposition"), "attachment") {
+		t.Fatalf("expected attachment disposition for HTML, got %q", recGet.Header().Get("Content-Disposition"))
+	}
+	if !strings.Contains(recGet.Header().Get("Content-Security-Policy"), "sandbox") {
+		t.Fatalf("expected sandbox CSP for HTML, got %q", recGet.Header().Get("Content-Security-Policy"))
+	}
+}
+
+func TestTruncatedWriteDoesNotCommitAndFailedUnmountRetainsHandle(t *testing.T) {
+	metaSrv, mu, manifests := newTestMetaServer(t)
+	defer metaSrv.Close()
+
+	cfg := protocol.DefaultClientConfig(uuid.Nil)
+	cfg.AllowWrite = true
+	cfg.CacheDir = t.TempDir()
+	prof := &Profile{
+		ServerURL:  metaSrv.URL,
+		Token:      "ms_live_test",
+		TenantSlug: "demo",
+		Bundle:     &ConfigBundle{Config: cfg, ProxyFallback: true},
+	}
+	ls, err := NewLocalServer(LocalServerOptions{Profile: prof})
+	if err != nil {
+		t.Fatalf("NewLocalServer: %v", err)
+	}
+	defer ls.Close()
+
+	// Truncated write (expectedLen=100, only wrote 5 bytes) must NOT commit in Close()
+	wfs := &localWebDAVFS{srv: ls}
+	ctx := context.WithValue(context.Background(), ctxKeyExpectedLen{}, int64(100))
+	f, err := wfs.OpenFile(ctx, "/partial.bin", os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		t.Fatalf("OpenFile: %v", err)
+	}
+	if _, err := f.Write([]byte("short")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if err := f.Close(); !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected ErrUnexpectedEOF on truncated Close, got %v", err)
+	}
+	mu.Lock()
+	_, committed := manifests["default:/partial.bin"]
+	mu.Unlock()
+	if committed {
+		t.Fatalf("truncated write must not commit manifest")
+	}
+
+	// Failed unmount retains handle so retry can succeed
+	mgr := NewManager(LocalServerOptions{Profile: prof}, "127.0.0.1:18080")
+	defer mgr.Shutdown()
+	attempts := 0
+	mgr.mountHandle = &MountHandle{
+		MountPoint: "X:",
+		Driver:     "winfsp",
+		unmountFn: func() error {
+			attempts++
+			if attempts == 1 {
+				return errors.New("drive busy")
+			}
+			return nil
+		},
+	}
+	if err := mgr.UnmountLocal(); err == nil {
+		t.Fatalf("expected first unmount to fail")
+	}
+	if mounted, _, _ := mgr.MountStatus(); !mounted {
+		t.Fatalf("handle must be retained after failed unmount")
+	}
+	if err := mgr.UnmountLocal(); err != nil {
+		t.Fatalf("expected retry unmount to succeed, got %v", err)
+	}
+	if mounted, _, _ := mgr.MountStatus(); mounted {
+		t.Fatalf("handle should be cleared after successful unmount")
 	}
 }

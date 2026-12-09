@@ -41,6 +41,7 @@ type LocalServer struct {
 	bundle       *ConfigBundle
 	vaultSlug    string
 	mode         string // decrypted | raw | both
+	modeOverride bool
 	allowWrite   bool
 	prefetch     int
 	syncInterval time.Duration
@@ -112,6 +113,7 @@ func NewLocalServer(opts LocalServerOptions) (*LocalServer, error) {
 		vault = "default"
 	}
 
+	modeOverride := strings.TrimSpace(opts.Mode) != ""
 	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
 	if mode == "" {
 		mode = cc.WebDAVMode
@@ -166,6 +168,7 @@ func NewLocalServer(opts LocalServerOptions) (*LocalServer, error) {
 		bundle:        bundle,
 		vaultSlug:     vault,
 		mode:          mode,
+		modeOverride:  modeOverride,
 		allowWrite:    cc.AllowWrite,
 		prefetch:      cc.PrefetchAhead,
 		syncInterval:  time.Duration(syncSecs) * time.Second,
@@ -385,6 +388,9 @@ func (s *LocalServer) ApplyBundle(b *ConfigBundle) {
 	if b.Config != nil {
 		s.allowWrite = b.Config.AllowWrite
 		s.prefetch = b.Config.PrefetchAhead
+		if !s.modeOverride && b.Config.WebDAVMode != "" {
+			s.mode = strings.ToLower(strings.TrimSpace(b.Config.WebDAVMode))
+		}
 		if b.Config.SyncIntervalSecs >= 5 {
 			s.syncInterval = time.Duration(b.Config.SyncIntervalSecs) * time.Second
 		}
@@ -438,19 +444,95 @@ func (s *LocalServer) InvalidateTreeCache() {
 	s.dirCacheMu.Unlock()
 }
 
-func (s *LocalServer) currentVaultInfo() *VaultInfo {
+func (s *LocalServer) AllowWrite() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.allowWrite
+}
+
+func (s *LocalServer) vaultInfoBySlug(vault string) *VaultInfo {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if s.bundle == nil {
 		return nil
 	}
 	for i := range s.bundle.Vaults {
-		if strings.EqualFold(s.bundle.Vaults[i].Slug, s.vaultSlug) {
+		if strings.EqualFold(s.bundle.Vaults[i].Slug, vault) {
 			v := s.bundle.Vaults[i]
 			return &v
 		}
 	}
 	return nil
+}
+
+func (s *LocalServer) currentVaultInfo() *VaultInfo {
+	s.mu.RLock()
+	slug := s.vaultSlug
+	s.mu.RUnlock()
+	return s.vaultInfoBySlug(slug)
+}
+
+type ctxKeyExpectedLen struct{}
+
+func isActiveBrowserContent(filePath, contentType string) bool {
+	ct := strings.ToLower(strings.TrimSpace(contentType))
+	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
+		ct = strings.TrimSpace(ct[:idx])
+	}
+	switch {
+	case strings.Contains(ct, "html"),
+		strings.Contains(ct, "svg"),
+		strings.Contains(ct, "xml"),
+		strings.Contains(ct, "javascript"),
+		strings.Contains(ct, "ecmascript"),
+		ct == "application/x-shockwave-flash":
+		return true
+	}
+	switch strings.ToLower(path.Ext(filePath)) {
+	case ".html", ".htm", ".xhtml", ".shtml", ".svg", ".svgz", ".xml", ".xsl", ".xslt", ".js", ".mjs", ".cjs", ".swf":
+		return true
+	}
+	return false
+}
+
+// safeContentResponseWriter hardens GET/HEAD responses served on the same origin as /_api/*
+// against stored XSS from untrusted HTML/SVG/XML files.
+type safeContentResponseWriter struct {
+	http.ResponseWriter
+	reqPath     string
+	wroteHeader bool
+}
+
+func (w *safeContentResponseWriter) applySafetyHeaders() {
+	h := w.Header()
+	h.Set("X-Content-Type-Options", "nosniff")
+	if isActiveBrowserContent(w.reqPath, h.Get("Content-Type")) {
+		h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
+		if h.Get("Content-Disposition") == "" {
+			name := path.Base(w.reqPath)
+			if name == "" || name == "/" || name == "." {
+				name = "download"
+			}
+			h.Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": name}))
+		}
+	}
+}
+
+func (w *safeContentResponseWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		if code >= 200 && code < 300 {
+			w.applySafetyHeaders()
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *safeContentResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
 }
 
 // Handler returns the local HTTP/WebDAV handler:
@@ -520,15 +602,26 @@ func (s *LocalServer) Handler() http.Handler {
 		mode := s.mode
 		s.mu.RUnlock()
 
+		// Pass expected Content-Length on PUT so localWriteFile refuses to commit truncated uploads.
+		if r.Method == http.MethodPut && r.ContentLength >= 0 {
+			r = r.WithContext(context.WithValue(r.Context(), ctxKeyExpectedLen{}, r.ContentLength))
+		}
+
+		// Harden GET/HEAD responses against same-origin active content (HTML/SVG/XML XSS).
+		outW := w
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			outW = &safeContentResponseWriter{ResponseWriter: w, reqPath: r.URL.Path}
+		}
+
 		if mode == "raw" {
-			rootRawHandler.ServeHTTP(w, r)
+			rootRawHandler.ServeHTTP(outW, r)
 			return
 		}
 		if mode == "both" && (r.URL.Path == "/raw" || strings.HasPrefix(r.URL.Path, "/raw/")) {
-			rawHandler.ServeHTTP(w, r)
+			rawHandler.ServeHTTP(outW, r)
 			return
 		}
-		decHandler.ServeHTTP(w, r)
+		decHandler.ServeHTTP(outW, r)
 	})
 }
 
@@ -717,15 +810,20 @@ func (f *localWebDAVFS) OpenFile(ctx context.Context, name string, flag int, _ o
 		if err != nil {
 			return nil, err
 		}
+		expectedLen := int64(-1)
+		if v, ok := ctx.Value(ctxKeyExpectedLen{}).(int64); ok {
+			expectedLen = v
+		}
 		f.srv.mu.RLock()
 		capturedVault := f.srv.vaultSlug
 		f.srv.mu.RUnlock()
 		return &localWriteFile{
-			fs:      f,
-			ctx:     ctx,
-			vault:   capturedVault,
-			logical: logical,
-			tmp:     tmp,
+			fs:          f,
+			ctx:         ctx,
+			vault:       capturedVault,
+			logical:     logical,
+			tmp:         tmp,
+			expectedLen: expectedLen,
 		}, nil
 	}
 
@@ -765,18 +863,18 @@ func (f *localWebDAVFS) OpenFile(ctx context.Context, name string, flag int, _ o
 	}, nil
 }
 
-func (s *LocalServer) loadManifestCached(ctx context.Context, node *TreeNode) ([]byte, error) {
+func (s *LocalServer) loadManifestForVault(ctx context.Context, vault string, node *TreeNode) ([]byte, error) {
 	if len(node.Manifest) > 0 {
 		return []byte(node.Manifest), nil
 	}
-	mKey := node.Path + "@" + node.ETag
+	mKey := vault + ":" + node.Path + "@" + node.ETag
 	s.dirCacheMu.RLock()
 	cached, hit := s.manifestCache[mKey]
 	s.dirCacheMu.RUnlock()
 	if hit {
 		return cached, nil
 	}
-	manifestBytes, err := s.api.GetManifest(ctx, s.vaultSlug, node.Path)
+	manifestBytes, err := s.api.GetManifest(ctx, vault, node.Path)
 	if err != nil {
 		return nil, err
 	}
@@ -786,8 +884,15 @@ func (s *LocalServer) loadManifestCached(ctx context.Context, node *TreeNode) ([
 	return manifestBytes, nil
 }
 
-func (s *LocalServer) openDecryptedReader(ctx context.Context, node *TreeNode) (*aran.Reader, error) {
-	manifestBytes, err := s.loadManifestCached(ctx, node)
+func (s *LocalServer) loadManifestCached(ctx context.Context, node *TreeNode) ([]byte, error) {
+	s.mu.RLock()
+	vault := s.vaultSlug
+	s.mu.RUnlock()
+	return s.loadManifestForVault(ctx, vault, node)
+}
+
+func (s *LocalServer) openDecryptedReaderForVault(ctx context.Context, vault string, node *TreeNode) (*aran.Reader, error) {
+	manifestBytes, err := s.loadManifestForVault(ctx, vault, node)
 	if err != nil {
 		return nil, err
 	}
@@ -796,7 +901,7 @@ func (s *LocalServer) openDecryptedReader(ctx context.Context, node *TreeNode) (
 		return nil, err
 	}
 	var explicitKey, explicitPass []byte
-	if vi := s.currentVaultInfo(); vi != nil {
+	if vi := s.vaultInfoBySlug(vault); vi != nil {
 		if vi.DefaultKey != "" {
 			explicitKey = []byte(vi.DefaultKey)
 		}
@@ -823,6 +928,63 @@ func (s *LocalServer) openDecryptedReader(ctx context.Context, node *TreeNode) (
 	s.mu.RUnlock()
 
 	return aran.NewReader(ctx, manifest, effKey, s.fetcher, prefetch), nil
+}
+
+func (s *LocalServer) openDecryptedReader(ctx context.Context, node *TreeNode) (*aran.Reader, error) {
+	s.mu.RLock()
+	vault := s.vaultSlug
+	s.mu.RUnlock()
+	return s.openDecryptedReaderForVault(ctx, vault, node)
+}
+
+// commitFileToVault encrypts (or validates raw manifest) from r and stores it into an explicit vault/path.
+func (s *LocalServer) commitFileToVault(ctx context.Context, vault, logical string, rawMode bool, r io.Reader) error {
+	if rawMode {
+		raw, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		if _, err := aran.ParseManifest(raw); err != nil {
+			return fmt.Errorf("invalid .Aran manifest: %w", err)
+		}
+		if _, err := s.api.PutManifest(ctx, vault, logical, raw); err != nil {
+			return err
+		}
+		s.InvalidateTreeCache()
+		return nil
+	}
+
+	method := "AES"
+	blockSize := aran.DefaultBlockSize
+	var key, wrapPass []byte
+	if vi := s.vaultInfoBySlug(vault); vi != nil {
+		if vi.DefaultMethod != "" {
+			method = vi.DefaultMethod
+		}
+		if vi.DefaultBlockSize > 0 {
+			blockSize = vi.DefaultBlockSize
+		}
+		if vi.DefaultKey != "" {
+			key = []byte(vi.DefaultKey)
+		}
+		if vi.DefaultPassword != "" {
+			wrapPass = []byte(vi.DefaultPassword)
+		}
+	}
+	_, rawManifest, err := aran.EncryptStream(ctx, r, aran.EncryptOptions{
+		Method:       method,
+		BlockSize:    blockSize,
+		Key:          key,
+		WrapPassword: wrapPass,
+	}, s.fetcher)
+	if err != nil {
+		return err
+	}
+	if _, err := s.api.PutManifest(ctx, vault, logical, rawManifest); err != nil {
+		return err
+	}
+	s.InvalidateTreeCache()
+	return nil
 }
 
 // --- FileInfo & File Adapters ---
@@ -1021,13 +1183,15 @@ func (f *localDecryptedReadFile) Readdir(int) ([]fs.FileInfo, error) { return ni
 func (f *localDecryptedReadFile) Stat() (os.FileInfo, error)         { return f.info, nil }
 
 type localWriteFile struct {
-	fs      *localWebDAVFS
-	ctx     context.Context
-	vault   string
-	logical string
-	tmp     *os.File
-	written int64
-	closed  bool
+	fs          *localWebDAVFS
+	ctx         context.Context
+	vault       string
+	logical     string
+	tmp         *os.File
+	written     int64
+	expectedLen int64
+	writeErr    error
+	closed      bool
 }
 
 func (f *localWriteFile) Read(p []byte) (int, error)              { return f.tmp.Read(p) }
@@ -1039,6 +1203,9 @@ func (f *localWriteFile) Stat() (os.FileInfo, error) {
 func (f *localWriteFile) Write(p []byte) (int, error) {
 	n, err := f.tmp.Write(p)
 	f.written += int64(n)
+	if err != nil && f.writeErr == nil {
+		f.writeErr = err
+	}
 	return n, err
 }
 
@@ -1051,70 +1218,11 @@ func (f *localWriteFile) targetVault() string {
 	return f.fs.srv.vaultSlug
 }
 
-func (f *localWriteFile) vaultInfoFor(vault string) *VaultInfo {
-	f.fs.srv.mu.RLock()
-	defer f.fs.srv.mu.RUnlock()
-	if f.fs.srv.bundle == nil {
-		return nil
-	}
-	for i := range f.fs.srv.bundle.Vaults {
-		if f.fs.srv.bundle.Vaults[i].Slug == vault {
-			v := f.fs.srv.bundle.Vaults[i]
-			return &v
-		}
-	}
-	return nil
-}
-
 func (f *localWriteFile) commit() error {
 	if _, err := f.tmp.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
-	vault := f.targetVault()
-
-	if f.fs.rawMode {
-		raw, err := io.ReadAll(f.tmp)
-		if err != nil {
-			return err
-		}
-		if _, err := aran.ParseManifest(raw); err != nil {
-			return fmt.Errorf("invalid .Aran manifest: %w", err)
-		}
-		if _, err := f.fs.srv.api.PutManifest(f.ctx, vault, f.logical, raw); err != nil {
-			return err
-		}
-		f.fs.srv.InvalidateTreeCache()
-		return nil
-	}
-
-	// Decrypted mode: encrypt locally -> upload blocks (direct or proxy) -> save .Aran manifest on MetaServer!
-	method := "AES"
-	blockSize := aran.DefaultBlockSize
-	var key []byte
-	if vi := f.vaultInfoFor(vault); vi != nil {
-		if vi.DefaultMethod != "" {
-			method = vi.DefaultMethod
-		}
-		if vi.DefaultBlockSize > 0 {
-			blockSize = vi.DefaultBlockSize
-		}
-		if vi.DefaultKey != "" {
-			key = []byte(vi.DefaultKey)
-		}
-	}
-	_, rawManifest, err := aran.EncryptStream(f.ctx, f.tmp, aran.EncryptOptions{
-		Method:    method,
-		BlockSize: blockSize,
-		Key:       key,
-	}, f.fs.srv.fetcher)
-	if err != nil {
-		return err
-	}
-	if _, err := f.fs.srv.api.PutManifest(f.ctx, vault, f.logical, rawManifest); err != nil {
-		return err
-	}
-	f.fs.srv.InvalidateTreeCache()
-	return nil
+	return f.fs.srv.commitFileToVault(f.ctx, f.targetVault(), f.logical, f.fs.rawMode, f.tmp)
 }
 
 func (f *localWriteFile) Close() error {
@@ -1125,5 +1233,15 @@ func (f *localWriteFile) Close() error {
 	tmpPath := f.tmp.Name()
 	defer os.Remove(tmpPath)
 	defer f.tmp.Close()
+	// Never commit truncated/aborted writes if staging failed or request was cancelled.
+	if f.writeErr != nil {
+		return f.writeErr
+	}
+	if err := f.ctx.Err(); err != nil {
+		return err
+	}
+	if f.expectedLen >= 0 && f.written != f.expectedLen {
+		return io.ErrUnexpectedEOF
+	}
 	return f.commit()
 }

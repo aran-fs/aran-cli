@@ -1,15 +1,20 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"runtime"
 	"strings"
 	"sync"
@@ -33,6 +38,8 @@ type Manager struct {
 	defaultOpts LocalServerOptions
 
 	mu          sync.RWMutex
+	mountOpMu   sync.Mutex
+	mountBusy   bool
 	localSrv    *LocalServer
 	syncCancel  context.CancelFunc
 	mountHandle *MountHandle
@@ -140,14 +147,25 @@ func (m *Manager) MountLocal(mountPoint, driver, mode string, readOnly bool) (*M
 	if ls == nil {
 		return nil, errors.New("请先登录账号再挂载")
 	}
+	if !m.mountOpMu.TryLock() {
+		return nil, errors.New("挂载或卸载操作正在进行中，请稍候")
+	}
+	defer m.mountOpMu.Unlock()
+
 	m.mu.Lock()
 	if m.mountHandle != nil {
 		mp := m.mountHandle.MountPoint
 		m.mu.Unlock()
 		return nil, fmt.Errorf("当前已挂载在 %s，请先卸载", mp)
 	}
+	m.mountBusy = true
 	bound := m.boundAddr
 	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.mountBusy = false
+		m.mu.Unlock()
+	}()
 
 	if bound == "" {
 		return nil, errors.New("本地监听地址未知")
@@ -217,16 +235,40 @@ func (m *Manager) MountLocal(mountPoint, driver, mode string, readOnly bool) (*M
 }
 
 // UnmountLocal cleanly unmounts the currently active OS mount.
+// If the OS unmount call fails, the handle is retained so the user can retry.
 func (m *Manager) UnmountLocal() error {
+	if !m.mountOpMu.TryLock() {
+		return errors.New("挂载或卸载操作正在进行中，请稍候")
+	}
+	defer m.mountOpMu.Unlock()
+
 	m.mu.Lock()
 	mh := m.mountHandle
-	m.mountHandle = nil
-	m.mountErr = ""
-	m.mu.Unlock()
 	if mh == nil {
+		m.mu.Unlock()
 		return nil
 	}
-	return mh.Unmount()
+	m.mountBusy = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.mountBusy = false
+		m.mu.Unlock()
+	}()
+
+	if err := mh.Unmount(); err != nil {
+		m.mu.Lock()
+		m.mountErr = err.Error()
+		m.mu.Unlock()
+		return err
+	}
+	m.mu.Lock()
+	if m.mountHandle == mh {
+		m.mountHandle = nil
+	}
+	m.mountErr = ""
+	m.mu.Unlock()
+	return nil
 }
 
 // ToggleMount mounts if unmounted, or unmounts if currently mounted.
@@ -290,7 +332,15 @@ func (m *Manager) Handler() http.Handler {
 
 		// Embedded Web UI
 		if r.URL.Path == "/_ui" || r.URL.Path == "/_ui/" {
+			if !m.validateHostHeader(r) {
+				writeLocalError(w, http.StatusForbidden, "forbidden Host header")
+				return
+			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+			w.Header().Set("X-Frame-Options", "DENY")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.Header().Set("Referrer-Policy", "no-referrer")
 			_, _ = w.Write([]byte(clientUIHTML))
 			return
 		}
@@ -321,8 +371,91 @@ func (m *Manager) Handler() http.Handler {
 	})
 }
 
+func isLoopbackHost(h string) bool {
+	h = strings.ToLower(strings.TrimSpace(h))
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
+	if h == "" || h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func extractHostOnly(hostPort string) string {
+	hostPort = strings.TrimSpace(hostPort)
+	if hostPort == "" {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(hostPort); err == nil {
+		return strings.ToLower(strings.Trim(h, "[]"))
+	}
+	return strings.ToLower(strings.Trim(hostPort, "[]"))
+}
+
+// validateHostHeader blocks DNS-rebinding attacks against loopback-bound management listeners.
+func (m *Manager) validateHostHeader(r *http.Request) bool {
+	m.mu.RLock()
+	bound := m.boundAddr
+	m.mu.RUnlock()
+	if bound == "" {
+		return true
+	}
+	boundHost := extractHostOnly(bound)
+	// Wildcard listeners (0.0.0.0 / ::) are accessed over LAN IPs/hostnames (and require --auth).
+	if boundHost == "" || boundHost == "0.0.0.0" || boundHost == "::" {
+		return true
+	}
+	reqHost := extractHostOnly(r.Host)
+	if reqHost == "" {
+		return true
+	}
+	if isLoopbackHost(boundHost) {
+		return isLoopbackHost(reqHost)
+	}
+	return reqHost == boundHost || isLoopbackHost(reqHost)
+}
+
+func (m *Manager) validateManagementRequest(w http.ResponseWriter, r *http.Request, allowBinaryBody bool) bool {
+	if !m.validateHostHeader(r) {
+		writeLocalError(w, http.StatusForbidden, "forbidden Host header")
+		return false
+	}
+	if r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions {
+		return true
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+			writeLocalError(w, http.StatusForbidden, "cross-origin management request blocked")
+			return false
+		}
+	}
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" {
+		if sfs != "same-origin" && sfs != "none" {
+			writeLocalError(w, http.StatusForbidden, "cross-site management request blocked")
+			return false
+		}
+	}
+	if !allowBinaryBody {
+		ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+		if strings.HasPrefix(ct, "application/x-www-form-urlencoded") ||
+			strings.HasPrefix(ct, "multipart/form-data") ||
+			strings.HasPrefix(ct, "text/plain") {
+			writeLocalError(w, http.StatusUnsupportedMediaType, "JSON content-type required")
+			return false
+		}
+	}
+	return true
+}
+
 func (m *Manager) handleAPI(w http.ResponseWriter, r *http.Request) {
 	sub := strings.TrimPrefix(r.URL.Path, "/_api")
+	if !m.validateManagementRequest(w, r, sub == "/file") {
+		return
+	}
 	switch {
 	case sub == "/status" && r.Method == http.MethodGet:
 		m.apiStatus(w, r)
@@ -346,6 +479,10 @@ func (m *Manager) handleAPI(w http.ResponseWriter, r *http.Request) {
 		m.apiPurgeCache(w, r)
 	case sub == "/tree" && r.Method == http.MethodGet:
 		m.apiTree(w, r)
+	case sub == "/file" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
+		m.apiFileGet(w, r)
+	case sub == "/file" && r.Method == http.MethodPut:
+		m.apiFilePut(w, r)
 	case sub == "/mkdir" && r.Method == http.MethodPost:
 		m.apiMkdir(w, r)
 	case sub == "/move" && r.Method == http.MethodPost:
@@ -357,10 +494,11 @@ func (m *Manager) handleAPI(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (m *Manager) apiStatus(w http.ResponseWriter, _ *http.Request) {
+func (m *Manager) apiStatus(w http.ResponseWriter, r *http.Request) {
 	m.mu.RLock()
 	ls := m.localSrv
 	mh := m.mountHandle
+	mountBusy := m.mountBusy
 	mountMode := m.mountMode
 	mountErr := m.mountErr
 	bound := m.boundAddr
@@ -368,11 +506,21 @@ func (m *Manager) apiStatus(w http.ResponseWriter, _ *http.Request) {
 
 	baseURL := ""
 	if bound != "" {
-		baseURL = "http://" + localConnectAddr(bound)
+		boundHost := extractHostOnly(bound)
+		if (boundHost == "" || boundHost == "0.0.0.0" || boundHost == "::") && r != nil && r.Host != "" {
+			scheme := "http"
+			if r.TLS != nil {
+				scheme = "https"
+			}
+			baseURL = scheme + "://" + r.Host
+		} else {
+			baseURL = "http://" + localConnectAddr(bound)
+		}
 	}
 
 	mountInfo := map[string]any{
 		"mounted":       mh != nil,
+		"busy":          mountBusy,
 		"default_point": DefaultMountPoint(),
 		"hint":          MountHint(baseURL+"/", DefaultMountPoint()),
 		"last_error":    mountErr,
@@ -401,6 +549,7 @@ func (m *Manager) apiStatus(w http.ResponseWriter, _ *http.Request) {
 	bundle := ls.bundle
 	vaultSlug := ls.vaultSlug
 	mode := ls.mode
+	allowWrite := ls.allowWrite
 	prof := ls.profile
 	ls.mu.RUnlock()
 
@@ -439,6 +588,18 @@ func (m *Manager) apiStatus(w http.ResponseWriter, _ *http.Request) {
 		cacheStats = ls.cache.Stats()
 	}
 
+	davDec := ""
+	davRaw := ""
+	switch mode {
+	case "raw":
+		davRaw = baseURL + "/"
+	case "decrypted":
+		davDec = baseURL + "/"
+	default:
+		davDec = baseURL + "/"
+		davRaw = baseURL + "/raw/"
+	}
+
 	writeLocalJSON(w, http.StatusOK, map[string]any{
 		"logged_in":        true,
 		"os":               runtime.GOOS,
@@ -448,9 +609,10 @@ func (m *Manager) apiStatus(w http.ResponseWriter, _ *http.Request) {
 		"tenant_slug":      prof.TenantSlug,
 		"vault":            vaultSlug,
 		"mode":             mode,
+		"allow_write":      allowWrite,
 		"webdav_base":      baseURL,
-		"webdav_decrypted": baseURL + "/",
-		"webdav_raw":       baseURL + "/raw/",
+		"webdav_decrypted": davDec,
+		"webdav_raw":       davRaw,
 		"config":           cfg,
 		"vaults":           vaults,
 		"block_sources":    sources,
@@ -597,6 +759,24 @@ func (m *Manager) apiUpdateConfig(w http.ResponseWriter, r *http.Request) {
 		writeLocalError(w, http.StatusBadRequest, "invalid json")
 		return
 	}
+	if bvRaw, hasBV := patch["base_version"]; hasBV {
+		delete(patch, "base_version")
+		var baseVer int64
+		switch v := bvRaw.(type) {
+		case float64:
+			baseVer = int64(v)
+		}
+		ls.mu.RLock()
+		curVer := int64(0)
+		if ls.bundle != nil && ls.bundle.Config != nil {
+			curVer = ls.bundle.Config.Version
+		}
+		ls.mu.RUnlock()
+		if baseVer > 0 && curVer > 0 && baseVer != curVer {
+			writeLocalError(w, http.StatusConflict, fmt.Sprintf("云端配置已被其他设备更新至 v%d（当前表单基于 v%d），请先重新拉取最新配置", curVer, baseVer))
+			return
+		}
+	}
 	if _, err := ls.api.PushConfig(r.Context(), patch); err != nil {
 		writeLocalError(w, http.StatusBadRequest, err.Error())
 		return
@@ -608,7 +788,9 @@ func (m *Manager) apiUpdateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if b.Config != nil && b.Config.WebDAVMode != "" {
 		ls.mu.Lock()
-		ls.mode = b.Config.WebDAVMode
+		if !ls.modeOverride {
+			ls.mode = strings.ToLower(strings.TrimSpace(b.Config.WebDAVMode))
+		}
 		ls.mu.Unlock()
 	}
 	if b.Config != nil {
@@ -669,7 +851,7 @@ func (m *Manager) apiMount(w http.ResponseWriter, r *http.Request) {
 		code := http.StatusBadRequest
 		if strings.Contains(err.Error(), "请先登录") {
 			code = http.StatusUnauthorized
-		} else if strings.Contains(err.Error(), "已挂载") {
+		} else if strings.Contains(err.Error(), "已挂载") || strings.Contains(err.Error(), "正在进行中") {
 			code = http.StatusConflict
 		}
 		writeLocalError(w, code, err.Error())
@@ -769,10 +951,162 @@ func (m *Manager) apiTree(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (m *Manager) apiFileGet(w http.ResponseWriter, r *http.Request) {
+	ls := m.LocalServer()
+	if ls == nil {
+		writeLocalError(w, http.StatusUnauthorized, "not logged in")
+		return
+	}
+	vault := strings.TrimSpace(r.URL.Query().Get("vault"))
+	if vault == "" {
+		ls.mu.RLock()
+		vault = ls.vaultSlug
+		ls.mu.RUnlock()
+	}
+	normPath, err := protocol.NormalizePath(r.URL.Query().Get("path"))
+	if err != nil || normPath == "/" {
+		writeLocalError(w, http.StatusBadRequest, "valid file path is required")
+		return
+	}
+	rawMode := r.URL.Query().Get("raw") == "1" || strings.EqualFold(r.URL.Query().Get("raw"), "true")
+	forceDownload := r.URL.Query().Get("download") == "1" || strings.EqualFold(r.URL.Query().Get("download"), "true")
+
+	parentPath, baseName := protocol.SplitPath(normPath)
+	entries, err := ls.api.ListTree(r.Context(), vault, parentPath, false)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			writeLocalError(w, http.StatusNotFound, "file not found")
+			return
+		}
+		writeLocalError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	var node *TreeNode
+	for i := range entries {
+		if entries[i].Path == normPath {
+			cp := entries[i]
+			node = &cp
+			break
+		}
+	}
+	if node == nil || node.IsDir {
+		writeLocalError(w, http.StatusNotFound, "file not found")
+		return
+	}
+
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if rawMode {
+		rawBytes, err := ls.loadManifestForVault(r.Context(), vault, node)
+		if err != nil {
+			writeLocalError(w, http.StatusBadGateway, err.Error())
+			return
+		}
+		dlName := node.AranName
+		if dlName == "" {
+			dlName = baseName + ".Aran"
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if forceDownload {
+			w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": dlName}))
+		}
+		http.ServeContent(w, r, dlName, node.UpdatedAt, bytes.NewReader(rawBytes))
+		return
+	}
+
+	reader, err := ls.openDecryptedReaderForVault(r.Context(), vault, node)
+	if err != nil {
+		writeLocalError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	defer reader.Close()
+
+	ct := strings.TrimSpace(node.ContentType)
+	if ct == "" {
+		if ext := path.Ext(node.Name); ext != "" {
+			ct = mime.TypeByExtension(ext)
+		}
+		if ct == "" {
+			ct = "application/octet-stream"
+		}
+	}
+	w.Header().Set("Content-Type", ct)
+	if forceDownload || isActiveBrowserContent(node.Name, ct) {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": node.Name}))
+	}
+	http.ServeContent(w, r, node.Name, node.UpdatedAt, reader)
+}
+
+func (m *Manager) apiFilePut(w http.ResponseWriter, r *http.Request) {
+	ls := m.LocalServer()
+	if ls == nil {
+		writeLocalError(w, http.StatusUnauthorized, "not logged in")
+		return
+	}
+	if !ls.AllowWrite() {
+		writeLocalError(w, http.StatusForbidden, "当前配置已禁用本地写入 (allow_write=false)")
+		return
+	}
+	vault := strings.TrimSpace(r.URL.Query().Get("vault"))
+	if vault == "" {
+		ls.mu.RLock()
+		vault = ls.vaultSlug
+		ls.mu.RUnlock()
+	}
+	rawMode := r.URL.Query().Get("raw") == "1" || strings.EqualFold(r.URL.Query().Get("raw"), "true")
+	normPath, err := protocol.NormalizePath(r.URL.Query().Get("path"))
+	if err != nil || normPath == "/" {
+		writeLocalError(w, http.StatusBadRequest, "valid file path is required")
+		return
+	}
+	logical := normPath
+	if rawMode {
+		if stripped, ok := protocol.StripAranSuffix(normPath); ok {
+			logical = stripped
+		}
+	}
+
+	tmp, err := os.CreateTemp("", "aran-ui-put-*")
+	if err != nil {
+		writeLocalError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	defer tmp.Close()
+
+	n, copyErr := io.Copy(tmp, r.Body)
+	if copyErr != nil {
+		writeLocalError(w, http.StatusBadRequest, "upload stream interrupted: "+copyErr.Error())
+		return
+	}
+	if r.Context().Err() != nil {
+		writeLocalError(w, http.StatusRequestTimeout, "upload cancelled")
+		return
+	}
+	if r.ContentLength >= 0 && n != r.ContentLength {
+		writeLocalError(w, http.StatusBadRequest, "incomplete upload body")
+		return
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		writeLocalError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := ls.commitFileToVault(r.Context(), vault, logical, rawMode, tmp); err != nil {
+		writeLocalError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeLocalJSON(w, http.StatusCreated, map[string]any{"ok": true, "vault": vault, "path": logical})
+}
+
 func (m *Manager) apiMkdir(w http.ResponseWriter, r *http.Request) {
 	ls := m.LocalServer()
 	if ls == nil {
 		writeLocalError(w, http.StatusUnauthorized, "not logged in")
+		return
+	}
+	if !ls.AllowWrite() {
+		writeLocalError(w, http.StatusForbidden, "当前配置已禁用本地写入 (allow_write=false)")
 		return
 	}
 	var req struct {
@@ -796,6 +1130,10 @@ func (m *Manager) apiMove(w http.ResponseWriter, r *http.Request) {
 		writeLocalError(w, http.StatusUnauthorized, "not logged in")
 		return
 	}
+	if !ls.AllowWrite() {
+		writeLocalError(w, http.StatusForbidden, "当前配置已禁用本地写入 (allow_write=false)")
+		return
+	}
 	var req struct {
 		Src string `json:"src"`
 		Dst string `json:"dst"`
@@ -816,6 +1154,10 @@ func (m *Manager) apiDelete(w http.ResponseWriter, r *http.Request) {
 	ls := m.LocalServer()
 	if ls == nil {
 		writeLocalError(w, http.StatusUnauthorized, "not logged in")
+		return
+	}
+	if !ls.AllowWrite() {
+		writeLocalError(w, http.StatusForbidden, "当前配置已禁用本地写入 (allow_write=false)")
 		return
 	}
 	p := r.URL.Query().Get("path")
