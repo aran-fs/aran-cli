@@ -43,15 +43,15 @@ jobs:
             goarch: arm64
             cgo: "0"
             out: aran-client-windows-arm64.exe
-          - runner: macos-14
+          - runner: macos-latest
             goos: darwin
             goarch: arm64
             cgo: "1"
             out: aran-client-darwin-arm64
-          - runner: macos-13
+          - runner: ubuntu-latest
             goos: darwin
             goarch: amd64
-            cgo: "1"
+            cgo: "0"
             out: aran-client-darwin-amd64
     runs-on: ${{ matrix.runner }}
     steps:
