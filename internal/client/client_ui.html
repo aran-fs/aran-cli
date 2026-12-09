@@ -3,240 +3,772 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Aran Client — 本地缓存 WebDAV 与全端挂载控制台</title>
+<title>Aran Client — 本地缓存与全平台控制台</title>
 <style>
   :root {
-    --bg: #0b1020; --card: #121a30; --card2: #0f162a; --line: #233055;
-    --text: #e6ecff; --muted: #93a4cc; --accent: #4f7cff; --accent2: #7c5cff;
-    --ok: #22c55e; --warn: #f59e0b; --err: #ef4444; --code-bg: #090e1d;
+    --bg: #070b14;
+    --bg-elev: #0c1324;
+    --card: rgba(16, 24, 43, 0.78);
+    --card-solid: #10182b;
+    --card2: rgba(9, 14, 28, 0.72);
+    --line: rgba(148, 163, 184, 0.16);
+    --line-strong: rgba(56, 189, 248, 0.42);
+    --text: #eef2ff;
+    --muted: #94a3b8;
+    --cyan: #38bdf8;
+    --indigo: #818cf8;
+    --accent: #0ea5e9;
+    --accent2: #6366f1;
+    --ok: #34d399;
+    --warn: #fbbf24;
+    --err: #f87171;
+    --code-bg: #060a14;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", Roboto, sans-serif;
   }
   * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
   body {
-    margin: 0; font: 14px/1.6 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    margin: 0;
+    font: 14px/1.6 var(--sans);
     background:
-      radial-gradient(850px 380px at 15% -8%, rgba(79,124,255,.18), transparent 60%),
-      radial-gradient(650px 340px at 90% 0%, rgba(124,92,255,.14), transparent 55%),
+      radial-gradient(ellipse 75% 45% at 18% -10%, rgba(56, 189, 248, 0.15), transparent 60%),
+      radial-gradient(ellipse 60% 40% at 88% 0%, rgba(129, 140, 248, 0.13), transparent 58%),
       var(--bg);
     color: var(--text);
+    min-height: 100vh;
   }
-  a { color: #93b4ff; text-decoration: none; }
+  a { color: #7dd3fc; text-decoration: none; }
   a:hover { text-decoration: underline; }
-  .wrap { max-width: 1180px; margin: 0 auto; padding: 20px 18px 60px; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; margin-bottom: 16px; }
-  .topbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 18px; flex-wrap: wrap; }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; }
-  .logo-dot {
-    width: 30px; height: 30px; border-radius: 9px;
-    background: linear-gradient(135deg, var(--accent), var(--accent2));
-    display: grid; place-items: center; color: #fff; font-size: 14px;
-    box-shadow: 0 4px 16px rgba(79,124,255,.35);
-  }
-  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px; font-size: 12px; background: #1c2747; color: var(--muted); }
-  .pill.ok { background: rgba(34,197,94,.16); color: #86efac; }
-  .pill.warn { background: rgba(245,158,11,.16); color: #fcd34d; }
-  .pill.err { background: rgba(239,68,68,.16); color: #fca5a5; }
-  .pill.blue { background: rgba(79,124,255,.18); color: #93b4ff; }
-  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
-  .dot.ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(34,197,94,.22); }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-bottom: 16px; }
-  .stat-val { font-size: 20px; font-weight: 700; margin-top: 4px; }
-  .muted { color: var(--muted); font-size: 12px; }
-  h2, h3 { margin: 0 0 10px; font-size: 16px; }
-  .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; border-bottom: 1px solid var(--line); padding-bottom: 10px; }
-  .tab-btn { background: transparent; color: var(--muted); border: 1px solid transparent; padding: 7px 14px; border-radius: 9px; cursor: pointer; font-weight: 600; font-size: 13px; }
-  .tab-btn.active { background: rgba(79,124,255,.2); color: #fff; border-color: rgba(79,124,255,.45); }
-  input, select {
-    background: #0d1428; border: 1px solid var(--line); color: var(--text);
-    border-radius: 9px; padding: 8px 11px; font-size: 13px; outline: none; font-family: inherit;
-  }
-  input:focus, select:focus { border-color: var(--accent); }
-  button {
-    background: var(--accent); color: #fff; border: 0; border-radius: 9px;
-    padding: 8px 14px; font-size: 13px; font-weight: 600; cursor: pointer;
-  }
-  button.sec { background: #1e2a4a; color: var(--text); border: 1px solid var(--line); }
-  button.ok { background: linear-gradient(135deg, #16a34a, #22c55e); color: #fff; }
-  button.danger { background: rgba(239,68,68,.18); color: #fca5a5; border: 1px solid rgba(239,68,68,.35); }
-  button.sm { padding: 4px 10px; font-size: 12px; border-radius: 7px; }
-  button:hover { filter: brightness(1.08); }
-  button:disabled { opacity: .55; cursor: not-allowed; }
-  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-  .field { display: flex; flex-direction: column; gap: 5px; margin-bottom: 11px; }
-  .bar-bg { height: 7px; background: #0c1326; border-radius: 999px; overflow: hidden; margin-top: 8px; border: 1px solid var(--line); }
-  .bar-fill { height: 100%; background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: width .25s ease; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--line); vertical-align: middle; }
-  th { color: var(--muted); font-weight: 600; }
-  tr:hover td { background: rgba(255,255,255,.02); }
-  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--code-bg); padding: 2px 6px; border-radius: 5px; font-size: 12px; }
-  pre { margin: 8px 0 0; padding: 11px 13px; border-radius: 9px; background: var(--code-bg); border: 1px solid var(--line); overflow-x: auto; font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color: #dbe6ff; }
-  .crumb { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; font-size: 13px; margin: 10px 0; }
-  .crumb a { padding: 2px 8px; border-radius: 6px; background: #16203b; }
-  .auth-box { max-width: 460px; margin: 64px auto; }
   .hidden { display: none !important; }
-  .err { color: #fca5a5; font-size: 13px; margin-top: 8px; white-space: pre-wrap; }
-  .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.68); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
-  .modal { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 20px; width: 100%; max-width: 680px; max-height: 88vh; overflow-y: auto; }
-  .toast { position: fixed; bottom: 20px; right: 20px; background: #172341; border: 1px solid var(--accent); padding: 10px 16px; border-radius: 10px; z-index: 90; font-size: 13px; box-shadow: 0 8px 30px rgba(0,0,0,.45); }
+
+  /* Sticky App Header */
+  .app-header {
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    background: rgba(7, 11, 20, 0.82);
+    border-bottom: 1px solid var(--line);
+  }
+  .header-inner {
+    max-width: 1220px;
+    margin: 0 auto;
+    padding: 0 22px;
+    height: 62px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+  .wrap { max-width: 1220px; margin: 0 auto; padding: 22px 22px 72px; }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 16px;
+    letter-spacing: 0.01em;
+  }
+  .logo-svg {
+    width: 30px;
+    height: 30px;
+    flex-shrink: 0;
+    filter: drop-shadow(0 4px 12px rgba(56, 189, 248, 0.28));
+  }
+
+  /* Cards */
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 20px 22px;
+    margin-bottom: 16px;
+    box-shadow: 0 12px 34px rgba(0, 0, 0, 0.22);
+    transition: border-color 0.18s ease;
+  }
+  .subcard {
+    background: var(--card2);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 15px 16px;
+  }
+
+  /* Pills & Status */
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+    background: rgba(148, 163, 184, 0.12);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .pill.ok { background: rgba(52, 211, 153, 0.14); border-color: rgba(52, 211, 153, 0.32); color: #6ee7b7; }
+  .pill.warn { background: rgba(251, 191, 36, 0.14); border-color: rgba(251, 191, 36, 0.32); color: #fde68a; }
+  .pill.err { background: rgba(248, 113, 113, 0.14); border-color: rgba(248, 113, 113, 0.32); color: #fca5a5; }
+  .pill.blue { background: rgba(56, 189, 248, 0.14); border-color: rgba(56, 189, 248, 0.32); color: #bae6fd; }
+  .pill.clickable { cursor: pointer; }
+  .pill.clickable:hover { filter: brightness(1.12); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 8px rgba(52, 211, 153, 0.65); }
+
+  /* KPI Grid */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 13px;
+    margin-bottom: 18px;
+  }
+  .kpi {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 15px 16px;
+    position: relative;
+    overflow: hidden;
+    transition: border-color 0.2s ease, transform 0.2s ease;
+  }
+  .kpi:hover { border-color: var(--line-strong); transform: translateY(-1px); }
+  .kpi-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+  .kpi-label { color: var(--muted); font-size: 12px; font-weight: 500; }
+  .kpi-pct { font-family: var(--mono); font-size: 11px; color: #bae6fd; }
+  .stat-val { font-size: 19px; font-weight: 700; letter-spacing: -0.01em; color: #fff; line-height: 1.3; }
+  .stat-val.url { font-size: 13.5px; font-family: var(--mono); color: #e0f2fe; word-break: break-all; }
+  .muted { color: var(--muted); font-size: 12px; }
+  h2, h3 { margin: 0 0 8px; font-size: 15.5px; font-weight: 700; letter-spacing: -0.01em; }
+
+  /* Tabs */
+  .tabs {
+    display: inline-flex;
+    gap: 4px;
+    flex-wrap: wrap;
+    background: rgba(12, 19, 36, 0.85);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    padding: 4px;
+    margin-bottom: 18px;
+  }
+  .tab-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid transparent;
+    padding: 8px 15px;
+    border-radius: 9px;
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 13px;
+    transition: all 0.16s ease;
+  }
+  .tab-btn svg { width: 15px; height: 15px; opacity: 0.78; }
+  .tab-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
+  .tab-btn.active {
+    background: linear-gradient(135deg, rgba(14, 165, 233, 0.24), rgba(99, 102, 241, 0.24));
+    color: #fff;
+    border-color: rgba(56, 189, 248, 0.42);
+    box-shadow: 0 4px 14px rgba(14, 165, 233, 0.14);
+  }
+  .tab-btn.active svg { opacity: 1; color: var(--cyan); }
+
+  /* Form Controls */
+  input[type="text"], input[type="email"], input[type="password"], input[type="number"], input:not([type]), select {
+    background: #091020;
+    border: 1px solid var(--line);
+    color: var(--text);
+    border-radius: 10px;
+    padding: 9px 12px;
+    font-size: 13px;
+    outline: none;
+    font-family: inherit;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  input:focus, select:focus {
+    border-color: var(--cyan);
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.15);
+  }
+  .search-input {
+    min-width: 190px;
+    padding: 6px 11px !important;
+    font-size: 12.5px !important;
+    border-radius: 8px !important;
+  }
+
+  /* Custom Switch */
+  .toggle-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px 22px;
+    margin: 6px 0 14px;
+  }
+  .switch-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    cursor: pointer;
+    font-size: 13px;
+    color: #cbd5e1;
+    user-select: none;
+  }
+  .switch-label input[type="checkbox"] {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 36px;
+    height: 20px;
+    border-radius: 999px;
+    background: #1e293b;
+    border: 1px solid var(--line);
+    position: relative;
+    cursor: pointer;
+    transition: background 0.18s ease, border-color 0.18s ease;
+    flex-shrink: 0;
+  }
+  .switch-label input[type="checkbox"]::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: #94a3b8;
+    transition: transform 0.18s ease, background 0.18s ease;
+  }
+  .switch-label input[type="checkbox"]:checked {
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    border-color: transparent;
+  }
+  .switch-label input[type="checkbox"]:checked::after {
+    transform: translateX(16px);
+    background: #fff;
+  }
+
+  /* Buttons */
+  button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    background: linear-gradient(135deg, var(--accent), var(--accent2));
+    color: #fff;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    padding: 8px 15px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    font-family: inherit;
+    transition: all 0.16s ease;
+  }
+  button.sec {
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text);
+    border: 1px solid var(--line);
+  }
+  button.sec:hover { border-color: var(--line-strong); background: rgba(56, 189, 248, 0.08); }
+  button.ok {
+    background: linear-gradient(135deg, #059669, #10b981);
+    color: #fff;
+    box-shadow: 0 6px 20px rgba(16, 185, 129, 0.22);
+  }
+  button.danger {
+    background: rgba(248, 113, 113, 0.12);
+    color: #fca5a5;
+    border: 1px solid rgba(248, 113, 113, 0.32);
+  }
+  button.danger:hover { background: rgba(248, 113, 113, 0.22); border-color: rgba(248, 113, 113, 0.52); }
+  button.sm { padding: 5px 11px; font-size: 12px; border-radius: 8px; }
+  button.xs { padding: 3px 8px; font-size: 11.5px; border-radius: 7px; }
+  button:hover:not(:disabled) { filter: brightness(1.08); }
+  button:disabled { opacity: 0.48; cursor: not-allowed; }
+
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 13px; margin-bottom: 14px; }
+  .field { display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+  .field label { font-size: 12px; color: var(--muted); font-weight: 500; }
+
+  /* Progress Bars */
+  .bar-bg {
+    height: 6px;
+    background: rgba(6, 10, 20, 0.85);
+    border-radius: 999px;
+    overflow: hidden;
+    margin-top: 9px;
+    border: 1px solid var(--line);
+  }
+  .bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--cyan), var(--indigo));
+    transition: width 0.3s ease;
+  }
+
+  /* File Browser & Dropzone */
+  .file-card { position: relative; }
+  .file-card.dragover {
+    border-color: var(--cyan);
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.28), 0 16px 40px rgba(0, 0, 0, 0.35);
+  }
+  .drop-overlay {
+    position: absolute;
+    inset: 10px;
+    border-radius: 12px;
+    border: 2px dashed var(--cyan);
+    background: rgba(7, 11, 20, 0.88);
+    backdrop-filter: blur(4px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    z-index: 15;
+    pointer-events: none;
+    color: #bae6fd;
+    font-weight: 600;
+    font-size: 15px;
+  }
+  .upload-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 10px 14px;
+    margin-bottom: 12px;
+    border-radius: 10px;
+    background: rgba(56, 189, 248, 0.1);
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    font-size: 12.5px;
+    color: #e0f2fe;
+  }
+
+  .crumb {
+    display: flex;
+    gap: 4px;
+    align-items: center;
+    flex-wrap: wrap;
+    font-size: 12.5px;
+    padding: 7px 10px;
+    margin: 10px 0 12px;
+    background: var(--code-bg);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+  }
+  .crumb a {
+    padding: 2px 8px;
+    border-radius: 6px;
+    color: #bae6fd;
+    transition: background 0.15s ease;
+  }
+  .crumb a:hover { background: rgba(56, 189, 248, 0.14); text-decoration: none; }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 10px 10px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+  tbody tr { transition: background 0.12s ease; }
+  tbody tr:hover td { background: rgba(56, 189, 248, 0.04); }
+  tbody tr:last-child td { border-bottom: 0; }
+
+  .fname {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+    color: var(--text);
+    font-weight: 600;
+  }
+  .ficon {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    display: inline-grid;
+    place-items: center;
+    flex-shrink: 0;
+    background: rgba(56, 189, 248, 0.1);
+    color: var(--cyan);
+  }
+  .ficon.dir { background: rgba(251, 191, 36, 0.14); color: #fbbf24; }
+  .ficon.media { background: rgba(129, 140, 248, 0.16); color: #a5b4fc; }
+  .ficon svg { width: 15px; height: 15px; }
+
+  .act-link {
+    display: inline-flex;
+    align-items: center;
+    padding: 4px 9px;
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid var(--line);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text);
+    transition: all 0.15s ease;
+  }
+  .act-link:hover { text-decoration: none; border-color: var(--line-strong); background: rgba(56, 189, 248, 0.1); }
+  .act-link.ok { background: rgba(52, 211, 153, 0.12); border-color: rgba(52, 211, 153, 0.32); color: #6ee7b7; }
+
+  code {
+    font-family: var(--mono);
+    background: var(--code-bg);
+    border: 1px solid rgba(148, 163, 184, 0.14);
+    padding: 2px 6px;
+    border-radius: 6px;
+    font-size: 12px;
+    color: #bae6fd;
+  }
+  pre {
+    margin: 10px 0 0;
+    padding: 12px 14px;
+    border-radius: 10px;
+    background: var(--code-bg);
+    border: 1px solid var(--line);
+    overflow-x: auto;
+    font-size: 12px;
+    line-height: 1.6;
+    font-family: var(--mono);
+    color: #dbeafe;
+  }
+
+  /* Login Card */
+  .auth-shell {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+  }
+  .auth-box {
+    width: 100%;
+    max-width: 440px;
+    padding: 28px 28px 24px;
+    background: rgba(15, 23, 42, 0.86);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    border-radius: 18px;
+    box-shadow: 0 28px 70px rgba(0, 0, 0, 0.5);
+    backdrop-filter: blur(18px);
+  }
+  .seg-toggle {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    background: var(--code-bg);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 4px;
+    margin-bottom: 16px;
+  }
+  .seg-toggle button {
+    padding: 7px 10px;
+    font-size: 12.5px;
+    border-radius: 7px;
+  }
+  .seg-toggle button.sec {
+    background: transparent;
+    border-color: transparent;
+    color: var(--muted);
+  }
+
+  .err { color: #fca5a5; font-size: 12.5px; margin-top: 8px; white-space: pre-wrap; }
+
+  /* Sticky Save Bar */
+  .save-bar {
+    position: sticky;
+    bottom: 16px;
+    z-index: 20;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 13px 18px;
+    border-radius: 14px;
+    background: rgba(12, 19, 36, 0.92);
+    backdrop-filter: blur(14px);
+    border: 1px solid rgba(56, 189, 248, 0.32);
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+  }
+
+  /* Modal & Toast */
+  .modal-bg {
+    position: fixed;
+    inset: 0;
+    background: rgba(3, 7, 18, 0.74);
+    backdrop-filter: blur(6px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 60;
+    padding: 18px;
+  }
+  .modal {
+    background: var(--card-solid);
+    border: 1px solid var(--line-strong);
+    border-radius: 16px;
+    padding: 22px;
+    width: 100%;
+    max-width: 720px;
+    max-height: 88vh;
+    overflow-y: auto;
+    box-shadow: 0 28px 70px rgba(0, 0, 0, 0.6);
+  }
+  .toast {
+    position: fixed;
+    bottom: 22px;
+    right: 22px;
+    background: #0f172a;
+    border: 1px solid var(--cyan);
+    color: #e0f2fe;
+    padding: 11px 16px;
+    border-radius: 11px;
+    z-index: 90;
+    font-size: 13px;
+    font-weight: 500;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5);
+    max-width: 380px;
+  }
+  .toast.err { border-color: var(--err); color: #fecaca; }
+
+  @media (max-width: 1040px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 640px) {
+    .kpi-grid { grid-template-columns: 1fr; }
+    .header-inner { height: auto; padding: 12px 16px; flex-wrap: wrap; }
+    .wrap { padding: 16px 14px 64px; }
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <!-- Login View -->
-  <div id="loginView" class="card auth-box hidden">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-      <div class="brand"><span class="logo-dot">A</span><span>Aran Client 本地控制台</span></div>
+
+<!-- Login View -->
+<div id="loginView" class="auth-shell hidden">
+  <div class="auth-box">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <div class="brand">
+        <svg class="logo-svg" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs><linearGradient id="ag1" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse"><stop stop-color="#38BDF8"/><stop offset="0.52" stop-color="#6366F1"/><stop offset="1" stop-color="#A855F7"/></linearGradient></defs>
+          <rect width="64" height="64" rx="16" fill="#0B1120"/>
+          <path d="M32 10L51 21V43L32 54L13 43V21L32 10Z" stroke="url(#ag1)" stroke-width="3.2" fill="rgba(56,189,248,0.08)"/>
+          <path d="M32 19L42.5 41H36.6L34.5 36.2H29.5L27.4 41H21.5L32 19ZM32 27.6L30.4 31.8H33.6L32 27.6Z" fill="url(#ag1)"/>
+        </svg>
+        <span>Aran Client</span>
+      </div>
       <span id="osBadgeLogin" class="pill blue"></span>
     </div>
-    <p class="muted" style="margin:0 0 14px">登录您的 Aran MetaServer 账号，自动同步云端配置、块源与密钥，并在本地启动带二级缓存的 WebDAV 与磁盘挂载。</p>
-    <div class="row" style="margin-bottom:14px">
-      <button id="btnModePass" style="flex:1" onclick="switchLoginMode('pass')">邮箱密码登录</button>
-      <button id="btnModeTok" class="sec" style="flex:1" onclick="switchLoginMode('tok')">API Token 登录</button>
-    </div>
-    <div class="field">
-      <label class="muted">MetaServer 地址</label>
-      <input id="lServer" value="https://meta.ivjn.us" placeholder="https://meta.ivjn.us" />
-    </div>
-    <div id="passFields">
-      <div class="field"><label class="muted">邮箱</label><input id="lEmail" type="email" placeholder="you@example.com" /></div>
-      <div class="field"><label class="muted">密码</label><input id="lPass" type="password" placeholder="账号密码" /></div>
-    </div>
-    <div id="tokFields" class="hidden">
-      <div class="field"><label class="muted">API / WebDAV Token</label><input id="lToken" type="password" placeholder="ms_live_..." /></div>
-    </div>
-    <button id="btnLogin" style="width:100%" onclick="doLogin()">登录并同步配置</button>
-    <div id="loginErr" class="err"></div>
-  </div>
+    <p class="muted" style="margin:0 0 16px">登录 Aran MetaServer 账号，自动同步云端配置、块源与密钥，启动本地二级缓存与多协议磁盘挂载。</p>
 
-  <!-- Main Workspace -->
-  <div id="appView" class="hidden">
-    <div class="topbar">
+    <div class="seg-toggle">
+      <button id="btnModePass" type="button" onclick="switchLoginMode('pass')">邮箱密码登录</button>
+      <button id="btnModeTok" type="button" class="sec" onclick="switchLoginMode('tok')">API Token 登录</button>
+    </div>
+
+    <form onsubmit="event.preventDefault(); doLogin();">
+      <div class="field">
+        <label>MetaServer 地址</label>
+        <input id="lServer" value="https://meta.ivjn.us" placeholder="https://meta.ivjn.us" autocomplete="url" />
+      </div>
+      <div id="passFields">
+        <div class="field"><label>邮箱</label><input id="lEmail" type="email" placeholder="you@example.com" autocomplete="username" /></div>
+        <div class="field"><label>密码</label><input id="lPass" type="password" placeholder="账号密码" autocomplete="current-password" /></div>
+      </div>
+      <div id="tokFields" class="hidden">
+        <div class="field"><label>API / WebDAV Token</label><input id="lToken" type="password" placeholder="ms_live_..." /></div>
+      </div>
+      <button id="btnLogin" type="submit" style="width:100%;margin-top:6px;padding:10px 16px">登录并同步配置</button>
+      <div id="loginErr" class="err"></div>
+    </form>
+  </div>
+</div>
+
+<!-- Main Workspace -->
+<div id="appView" class="hidden">
+  <header class="app-header">
+    <div class="header-inner">
       <div class="brand">
-        <span class="logo-dot">A</span>
+        <svg class="logo-svg" viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <defs><linearGradient id="ag2" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse"><stop stop-color="#38BDF8"/><stop offset="0.52" stop-color="#6366F1"/><stop offset="1" stop-color="#A855F7"/></linearGradient></defs>
+          <rect width="64" height="64" rx="16" fill="#0B1120"/>
+          <path d="M32 10L51 21V43L32 54L13 43V21L32 10Z" stroke="url(#ag2)" stroke-width="3.2" fill="rgba(56,189,248,0.08)"/>
+          <path d="M32 19L42.5 41H36.6L34.5 36.2H29.5L27.4 41H21.5L32 19ZM32 27.6L30.4 31.8H33.6L32 27.6Z" fill="url(#ag2)"/>
+        </svg>
         <span>Aran Client</span>
         <span id="osBadge" class="pill blue"></span>
-        <span id="mountTopPill" class="pill"><span class="dot" id="mountTopDot"></span><span id="mountTopText">未挂载</span></span>
+        <span id="mountTopPill" class="pill clickable" onclick="switchTab('mount')" title="查看挂载状态"><span class="dot" id="mountTopDot"></span><span id="mountTopText">未挂载</span></span>
       </div>
       <div class="row">
-        <span id="accountText" class="muted"></span>
-        <button class="sec sm" onclick="syncNow()">立即同步配置</button>
-        <button class="danger sm" onclick="doLogout()">退出登录</button>
+        <span id="accountText" class="pill" style="max-width:280px;overflow:hidden;text-overflow:ellipsis"></span>
+        <button class="sec sm" type="button" onclick="syncNow()">同步配置</button>
+        <button class="danger sm" type="button" onclick="doLogout()">退出登录</button>
       </div>
     </div>
+  </header>
 
+  <div class="wrap">
     <!-- KPI Row -->
-    <div class="grid">
-      <div class="card">
-        <div class="muted">本地 WebDAV</div>
-        <div class="stat-val" style="font-size:15px;word-break:break-all" id="kDavUrl">-</div>
-        <div class="muted" id="kServerMeta">-</div>
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-head">
+          <span class="kpi-label">本地 WebDAV</span>
+          <button class="sec xs" type="button" onclick="copyText(document.getElementById('kDavUrl').textContent)">复制</button>
+        </div>
+        <div class="stat-val url" id="kDavUrl">-</div>
+        <div class="muted" style="margin-top:5px" id="kServerMeta">-</div>
       </div>
-      <div class="card">
-        <div class="muted">内存 LRU 缓存</div>
+      <div class="kpi">
+        <div class="kpi-head">
+          <span class="kpi-label">内存 LRU 缓存</span>
+          <span class="kpi-pct" id="kMemPct">0%</span>
+        </div>
         <div class="stat-val" id="kMemVal">-</div>
         <div class="bar-bg"><div class="bar-fill" id="kMemBar" style="width:0%"></div></div>
       </div>
-      <div class="card">
-        <div class="muted">磁盘 LRU 缓存</div>
+      <div class="kpi">
+        <div class="kpi-head">
+          <span class="kpi-label">磁盘 LRU 缓存</span>
+          <span class="kpi-pct" id="kDiskPct">0%</span>
+        </div>
         <div class="stat-val" id="kDiskVal">-</div>
         <div class="bar-bg"><div class="bar-fill" id="kDiskBar" style="width:0%"></div></div>
       </div>
-      <div class="card">
-        <div class="muted">综合缓存命中率</div>
+      <div class="kpi">
+        <div class="kpi-head">
+          <span class="kpi-label">综合缓存命中率</span>
+        </div>
         <div class="stat-val" id="kHitRate">-</div>
-        <div class="muted" id="kHitDetail">-</div>
+        <div class="muted" style="margin-top:5px" id="kHitDetail">-</div>
       </div>
-      <div class="card">
-        <div class="muted">P2P UDP 加速</div>
+      <div class="kpi">
+        <div class="kpi-head">
+          <span class="kpi-label">P2P UDP 加速</span>
+        </div>
         <div class="stat-val" id="kP2PVal" style="font-size:16px">未开启</div>
-        <div class="muted" id="kP2PDetail">-</div>
+        <div class="muted" style="margin-top:5px" id="kP2PDetail">-</div>
       </div>
     </div>
 
-    <div class="tabs">
-      <button class="tab-btn active" data-tab="files" onclick="switchTab('files')">本地缓存文件浏览</button>
-      <button class="tab-btn" data-tab="mount" onclick="switchTab('mount')">全端挂载与 WebDAV</button>
-      <button class="tab-btn" data-tab="config" onclick="switchTab('config')">云端配置同步</button>
-      <button class="tab-btn" data-tab="cache" onclick="switchTab('cache')">缓存与块源状态</button>
+    <!-- Navigation Tabs -->
+    <div class="tabs" role="tablist">
+      <button class="tab-btn active" type="button" data-tab="files" onclick="switchTab('files')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
+        文件浏览
+      </button>
+      <button class="tab-btn" type="button" data-tab="mount" onclick="switchTab('mount')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="7" rx="2"/><rect x="2" y="13" width="20" height="7" rx="2"/><circle cx="6" cy="7.5" r="1"/><circle cx="6" cy="16.5" r="1"/></svg>
+        挂载与多协议
+      </button>
+      <button class="tab-btn" type="button" data-tab="config" onclick="switchTab('config')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 .99-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51.99H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+        云端配置同步
+      </button>
+      <button class="tab-btn" type="button" data-tab="cache" onclick="switchTab('cache')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+        缓存与块源
+      </button>
     </div>
 
     <!-- TAB: Files -->
     <div id="tab-files">
-      <div class="card">
-        <div class="row" style="justify-content:space-between;margin-bottom:10px">
+      <div class="card file-card" id="fileDropCard">
+        <div class="drop-overlay hidden" id="dropOverlay">
+          <div>释放文件以本地加密并上传至当前目录</div>
+          <div class="muted">支持多文件自动分块去重上传</div>
+        </div>
+
+        <div class="row" style="justify-content:space-between;margin-bottom:8px">
           <div class="row">
-            <label class="muted">仓库:</label>
-            <select id="vaultSel" onchange="switchVault()"></select>
-            <button class="sec sm" onclick="loadTree(curPath, true)">刷新</button>
+            <label class="muted">仓库</label>
+            <select id="vaultSel" onchange="switchVault()" style="padding:6px 10px;border-radius:8px"></select>
+            <input id="fileFilter" class="search-input" type="text" placeholder="筛选当前目录文件名…" oninput="renderEntries()" />
+            <button class="sec sm" type="button" onclick="loadTree(curPath, true)">刷新</button>
           </div>
           <div class="row">
-            <button class="sec sm" onclick="promptMkdir()">+ 新建文件夹</button>
-            <button class="sm" onclick="document.getElementById('upPlain').click()">上传并本地加密</button>
-            <button class="sec sm" onclick="document.getElementById('upAran').click()">上传 .Aran 清单</button>
+            <button class="sec sm" type="button" onclick="promptMkdir()">+ 新建文件夹</button>
+            <button class="sm" type="button" onclick="document.getElementById('upPlain').click()">上传并加密</button>
+            <button class="sec sm" type="button" onclick="document.getElementById('upAran').click()">上传 .Aran</button>
             <input type="file" id="upPlain" multiple class="hidden" onchange="uploadLocalPlain(this.files)" />
             <input type="file" id="upAran" multiple accept=".aran,.Aran,.ARAN,.json" class="hidden" onchange="uploadLocalAran(this.files)" />
           </div>
         </div>
+
+        <div id="uploadBanner" class="upload-banner hidden">
+          <span id="uploadText">正在上传…</span>
+          <span id="uploadCount" class="pill blue">0/0</span>
+        </div>
+
         <div class="crumb" id="crumb"></div>
-        <table>
-          <thead>
-            <tr>
-              <th>名称</th>
-              <th>算法 / 块数</th>
-              <th>大小</th>
-              <th>更新时间</th>
-              <th style="text-align:right">操作</th>
-            </tr>
-          </thead>
-          <tbody id="fileRows">
-            <tr><td colspan="5" class="muted">加载中…</td></tr>
-          </tbody>
-        </table>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>名称</th>
+                <th>算法 / 块数</th>
+                <th>大小</th>
+                <th>更新时间</th>
+                <th style="text-align:right">操作</th>
+              </tr>
+            </thead>
+            <tbody id="fileRows">
+              <tr><td colspan="5" class="muted" style="text-align:center;padding:28px">加载中…</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
     </div>
 
     <!-- TAB: Mount & WebDAV -->
     <div id="tab-mount" class="hidden">
       <div class="card">
-        <div class="row" style="justify-content:space-between;margin-bottom:12px">
+        <div class="row" style="justify-content:space-between;margin-bottom:14px">
           <div>
-            <h3>一键挂载为本机磁盘 / 文件夹</h3>
-            <p class="muted" style="margin:0">通过本机缓存 WebDAV 挂载到本地文件系统，所有读取均优先命中本地内存/磁盘缓存。</p>
+            <h3>一键挂载为本机磁盘 / 目录</h3>
+            <p class="muted" style="margin:0">通过本地缓存网关挂载到操作系统文件系统，所有随机读取优先命中本地内存 / 磁盘缓存。</p>
           </div>
           <span id="mountBadge" class="pill">未挂载</span>
         </div>
 
-        <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr))">
+        <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">
           <div class="field">
-            <label class="muted">挂载点（Windows 盘符如 Z: / macOS 如 ~/Aran / Linux 如 ~/aran）</label>
+            <label>挂载点（Windows 如 Z: / macOS 如 ~/Aran / Linux 如 ~/aran）</label>
             <input id="mPoint" placeholder="留空自动选择" />
           </div>
           <div class="field">
-            <label class="muted">挂载驱动</label>
+            <label>挂载驱动</label>
             <select id="mDriver">
-              <option value="auto">auto (Windows 优先原生 WinFsp，否则自动探测)</option>
-              <option value="winfsp">Windows 原生 WinFsp 直连 (推荐，无 50MB 限制)</option>
+              <option value="auto">auto（Windows 优先原生 WinFsp，其余自动探测）</option>
+              <option value="winfsp">Windows 原生 WinFsp 直连（推荐，无 50MB 限制）</option>
               <option value="webclient">Windows WebClient (net use)</option>
               <option value="native">macOS mount_webdav / Linux davfs2</option>
-              <option value="rclone">rclone mount (FUSE / WinFsp)</option>
               <option value="davfs2">Linux davfs2</option>
               <option value="gio">Linux GNOME gio mount</option>
             </select>
           </div>
           <div class="field">
-            <label class="muted">挂载视图</label>
+            <label>挂载视图</label>
             <select id="mMode">
               <option value="decrypted">在线解密视图 (/)</option>
               <option value="raw">纯 .Aran 与路径结构 (/raw/)</option>
             </select>
           </div>
         </div>
-        <div class="row" style="margin-bottom:12px">
-          <label class="muted"><input type="checkbox" id="mRO" /> 只读挂载</label>
+        <div class="toggle-row">
+          <label class="switch-label"><input type="checkbox" id="mRO" /> 只读挂载</label>
         </div>
         <div class="row">
-          <button class="ok" id="btnMount" onclick="doMount()">一键挂载</button>
-          <button class="danger" id="btnUnmount" onclick="doUnmount()" disabled>卸载</button>
+          <button class="ok" id="btnMount" type="button" onclick="doMount()">一键挂载</button>
+          <button class="danger" id="btnUnmount" type="button" onclick="doUnmount()" disabled>卸载</button>
         </div>
         <div id="mountErr" class="err"></div>
       </div>
@@ -248,35 +780,49 @@
         </div>
         <p id="winfspDesc" class="muted" style="margin:0 0 10px"></p>
         <div class="row">
-          <button id="btnInstallWinFsp" class="hidden" onclick="confirmInstallWinFsp(false)">下载并安装官方 WinFsp 驱动…</button>
+          <button id="btnInstallWinFsp" type="button" class="hidden" onclick="confirmInstallWinFsp(false)">下载并安装官方 WinFsp 驱动…</button>
         </div>
       </div>
 
       <div class="card">
-        <h3>本地多协议入口（WebDAV / SMB2·Samba / NFSv3）</h3>
+        <h3>本地多协议入口（WebDAV / SMB2·3 / NFSv3）</h3>
         <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr));margin-bottom:0">
-          <div class="card" style="background:var(--card2);margin:0">
-            <span class="pill ok">WebDAV 解密视图</span>
+          <div class="subcard">
+            <div class="row" style="justify-content:space-between">
+              <span class="pill ok">WebDAV 解密视图</span>
+              <button class="sec xs" type="button" onclick="copyText(document.getElementById('uDec').textContent)">复制</button>
+            </div>
             <pre id="uDec"></pre>
-            <button class="sec sm" style="margin-top:8px" onclick="copyText(document.getElementById('uDec').textContent)">复制</button>
           </div>
-          <div class="card" style="background:var(--card2);margin:0">
-            <span class="pill blue">WebDAV 纯 .Aran 视图</span>
+          <div class="subcard">
+            <div class="row" style="justify-content:space-between">
+              <span class="pill blue">WebDAV 纯 .Aran 视图</span>
+              <button class="sec xs" type="button" onclick="copyText(document.getElementById('uRaw').textContent)">复制</button>
+            </div>
             <pre id="uRaw"></pre>
-            <button class="sec sm" style="margin-top:8px" onclick="copyText(document.getElementById('uRaw').textContent)">复制</button>
           </div>
-          <div class="card" style="background:var(--card2);margin:0">
-            <div class="row" style="justify-content:space-between"><span class="pill blue">SMB2/3 (Samba)</span><span id="smbBadge" class="pill">未开启</span></div>
+          <div class="subcard">
+            <div class="row" style="justify-content:space-between">
+              <span class="pill blue">SMB2/3 (Samba)</span>
+              <div class="row">
+                <span id="smbBadge" class="pill">未开启</span>
+                <button class="sec xs" type="button" onclick="copyText(document.getElementById('uSMB').textContent)">复制</button>
+              </div>
+            </div>
             <pre id="uSMB">未启用（可在「云端配置同步」页开启）</pre>
-            <button class="sec sm" style="margin-top:8px" onclick="copyText(document.getElementById('uSMB').textContent)">复制</button>
           </div>
-          <div class="card" style="background:var(--card2);margin:0">
-            <div class="row" style="justify-content:space-between"><span class="pill blue">NFSv3</span><span id="nfsBadge" class="pill">未开启</span></div>
+          <div class="subcard">
+            <div class="row" style="justify-content:space-between">
+              <span class="pill blue">NFSv3</span>
+              <div class="row">
+                <span id="nfsBadge" class="pill">未开启</span>
+                <button class="sec xs" type="button" onclick="copyText(document.getElementById('uNFS').textContent)">复制</button>
+              </div>
+            </div>
             <pre id="uNFS">未启用（可在「云端配置同步」页开启）</pre>
-            <button class="sec sm" style="margin-top:8px" onclick="copyText(document.getElementById('uNFS').textContent)">复制</button>
           </div>
         </div>
-        <p class="muted" style="margin:12px 0 4px">当前系统手动挂载参考命令：</p>
+        <p class="muted" style="margin:14px 0 4px">当前系统手动挂载参考命令：</p>
         <pre id="uHint"></pre>
       </div>
     </div>
@@ -284,67 +830,75 @@
     <!-- TAB: Config Sync -->
     <div id="tab-config" class="hidden">
       <div class="card">
-        <div class="row" style="justify-content:space-between;margin-bottom:12px">
+        <div class="row" style="justify-content:space-between;margin-bottom:14px">
           <div>
-            <h3>云端配置下发与同步</h3>
-            <p class="muted" style="margin:0">修改后推送到 MetaServer (<code>PUT /v1/client/config</code>)，自动递增版本号并同步至所有已登录设备。</p>
+            <h3>基础与缓存配置</h3>
+            <p class="muted" style="margin:0">修改后推送至 MetaServer (<code>PUT /v1/client/config</code>)，自动递增版本并同步所有已登录设备。</p>
           </div>
           <span id="cfgVerPill" class="pill blue">v-</span>
         </div>
         <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(210px,1fr))">
-          <div class="field"><label class="muted">默认仓库</label><input id="cVault" /></div>
-          <div class="field"><label class="muted">本地监听地址 (下次启动生效)</label><input id="cListen" /></div>
-          <div class="field"><label class="muted">本地 WebDAV 模式</label>
+          <div class="field"><label>默认仓库</label><input id="cVault" /></div>
+          <div class="field"><label>本地监听地址（下次启动生效）</label><input id="cListen" /></div>
+          <div class="field"><label>本地 WebDAV 模式</label>
             <select id="cMode"><option value="both">both (/ 解密 + /raw/ 纯.Aran)</option><option value="decrypted">decrypted (仅解密)</option><option value="raw">raw (仅 .Aran)</option></select>
           </div>
-          <div class="field"><label class="muted">默认挂载点</label><input id="cMount" placeholder="留空自动" /></div>
-          <div class="field"><label class="muted">内存缓存上限 (热生效)</label><input id="cMem" placeholder="128MB" /></div>
-          <div class="field"><label class="muted">磁盘缓存上限 (热生效)</label><input id="cDisk" placeholder="4GB" /></div>
-          <div class="field"><label class="muted">顺序预读块数 (0-16)</label><input id="cPrefetch" type="number" min="0" max="16" /></div>
-          <div class="field"><label class="muted">云端同步周期 (秒)</label><input id="cSync" type="number" min="5" max="3600" /></div>
+          <div class="field"><label>默认挂载点</label><input id="cMount" placeholder="留空自动" /></div>
+          <div class="field"><label>内存缓存上限（热生效）</label><input id="cMem" placeholder="128MB" /></div>
+          <div class="field"><label>磁盘缓存上限（热生效）</label><input id="cDisk" placeholder="4GB" /></div>
+          <div class="field"><label>顺序预读块数 (0-16)</label><input id="cPrefetch" type="number" min="0" max="16" /></div>
+          <div class="field"><label>云端同步周期（秒）</label><input id="cSync" type="number" min="5" max="3600" /></div>
         </div>
-        <div class="row" style="margin:4px 0 14px">
-          <label class="muted"><input type="checkbox" id="cDirect" /> 优先直连 BlockServer/CDN 拉块</label>
-          <label class="muted"><input type="checkbox" id="cWrite" /> 允许本地写入与加密上传</label>
+        <div class="toggle-row" style="margin-bottom:0">
+          <label class="switch-label"><input type="checkbox" id="cDirect" /> 优先直连块源拉取</label>
+          <label class="switch-label"><input type="checkbox" id="cWrite" /> 允许本地写入与加密上传</label>
         </div>
-        <hr style="border:0;border-top:1px solid var(--line);margin:14px 0" />
-        <h3 style="margin-bottom:4px">P2P UDP 协同加速与做种（兼容 BlockServer / Metafile）</h3>
-        <p class="muted" style="margin:0 0 12px">开启后自动加入 UDP P2P 网络拉取密文块，并将本地已缓存的密文块共享给同组节点（支持 NAT STUN 打洞与 HTTP 竞速，保存后热生效）。</p>
-        <div class="row" style="margin:0 0 12px">
-          <label class="muted"><input type="checkbox" id="cP2PEnabled" /> <strong>启用 P2P UDP 加速</strong></label>
-          <label class="muted"><input type="checkbox" id="cP2PRace" /> 与 HTTP 并行竞速（先到先得）</label>
-          <label class="muted"><input type="checkbox" id="cP2PServe" /> 向同组节点做种本地缓存块</label>
-        </div>
-        <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(210px,1fr))">
-          <div class="field"><label class="muted">P2P 分组 (Group)</label><input id="cP2PGroup" placeholder="default" /></div>
-          <div class="field"><label class="muted">Discovery URL (留空自动使用主块源 /p2p)</label><input id="cP2PDiscovery" placeholder="https://block.ivjn.us/p2p" /></div>
-          <div class="field"><label class="muted">Discovery Token (可选；留空保留已存)</label><input id="cP2PToken" type="password" placeholder="留空表示不修改" /></div>
-          <div class="field"><label class="muted">本地 UDP 端口 (0=随机)</label><input id="cP2PPort" type="number" min="0" max="65535" /></div>
-          <div class="field"><label class="muted">单块 P2P 超时 (秒, 2-120)</label><input id="cP2PTimeout" type="number" min="2" max="120" /></div>
-          <div class="field"><label class="muted">静态节点列表 (逗号分隔 ip:port)</label><input id="cP2PPeers" placeholder="147.78.245.160:8083" /></div>
-        </div>
-        <div class="row" style="margin:0 0 12px">
-          <label class="muted"><input type="checkbox" id="cP2PClearTok" /> 清空已保存的 Discovery Token</label>
-        </div>
-        <hr style="border:0;border-top:1px solid var(--line);margin:14px 0" />
-        <h3 style="margin-bottom:4px">SMB2/3 (Samba) 与 NFSv3 本地协议服务（热生效）</h3>
-        <p class="muted" style="margin:0 0 12px">开启后可直接通过 SMB（共享名 <code>aran</code> / <code>aran-raw</code>）或 NFSv3（导出 <code>/</code>）供 Windows/macOS/Linux/Apple TV/Infuse/Kodi 访问。</p>
-        <div class="row" style="margin:0 0 12px">
-          <label class="muted"><input type="checkbox" id="cSMBEnabled" /> <strong>启用 SMB2/3 (Samba) 服务</strong></label>
-          <label class="muted"><input type="checkbox" id="cNFSEnabled" /> <strong>启用 NFSv3 服务</strong></label>
+      </div>
+
+      <div class="card">
+        <h3>P2P UDP 协同加速与做种</h3>
+        <p class="muted" style="margin:0 0 12px">开启后自动加入 UDP P2P 网络拉取密文块，并将本地已缓存密文块共享给同组节点（支持 NAT STUN 打洞与 HTTP 竞速，保存后热生效）。</p>
+        <div class="toggle-row">
+          <label class="switch-label"><input type="checkbox" id="cP2PEnabled" /> <strong>启用 P2P UDP 加速</strong></label>
+          <label class="switch-label"><input type="checkbox" id="cP2PRace" /> 与 HTTP 并行竞速（先到先得）</label>
+          <label class="switch-label"><input type="checkbox" id="cP2PServe" /> 向同组节点做种本地缓存块</label>
         </div>
         <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(210px,1fr))">
-          <div class="field"><label class="muted">SMB 监听地址 (如 127.0.0.1:14450 或 0.0.0.0:445)</label><input id="cSMBListen" placeholder="127.0.0.1:14450" /></div>
-          <div class="field"><label class="muted">SMB 用户名 (留空为访客模式)</label><input id="cSMBUser" placeholder="aran" /></div>
-          <div class="field"><label class="muted">SMB 密码 (留空保留已存)</label><input id="cSMBPass" type="password" placeholder="留空表示不修改" /></div>
-          <div class="field"><label class="muted">NFSv3 监听地址 (如 127.0.0.1:12049)</label><input id="cNFSListen" placeholder="127.0.0.1:12049" /></div>
+          <div class="field"><label>P2P 分组 (Group)</label><input id="cP2PGroup" placeholder="default" /></div>
+          <div class="field"><label>Discovery URL（留空自动使用主块源 /p2p）</label><input id="cP2PDiscovery" placeholder="https://block.example.com/p2p" /></div>
+          <div class="field"><label>Discovery Token（留空保持不变）</label><input id="cP2PToken" type="password" placeholder="留空表示不修改" /></div>
+          <div class="field"><label>本地 UDP 端口 (0=随机)</label><input id="cP2PPort" type="number" min="0" max="65535" /></div>
+          <div class="field"><label>单块 P2P 超时（秒, 2-120）</label><input id="cP2PTimeout" type="number" min="2" max="120" /></div>
+          <div class="field"><label>静态节点列表（逗号分隔 ip:port）</label><input id="cP2PPeers" placeholder="192.168.1.10:8083" /></div>
         </div>
-        <div class="row" style="margin:0 0 12px">
-          <label class="muted"><input type="checkbox" id="cSMBClearPass" /> 清空已保存的 SMB 密码（切回访客模式）</label>
+        <div class="toggle-row" style="margin-bottom:0">
+          <label class="switch-label"><input type="checkbox" id="cP2PClearTok" /> 清空已保存的 Discovery Token</label>
         </div>
+      </div>
+
+      <div class="card">
+        <h3>SMB2/3 (Samba) 与 NFSv3 本地协议服务</h3>
+        <p class="muted" style="margin:0 0 12px">热生效开启后可直接通过 SMB（共享名 <code>aran</code> / <code>aran-raw</code>）或 NFSv3（导出 <code>/</code>）供多端与媒体播放器访问。</p>
+        <div class="toggle-row">
+          <label class="switch-label"><input type="checkbox" id="cSMBEnabled" /> <strong>启用 SMB2/3 (Samba) 服务</strong></label>
+          <label class="switch-label"><input type="checkbox" id="cNFSEnabled" /> <strong>启用 NFSv3 服务</strong></label>
+        </div>
+        <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(210px,1fr))">
+          <div class="field"><label>SMB 监听地址（如 127.0.0.1:14450）</label><input id="cSMBListen" placeholder="127.0.0.1:14450" /></div>
+          <div class="field"><label>SMB 用户名（留空为访客模式）</label><input id="cSMBUser" placeholder="aran" /></div>
+          <div class="field"><label>SMB 密码（留空保持不变）</label><input id="cSMBPass" type="password" placeholder="留空表示不修改" /></div>
+          <div class="field"><label>NFSv3 监听地址（如 127.0.0.1:12049）</label><input id="cNFSListen" placeholder="127.0.0.1:12049" /></div>
+        </div>
+        <div class="toggle-row" style="margin-bottom:0">
+          <label class="switch-label"><input type="checkbox" id="cSMBClearPass" /> 清空已保存的 SMB 密码（切回访客模式）</label>
+        </div>
+      </div>
+
+      <div class="save-bar">
+        <span class="muted">变更将同步至云端配置中心并立即在本机热生效</span>
         <div class="row">
-          <button onclick="saveConfig()">保存并同步至云端</button>
-          <button class="sec" onclick="syncNow()">从云端拉取最新</button>
+          <button class="sec" type="button" onclick="syncNow()">从云端拉取最新</button>
+          <button type="button" onclick="saveConfig()">保存并同步至云端</button>
         </div>
       </div>
     </div>
@@ -352,28 +906,34 @@
     <!-- TAB: Cache & Sources -->
     <div id="tab-cache" class="hidden">
       <div class="card">
-        <h3>本地二级块缓存控制</h3>
-        <div id="cacheDetail" class="muted" style="margin-bottom:12px"></div>
-        <div class="row">
-          <button class="sec" onclick="purgeCache('mem')">清空内存缓存</button>
-          <button class="sec" onclick="purgeCache('disk')">清空磁盘缓存</button>
-          <button class="danger" onclick="purgeCache('all')">清空全部缓存</button>
+        <div class="row" style="justify-content:space-between;margin-bottom:10px">
+          <h3 style="margin:0">本地二级块缓存控制</h3>
+          <div class="row">
+            <button class="sec sm" type="button" onclick="purgeCache('mem')">清空内存缓存</button>
+            <button class="sec sm" type="button" onclick="purgeCache('disk')">清空磁盘缓存</button>
+            <button class="danger sm" type="button" onclick="purgeCache('all')">清空全部缓存</button>
+          </div>
         </div>
+        <div id="cacheDetail" class="muted" style="line-height:1.9"></div>
       </div>
+
       <div class="card">
         <div class="row" style="justify-content:space-between;margin-bottom:8px">
           <h3 style="margin:0">P2P UDP 节点实时状态</h3>
           <span id="p2pBadge" class="pill">未开启</span>
         </div>
-        <div id="p2pDetail" class="muted">未启用 P2P。可在「云端配置同步」页开启 P2P UDP 协同加速与本地做种。</div>
+        <div id="p2pDetail" class="muted" style="line-height:1.85">未启用 P2P。可在「云端配置同步」页开启 P2P UDP 协同加速与本地做种。</div>
       </div>
+
       <div class="card">
-        <h3>云端下发的直连块源（BlockServer / CDN）</h3>
-        <p class="muted" style="margin:0 0 10px">直连失败或无可用直连源时，客户端会自动回退到 MetaServer 代理通道 <code>/v1/client/blocks/{hash}</code>。</p>
-        <table>
-          <thead><tr><th>名称</th><th>类型</th><th>Endpoint</th><th>模式</th><th>可写</th><th>优先级</th></tr></thead>
-          <tbody id="srcRows"></tbody>
-        </table>
+        <h3>云端下发的直连块源（BlockServer / 对象存储）</h3>
+        <p class="muted" style="margin:0 0 12px">直连失败或无可用直连源时，客户端会自动回退到 MetaServer 代理通道 <code>/v1/client/blocks/{hash}</code>。</p>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>名称</th><th>类型</th><th>Endpoint</th><th>模式</th><th>可写</th><th>优先级</th></tr></thead>
+            <tbody id="srcRows"></tbody>
+          </table>
+        </div>
       </div>
     </div>
   </div>
@@ -387,16 +947,24 @@
 <script>
 let st = null;
 let curPath = '/';
+let curEntries = [];
 let loginMode = 'pass';
 let cfgLoaded = false;
 
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function fmtBytes(n){n=Number(n||0);if(n<1024)return n+' B';const u=['KiB','MiB','GiB','TiB'];let i=-1;do{n/=1024;i++;}while(n>=1024&&i<u.length-1);return n.toFixed(n>=10?1:2)+' '+u[i];}
 function fmtTime(t){return t?new Date(t).toLocaleString():'-';}
-function toast(m){const el=document.getElementById('toast');el.textContent=m;el.classList.remove('hidden');clearTimeout(window._tt);window._tt=setTimeout(()=>el.classList.add('hidden'),3200);}
-async function copyText(t){try{await navigator.clipboard.writeText(t);toast('已复制');}catch{toast('请手动复制');}}
+function toast(m, isErr=false){
+  const el=document.getElementById('toast');
+  el.textContent=m;
+  el.className='toast' + (isErr?' err':'');
+  clearTimeout(window._tt);
+  window._tt=setTimeout(()=>el.classList.add('hidden'),3200);
+}
+async function copyText(t){try{await navigator.clipboard.writeText(t);toast('已复制到剪贴板');}catch{toast('请手动复制', true);}}
 function openModal(html){document.getElementById('modalBody').innerHTML=html;document.getElementById('modalBg').classList.remove('hidden');}
 function closeModal(){document.getElementById('modalBg').classList.add('hidden');}
+document.addEventListener('keydown', (e)=>{ if(e.key==='Escape') closeModal(); });
 
 async function api(url, opts={}){
   const r = await fetch(url, opts);
@@ -404,6 +972,20 @@ async function api(url, opts={}){
   const d = ct.includes('application/json') ? await r.json() : await r.text();
   if(!r.ok) throw new Error(d.error || d || ('HTTP '+r.status));
   return d;
+}
+
+function fileIcon(e){
+  if(e.is_dir){
+    return `<span class="ficon dir"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-8l-2-2z"/></svg></span>`;
+  }
+  const ct = (e.content_type||'').toLowerCase();
+  if(ct.startsWith('video/') || ct.startsWith('audio/')){
+    return `<span class="ficon media"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg></span>`;
+  }
+  if(ct.startsWith('image/')){
+    return `<span class="ficon media"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg></span>`;
+  }
+  return `<span class="ficon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg></span>`;
 }
 
 function switchLoginMode(m){
@@ -477,8 +1059,10 @@ function renderStatus(){
   const memPct = c.mem_max_bytes > 0 ? Math.min(100, (c.mem_bytes / c.mem_max_bytes)*100) : 0;
   const diskPct = c.disk_max_bytes > 0 ? Math.min(100, (c.disk_bytes / c.disk_max_bytes)*100) : 0;
   document.getElementById('kMemVal').textContent = `${fmtBytes(c.mem_bytes)} / ${fmtBytes(c.mem_max_bytes)}`;
+  document.getElementById('kMemPct').textContent = memPct.toFixed(0) + '%';
   document.getElementById('kMemBar').style.width = memPct.toFixed(1) + '%';
   document.getElementById('kDiskVal').textContent = `${fmtBytes(c.disk_bytes)} / ${fmtBytes(c.disk_max_bytes)}`;
+  document.getElementById('kDiskPct').textContent = diskPct.toFixed(0) + '%';
   document.getElementById('kDiskBar').style.width = diskPct.toFixed(1) + '%';
   document.getElementById('kHitRate').textContent = ((c.hit_rate||0)*100).toFixed(1) + '%';
   document.getElementById('kHitDetail').textContent = `内存命中 ${c.mem_hits||0} · 磁盘命中 ${c.disk_hits||0}`;
@@ -524,13 +1108,13 @@ function renderStatus(){
   const topText = document.getElementById('mountTopText');
   const badge = document.getElementById('mountBadge');
   if(m.mounted){
-    topPill.className = 'pill ok'; topDot.className = 'dot ok';
+    topPill.className = 'pill ok clickable'; topDot.className = 'dot ok';
     topText.textContent = `已挂载: ${m.mount_point}`;
     badge.className = 'pill ok'; badge.textContent = `已挂载 (${m.driver}) -> ${m.mount_point}`;
     document.getElementById('btnMount').disabled = true;
     document.getElementById('btnUnmount').disabled = false;
   } else {
-    topPill.className = 'pill'; topDot.className = 'dot';
+    topPill.className = 'pill clickable'; topDot.className = 'dot';
     topText.textContent = '未挂载';
     badge.className = 'pill'; badge.textContent = '未挂载';
     document.getElementById('btnMount').disabled = false;
@@ -552,7 +1136,7 @@ function renderStatus(){
     const wfBtn = document.getElementById('btnInstallWinFsp');
     if(wf.installed){
       wfBadge.className = 'pill ok'; wfBadge.textContent = '已安装';
-      document.getElementById('winfspDesc').innerHTML = `已检测到 WinFsp 驱动：<code>${esc(wf.dll_path)}</code>，已支持 <code>winfsp</code> 直连挂载（无 50MB 单文件限制、大视频随机拖动）。`;
+      document.getElementById('winfspDesc').innerHTML = `已检测到 WinFsp 驱动：<code>${esc(wf.dll_path)}</code>，已支持 <code>winfsp</code> 原生直连挂载（无 50MB 单文件限制，支持大视频流畅随机拖动）。`;
       wfBtn.classList.add('hidden');
     } else if(wf.installing){
       wfBadge.className = 'pill warn'; wfBadge.textContent = '正在下载/安装…';
@@ -560,7 +1144,7 @@ function renderStatus(){
       wfBtn.classList.add('hidden');
     } else {
       wfBadge.className = 'pill warn'; wfBadge.textContent = '未安装';
-      document.getElementById('winfspDesc').innerHTML = '当前未安装 WinFsp 驱动。安装后可直接使用原生 <strong>WinFsp 直连挂载</strong>（突破 Windows WebClient 50MB 限制，无需 rclone）。' + (wf.last_error ? `<div class="err">${esc(wf.last_error)}</div>` : '');
+      document.getElementById('winfspDesc').innerHTML = '当前未安装 WinFsp 驱动。安装后可直接使用原生 <strong>WinFsp 直连挂载</strong>（突破 Windows WebClient 50MB 单文件限制，支持大视频流畅随机拖动）。' + (wf.last_error ? `<div class="err">${esc(wf.last_error)}</div>` : '');
       wfBtn.classList.remove('hidden');
     }
   } else {
@@ -649,14 +1233,15 @@ function renderStatus(){
     <td><span class="pill blue">${esc(s.kind)}</span></td>
     <td><code>${esc(s.endpoint)}</code></td>
     <td>${s.use_public_meta?'/meta/{hash}':'/v1/blocks/{hash}'}</td>
-    <td>${s.allow_upload?'<span class="pill ok">是</span>':'只读'}</td>
+    <td>${s.allow_upload?'<span class="pill ok">可写</span>':'<span class="pill">只读</span>'}</td>
     <td>${s.priority}</td>
-  </tr>`).join('') : '<tr><td colspan="6" class="muted">未配置直连块源（全部走 MetaServer 代理通道 + 本地缓存）</td></tr>';
+  </tr>`).join('') : '<tr><td colspan="6" class="muted" style="text-align:center;padding:24px">未配置直连块源（全部走 MetaServer 代理通道 + 本地缓存）</td></tr>';
 }
 
 async function switchVault(){
   const v = document.getElementById('vaultSel').value;
   await api('/_api/vault', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({vault:v})});
+  document.getElementById('fileFilter').value = '';
   await loadTree('/', true);
   toast('已切换仓库: '+v);
 }
@@ -665,54 +1250,62 @@ async function loadTree(p, refresh=false){
   curPath = p || '/';
   renderCrumb();
   const tbody = document.getElementById('fileRows');
-  tbody.innerHTML = '<tr><td colspan="5" class="muted">加载中…</td></tr>';
+  tbody.innerHTML = '<tr><td colspan="5" class="muted" style="text-align:center;padding:28px">加载中…</td></tr>';
   try{
     const res = await api(`/_api/tree?path=${encodeURIComponent(curPath)}${refresh?'&refresh=1':''}`);
-    if(!res.entries || !res.entries.length){
-      tbody.innerHTML = '<tr><td colspan="5" class="muted" style="text-align:center;padding:28px">目录为空 — 可直接上传文件（本地分块加密）或上传 .Aran 清单</td></tr>';
-      return;
-    }
-    tbody.innerHTML = res.entries.map(e=>{
-      if(e.is_dir){
-        return `<tr>
-          <td><a href="javascript:void(0)" data-action="open" data-path="${esc(e.path)}">📁 <strong>${esc(e.name)}</strong></a></td>
-          <td><span class="pill">目录</span></td>
-          <td class="muted">-</td>
-          <td class="muted">${fmtTime(e.updated_at)}</td>
-          <td style="text-align:right">
-            <button class="sec sm" data-action="move" data-path="${esc(e.path)}">移动</button>
-            <button class="danger sm" data-action="del" data-path="${esc(e.path)}">删除</button>
-          </td>
-        </tr>`;
-      }
-      const encPath = e.path.split('/').map(encodeURIComponent).join('/');
-      const rawUrl = '/raw' + encPath + '.Aran';
+    curEntries = res.entries || [];
+    renderEntries();
+  }catch(e){
+    tbody.innerHTML = `<tr><td colspan="5" class="err" style="padding:18px">${esc(e.message)}</td></tr>`;
+  }
+}
+
+function renderEntries(){
+  const tbody = document.getElementById('fileRows');
+  const q = (document.getElementById('fileFilter').value || '').trim().toLowerCase();
+  const list = q ? curEntries.filter(e => (e.name||'').toLowerCase().includes(q)) : curEntries;
+  if(!list.length){
+    tbody.innerHTML = `<tr><td colspan="5" class="muted" style="text-align:center;padding:34px">${q ? '没有匹配该关键字的文件或目录' : '目录为空 — 拖入文件即可本地分块加密上传，或点击上方上传按钮'}</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = list.map(e=>{
+    if(e.is_dir){
       return `<tr>
-        <td>📄 <strong>${esc(e.name)}</strong></td>
-        <td><span class="pill blue">${esc(e.cipher_method||'AES')}</span> <span class="muted">${e.block_count} 块</span></td>
-        <td>${fmtBytes(e.size_bytes)}</td>
+        <td><a class="fname" href="javascript:void(0)" data-action="open" data-path="${esc(e.path)}">${fileIcon(e)}<span>${esc(e.name)}</span></a></td>
+        <td><span class="pill">目录</span></td>
+        <td class="muted">-</td>
         <td class="muted">${fmtTime(e.updated_at)}</td>
         <td style="text-align:right;white-space:nowrap">
-          <button class="sm" data-action="preview" data-enc="${esc(encPath)}" data-name="${esc(e.name)}" data-ct="${esc(e.content_type||'')}">本地解密预览</button>
-          <a class="pill ok" style="padding:4px 9px" href="${encPath}" download="${esc(e.name)}">解密下载</a>
-          <a class="pill" style="padding:4px 9px" href="${rawUrl}" download="${esc(e.name)}.Aran">.Aran</a>
-          <button class="sec sm" data-action="move" data-path="${esc(e.path)}">移动</button>
-          <button class="danger sm" data-action="del" data-path="${esc(e.path)}">删除</button>
+          <button class="sec xs" type="button" data-action="move" data-path="${esc(e.path)}">移动</button>
+          <button class="danger xs" type="button" data-action="del" data-path="${esc(e.path)}">删除</button>
         </td>
       </tr>`;
-    }).join('');
-  }catch(e){
-    tbody.innerHTML = `<tr><td colspan="5" class="err">${esc(e.message)}</td></tr>`;
-  }
+    }
+    const encPath = e.path.split('/').map(encodeURIComponent).join('/');
+    const rawUrl = '/raw' + encPath + '.Aran';
+    return `<tr>
+      <td><span class="fname">${fileIcon(e)}<span>${esc(e.name)}</span></span></td>
+      <td><span class="pill blue">${esc(e.cipher_method||'AES')}</span> <span class="muted">${e.block_count} 块</span></td>
+      <td>${fmtBytes(e.size_bytes)}</td>
+      <td class="muted">${fmtTime(e.updated_at)}</td>
+      <td style="text-align:right;white-space:nowrap">
+        <button class="xs" type="button" data-action="preview" data-enc="${esc(encPath)}" data-name="${esc(e.name)}" data-ct="${esc(e.content_type||'')}">预览</button>
+        <a class="act-link ok" href="${encPath}" download="${esc(e.name)}">下载</a>
+        <a class="act-link" href="${rawUrl}" download="${esc(e.name)}.Aran">.Aran</a>
+        <button class="sec xs" type="button" data-action="move" data-path="${esc(e.path)}">移动</button>
+        <button class="danger xs" type="button" data-action="del" data-path="${esc(e.path)}">删除</button>
+      </td>
+    </tr>`;
+  }).join('');
 }
 
 function renderCrumb(){
   const parts = curPath.split('/').filter(Boolean);
-  let html = `<a href="javascript:void(0)" data-action="open" data-path="/">/</a>`;
+  let html = `<a href="javascript:void(0)" data-action="open" data-path="/">根目录</a>`;
   let acc = '';
   for(const part of parts){
     acc += '/' + part;
-    html += ` <span class="muted">/</span> <a href="javascript:void(0)" data-action="open" data-path="${esc(acc)}">${esc(part)}</a>`;
+    html += `<span class="muted">/</span><a href="javascript:void(0)" data-action="open" data-path="${esc(acc)}">${esc(part)}</a>`;
   }
   document.getElementById('crumb').innerHTML = html;
 }
@@ -721,32 +1314,49 @@ document.getElementById('fileRows').addEventListener('click', (ev)=>{
   const el = ev.target.closest('[data-action]');
   if(!el) return;
   const act = el.dataset.action;
-  if(act==='open') loadTree(el.dataset.path);
+  if(act==='open'){ document.getElementById('fileFilter').value=''; loadTree(el.dataset.path); }
   else if(act==='move') promptMove(el.dataset.path);
   else if(act==='del') delNode(el.dataset.path);
   else if(act==='preview') previewLocal(el.dataset.enc, el.dataset.name, el.dataset.ct);
 });
 document.getElementById('crumb').addEventListener('click', (ev)=>{
   const el = ev.target.closest('[data-action="open"]');
-  if(el) loadTree(el.dataset.path);
+  if(el){ document.getElementById('fileFilter').value=''; loadTree(el.dataset.path); }
+});
+
+// Drag & Drop upload on file card
+const dropCard = document.getElementById('fileDropCard');
+const dropOverlay = document.getElementById('dropOverlay');
+let dragDepth = 0;
+dropCard.addEventListener('dragenter', (e)=>{ e.preventDefault(); dragDepth++; dropCard.classList.add('dragover'); dropOverlay.classList.remove('hidden'); });
+dropCard.addEventListener('dragover', (e)=>{ e.preventDefault(); });
+dropCard.addEventListener('dragleave', ()=>{ dragDepth = Math.max(0, dragDepth-1); if(!dragDepth){ dropCard.classList.remove('dragover'); dropOverlay.classList.add('hidden'); }});
+dropCard.addEventListener('drop', (e)=>{
+  e.preventDefault();
+  dragDepth = 0;
+  dropCard.classList.remove('dragover');
+  dropOverlay.classList.add('hidden');
+  if(e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length){
+    uploadLocalPlain(e.dataTransfer.files);
+  }
 });
 
 function previewLocal(encPath, name, ct){
   let body = '';
   if(ct.startsWith('video/')) body = `<video controls autoplay style="width:100%;max-height:60vh;border-radius:10px;background:#000" src="${encPath}"></video>`;
   else if(ct.startsWith('audio/')) body = `<audio controls autoplay style="width:100%" src="${encPath}"></audio>`;
-  else if(ct.startsWith('image/')) body = `<img style="max-width:100%;max-height:65vh;border-radius:10px" src="${encPath}" />`;
-  else if(ct.startsWith('text/') || ct.includes('json')) body = `<iframe sandbox="" style="width:100%;height:55vh;border:1px solid var(--line);border-radius:8px;background:#0b1020" src="${encPath}"></iframe>`;
-  else body = `<p class="muted">此文件类型 (<code>${esc(ct)}</code>) 建议点击下方按钮下载查看。</p>`;
+  else if(ct.startsWith('image/')) body = `<img style="max-width:100%;max-height:65vh;border-radius:10px;display:block;margin:0 auto" src="${encPath}" />`;
+  else if(ct.startsWith('text/') || ct.includes('json')) body = `<iframe sandbox="" style="width:100%;height:55vh;border:1px solid var(--line);border-radius:10px;background:#060a14" src="${encPath}"></iframe>`;
+  else body = `<p class="muted">此文件类型 (<code>${esc(ct||'unknown')}</code>) 建议点击下方按钮下载查看。</p>`;
   openModal(`
-    <div class="row" style="justify-content:space-between;margin-bottom:10px">
-      <h3>本地缓存解密预览：${esc(name)}</h3>
-      <button class="sec sm" onclick="closeModal()">关闭</button>
+    <div class="row" style="justify-content:space-between;margin-bottom:12px">
+      <h3 style="margin:0">本地缓存解密预览：${esc(name)}</h3>
+      <button class="sec sm" type="button" onclick="closeModal()">关闭</button>
     </div>
     ${body}
-    <div class="row" style="margin-top:12px">
-      <a class="pill ok" style="padding:6px 12px" href="${encPath}" download="${esc(name)}">保存解密文件</a>
-      <a class="pill blue" style="padding:6px 12px" href="/raw${encPath}.Aran" download="${esc(name)}.Aran">下载 .Aran</a>
+    <div class="row" style="margin-top:14px">
+      <a class="act-link ok" style="padding:6px 13px" href="${encPath}" download="${esc(name)}">保存解密文件</a>
+      <a class="act-link" style="padding:6px 13px" href="/raw${encPath}.Aran" download="${esc(name)}.Aran">下载 .Aran 清单</a>
     </div>
   `);
 }
@@ -758,32 +1368,48 @@ async function promptMkdir(){
   try{
     await api('/_api/mkdir', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({path:full})});
     loadTree(curPath, true); toast('目录已创建');
-  }catch(e){ toast(e.message); }
+  }catch(e){ toast(e.message, true); }
 }
 
 async function uploadLocalPlain(files){
   if(!files||!files.length) return;
-  for(const f of files){
-    const target = (curPath==='/'?'':curPath) + '/' + f.name;
-    const enc = target.split('/').map(encodeURIComponent).join('/');
-    toast(`正在本地加密并上传 ${f.name}…`);
-    const r = await fetch(enc, {method:'PUT', body:f});
-    if(!r.ok) toast(`${f.name} 上传失败: HTTP ${r.status}`);
+  const banner = document.getElementById('uploadBanner');
+  const uText = document.getElementById('uploadText');
+  const uCount = document.getElementById('uploadCount');
+  banner.classList.remove('hidden');
+  let okCount = 0;
+  try{
+    for(let i=0;i<files.length;i++){
+      const f = files[i];
+      uText.textContent = `正在本地分块加密并上传：${f.name}`;
+      uCount.textContent = `${i+1} / ${files.length}`;
+      const target = (curPath==='/'?'':curPath) + '/' + f.name;
+      const enc = target.split('/').map(encodeURIComponent).join('/');
+      const r = await fetch(enc, {method:'PUT', body:f});
+      if(!r.ok) toast(`${f.name} 上传失败: HTTP ${r.status}`, true);
+      else okCount++;
+    }
+  }finally{
+    banner.classList.add('hidden');
+    document.getElementById('upPlain').value='';
   }
-  document.getElementById('upPlain').value='';
-  await loadTree(curPath, true); await pollStatus(); toast('上传完成并已写入本地缓存');
+  await loadTree(curPath, true); await pollStatus();
+  if(okCount) toast(`已完成 ${okCount} 个文件的加密上传并写入本地缓存`);
 }
 
 async function uploadLocalAran(files){
   if(!files||!files.length) return;
+  let okCount = 0;
   for(const f of files){
     const target = (curPath==='/'?'':curPath) + '/' + f.name;
     const enc = '/raw' + target.split('/').map(encodeURIComponent).join('/');
     const r = await fetch(enc, {method:'PUT', headers:{'Content-Type':'application/json'}, body:await f.text()});
-    if(!r.ok) toast(`${f.name} 上传失败: HTTP ${r.status}`);
+    if(!r.ok) toast(`${f.name} 上传失败: HTTP ${r.status}`, true);
+    else okCount++;
   }
   document.getElementById('upAran').value='';
-  await loadTree(curPath, true); toast('.Aran 清单已上传');
+  await loadTree(curPath, true);
+  if(okCount) toast(`已上传 ${okCount} 个 .Aran 清单`);
 }
 
 async function promptMove(src){
@@ -792,7 +1418,7 @@ async function promptMove(src){
   try{
     await api('/_api/move', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({src, dst})});
     loadTree(curPath, true); toast('已移动');
-  }catch(e){ toast(e.message); }
+  }catch(e){ toast(e.message, true); }
 }
 
 async function delNode(p){
@@ -800,7 +1426,7 @@ async function delNode(p){
   try{
     await api('/_api/node?path='+encodeURIComponent(p), {method:'DELETE'});
     loadTree(curPath, true); toast('已删除');
-  }catch(e){ toast(e.message); }
+  }catch(e){ toast(e.message, true); }
 }
 
 async function doMount(){
@@ -836,8 +1462,8 @@ function confirmInstallWinFsp(retryMount){
     <p class="muted" style="word-break:break-all">下载地址：<code>${esc(url)}</code></p>
     <div id="wfModalStatus" class="muted" style="margin:10px 0"></div>
     <div class="row" style="justify-content:flex-end;margin-top:14px">
-      <button class="sec" onclick="closeModal()">取消</button>
-      <button id="btnConfirmWF" class="ok" onclick="runInstallWinFsp(${retryMount?'true':'false'})">确认下载并安装</button>
+      <button class="sec" type="button" onclick="closeModal()">取消</button>
+      <button id="btnConfirmWF" class="ok" type="button" onclick="runInstallWinFsp(${retryMount?'true':'false'})">确认下载并安装</button>
     </div>
   `);
 }
@@ -864,7 +1490,7 @@ async function doUnmount(){
     await api('/_api/unmount', {method:'POST'});
     toast('已卸载');
     await pollStatus();
-  }catch(e){ toast('卸载失败: '+e.message); }
+  }catch(e){ toast('卸载失败: '+e.message, true); }
 }
 
 async function syncNow(){
@@ -873,7 +1499,7 @@ async function syncNow(){
     cfgLoaded = false;
     await pollStatus();
     toast('已同步最新云端配置 v'+r.version);
-  }catch(e){ toast('同步失败: '+e.message); }
+  }catch(e){ toast('同步失败: '+e.message, true); }
 }
 
 async function saveConfig(){
@@ -908,7 +1534,7 @@ async function saveConfig(){
     cfgLoaded = false;
     await pollStatus();
     toast('配置已下发至云端并热生效 (v'+res.version+')');
-  }catch(e){ toast('保存失败: '+e.message); }
+  }catch(e){ toast('保存失败: '+e.message, true); }
 }
 
 async function purgeCache(target){

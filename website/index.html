@@ -3,22 +3,22 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Aran — 加密块存储与全平台本地挂载生态</title>
-  <meta name="description" content="Aran (.Aran) 加密块存储开源生态：aran-core 多语言核心库 (Go / Rust / Android) 与 aran-cli 全平台客户端，支持 npx 一行启动、免 rclone 原生 WinFsp/WebDAV/SMB2/NFSv3 挂载、P2P UDP 协同加速与 cdn.ivjn.us 直连解密。" />
-  <meta property="og:title" content="Aran — Encrypted Block Filesystem & Cross-Platform Client" />
-  <meta property="og:description" content="Open-source .Aran encrypted block ecosystem: aran-core (Go / Rust / Android SDKs) & aran-cli (npx ready, zero-rclone WinFsp / WebDAV / SMB2 / NFSv3 / P2P)." />
+  <title>Aran — 加密块存储与全平台生态</title>
+  <meta name="description" content="Aran (.Aran) 加密块存储与全平台开源生态：端到端分块加密、去重存储、流式随机解密，提供桌面原生挂载、多协议本地网关、P2P 加速与 Go / Rust / Android 多语言 SDK。" />
+  <meta property="og:title" content="Aran — Encrypted Block Storage & Cross-Platform Ecosystem" />
+  <meta property="og:description" content="Open-source .Aran encrypted block storage & cross-platform ecosystem: native drive mounts, WebDAV / SMB / NFS local gateway, P2P acceleration, and Go / Rust / Android SDKs." />
   <meta property="og:url" content="https://aran.ivjn.us" />
   <meta property="og:type" content="website" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <style>
     :root {
-      --bg: #070b14;
-      --bg-elev: #0d1424;
-      --card: rgba(17, 25, 44, 0.72);
-      --card-hover: rgba(24, 35, 60, 0.88);
-      --line: rgba(148, 163, 184, 0.16);
+      --bg: #060a14;
+      --bg-elev: #0c1324;
+      --card: rgba(15, 23, 42, 0.74);
+      --card-hover: rgba(22, 33, 58, 0.9);
+      --line: rgba(148, 163, 184, 0.15);
       --line-strong: rgba(56, 189, 248, 0.42);
-      --text: #eef2ff;
+      --text: #f1f5f9;
       --muted: #94a3b8;
       --cyan: #38bdf8;
       --indigo: #818cf8;
@@ -32,8 +32,8 @@
     body {
       font-family: var(--sans);
       background:
-        radial-gradient(ellipse 80% 50% at 50% -10%, rgba(56, 189, 248, 0.18), transparent 60%),
-        radial-gradient(ellipse 55% 40% at 85% 15%, rgba(129, 140, 248, 0.14), transparent 60%),
+        radial-gradient(ellipse 78% 48% at 50% -12%, rgba(56, 189, 248, 0.17), transparent 62%),
+        radial-gradient(ellipse 52% 38% at 86% 12%, rgba(129, 140, 248, 0.14), transparent 60%),
         var(--bg);
       color: var(--text);
       line-height: 1.65;
@@ -43,13 +43,31 @@
     a { color: inherit; text-decoration: none; }
     .container { max-width: 1140px; margin: 0 auto; padding: 0 24px; }
 
+    /* Subtle Hero Grid Backdrop */
+    .hero-bg {
+      position: relative;
+    }
+    .hero-bg::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background-image:
+        linear-gradient(rgba(148, 163, 184, 0.05) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(148, 163, 184, 0.05) 1px, transparent 1px);
+      background-size: 48px 48px;
+      mask-image: radial-gradient(ellipse 70% 65% at 50% 25%, #000 35%, transparent 100%);
+      -webkit-mask-image: radial-gradient(ellipse 70% 65% at 50% 25%, #000 35%, transparent 100%);
+      pointer-events: none;
+    }
+
     /* Nav */
     header {
       position: sticky;
       top: 0;
       z-index: 40;
-      backdrop-filter: blur(14px);
-      background: rgba(7, 11, 20, 0.78);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      background: rgba(6, 10, 20, 0.78);
       border-bottom: 1px solid var(--line);
     }
     .nav {
@@ -67,14 +85,15 @@
       font-size: 1.15rem;
       letter-spacing: 0.02em;
     }
-    .brand img { width: 30px; height: 30px; }
+    .brand img { width: 30px; height: 30px; filter: drop-shadow(0 4px 12px rgba(56, 189, 248, 0.25)); }
     .nav-links {
       display: flex;
       align-items: center;
-      gap: 24px;
+      gap: 26px;
       font-size: 0.92rem;
       color: var(--muted);
     }
+    .nav-links a { transition: color 0.16s ease; }
     .nav-links a:hover { color: var(--text); }
     .nav-actions { display: flex; align-items: center; gap: 10px; }
     .btn {
@@ -82,7 +101,7 @@
       align-items: center;
       justify-content: center;
       gap: 8px;
-      padding: 9px 16px;
+      padding: 9px 17px;
       border-radius: 10px;
       font-size: 0.9rem;
       font-weight: 600;
@@ -108,20 +127,22 @@
 
     /* Hero */
     .hero {
-      padding: 84px 0 56px;
+      position: relative;
+      padding: 88px 0 58px;
       text-align: center;
     }
     .badge {
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      padding: 6px 14px;
+      padding: 6px 15px;
       border-radius: 999px;
       font-size: 0.82rem;
+      font-weight: 500;
       color: #bae6fd;
-      background: rgba(56, 189, 248, 0.1);
-      border: 1px solid rgba(56, 189, 248, 0.28);
-      margin-bottom: 22px;
+      background: rgba(56, 189, 248, 0.09);
+      border: 1px solid rgba(56, 189, 248, 0.26);
+      margin-bottom: 24px;
     }
     .badge .dot {
       width: 7px; height: 7px; border-radius: 50%;
@@ -129,12 +150,12 @@
       box-shadow: 0 0 10px var(--green);
     }
     h1 {
-      font-size: clamp(2.15rem, 5vw, 3.6rem);
+      font-size: clamp(2.2rem, 5vw, 3.65rem);
       line-height: 1.15;
       letter-spacing: -0.025em;
       font-weight: 800;
       margin-bottom: 20px;
-      background: linear-gradient(180deg, #ffffff 10%, #cbd5e1 100%);
+      background: linear-gradient(180deg, #ffffff 12%, #cbd5e1 100%);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
     }
@@ -144,9 +165,9 @@
       -webkit-text-fill-color: transparent;
     }
     .hero-sub {
-      max-width: 720px;
-      margin: 0 auto 34px;
-      font-size: 1.08rem;
+      max-width: 700px;
+      margin: 0 auto 36px;
+      font-size: 1.07rem;
       color: var(--muted);
     }
     .hero-cta {
@@ -154,27 +175,39 @@
       flex-wrap: wrap;
       justify-content: center;
       gap: 12px;
-      margin-bottom: 42px;
+      margin-bottom: 44px;
     }
 
     /* Command box */
     .cmd-shell {
-      max-width: 760px;
+      max-width: 740px;
       margin: 0 auto;
-      background: #0a101f;
-      border: 1px solid var(--line);
-      border-radius: 14px;
+      background: rgba(10, 16, 31, 0.92);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      border-radius: 15px;
       overflow: hidden;
       text-align: left;
-      box-shadow: 0 22px 60px rgba(0, 0, 0, 0.45);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(56, 189, 248, 0.06);
     }
     .cmd-tabs {
       display: flex;
       flex-wrap: wrap;
+      align-items: center;
       gap: 4px;
-      padding: 10px 12px;
+      padding: 10px 14px;
       background: rgba(255, 255, 255, 0.025);
       border-bottom: 1px solid var(--line);
+    }
+    .win-dots {
+      display: inline-flex;
+      gap: 6px;
+      margin-right: 12px;
+    }
+    .win-dots span {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: rgba(148, 163, 184, 0.28);
     }
     .cmd-tab {
       padding: 6px 12px;
@@ -185,7 +218,9 @@
       background: transparent;
       border: 1px solid transparent;
       cursor: pointer;
+      transition: all 0.15s ease;
     }
+    .cmd-tab:hover { color: var(--text); }
     .cmd-tab.active {
       color: #fff;
       background: rgba(56, 189, 248, 0.14);
@@ -196,48 +231,53 @@
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 16px 18px;
+      padding: 17px 18px;
       font-family: var(--mono);
       font-size: 0.92rem;
       color: #e2e8f0;
       overflow-x: auto;
     }
     .cmd-body code { white-space: pre; }
-    .cmd-prompt { color: var(--cyan); user-select: none; margin-right: 8px; }
+    .cmd-prompt { color: var(--cyan); user-select: none; margin-right: 9px; font-weight: 700; }
 
     /* Stats */
     .stats {
       display: grid;
       grid-template-columns: repeat(4, 1fr);
       gap: 16px;
-      margin: 56px 0 20px;
+      margin: 56px 0 18px;
     }
     .stat {
       background: var(--card);
       border: 1px solid var(--line);
-      border-radius: 14px;
-      padding: 20px;
+      border-radius: 15px;
+      padding: 22px 18px;
       text-align: center;
+      transition: border-color 0.2s ease, transform 0.2s ease;
     }
+    .stat:hover { border-color: var(--line-strong); transform: translateY(-2px); }
     .stat-val {
-      font-size: 1.55rem;
+      font-size: 1.85rem;
       font-weight: 800;
-      color: #fff;
-      margin-bottom: 4px;
+      background: linear-gradient(135deg, #ffffff 20%, #7dd3fc 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      margin-bottom: 5px;
+      line-height: 1.2;
     }
     .stat-label { font-size: 0.84rem; color: var(--muted); }
 
     /* Sections */
-    section { padding: 68px 0; }
+    section { padding: 72px 0; }
     .sec-head {
       text-align: center;
-      max-width: 680px;
-      margin: 0 auto 42px;
+      max-width: 660px;
+      margin: 0 auto 44px;
     }
     .sec-kicker {
-      font-size: 0.8rem;
+      font-size: 0.78rem;
       text-transform: uppercase;
-      letter-spacing: 0.14em;
+      letter-spacing: 0.16em;
       color: var(--cyan);
       font-weight: 700;
       margin-bottom: 8px;
@@ -246,6 +286,7 @@
       font-size: clamp(1.65rem, 3vw, 2.25rem);
       font-weight: 800;
       margin-bottom: 12px;
+      letter-spacing: -0.02em;
     }
     .sec-desc { color: var(--muted); font-size: 0.98rem; }
 
@@ -264,39 +305,42 @@
       background: var(--card);
       border: 1px solid var(--line);
       border-radius: 16px;
-      padding: 24px;
-      transition: border-color 0.2s ease, transform 0.2s ease, background 0.2s ease;
+      padding: 25px;
+      transition: border-color 0.2s ease, transform 0.2s ease, background 0.2s ease, box-shadow 0.2s ease;
     }
     .card:hover {
       border-color: var(--line-strong);
       background: var(--card-hover);
       transform: translateY(-2px);
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.32);
     }
     .card-icon {
-      width: 40px; height: 40px;
-      border-radius: 10px;
+      width: 42px; height: 42px;
+      border-radius: 11px;
       display: grid;
       place-items: center;
-      font-size: 1.15rem;
-      background: rgba(56, 189, 248, 0.12);
-      border: 1px solid rgba(56, 189, 248, 0.26);
-      margin-bottom: 14px;
+      color: var(--cyan);
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.14), rgba(99, 102, 241, 0.14));
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      margin-bottom: 16px;
     }
-    .card h3 { font-size: 1.08rem; margin-bottom: 8px; }
-    .card p { font-size: 0.9rem; color: var(--muted); }
+    .card-icon svg { width: 20px; height: 20px; }
+    .card h3 { font-size: 1.08rem; margin-bottom: 9px; font-weight: 700; }
+    .card p { font-size: 0.91rem; color: var(--muted); line-height: 1.7; }
 
     /* Quickstart tabs */
     .qs-box {
-      background: #0a101f;
+      background: rgba(10, 16, 31, 0.9);
       border: 1px solid var(--line);
       border-radius: 16px;
       overflow: hidden;
+      box-shadow: 0 20px 52px rgba(0, 0, 0, 0.36);
     }
     .qs-tabs {
       display: flex;
       flex-wrap: wrap;
       gap: 6px;
-      padding: 12px 14px;
+      padding: 12px 16px;
       border-bottom: 1px solid var(--line);
       background: rgba(255, 255, 255, 0.02);
     }
@@ -304,14 +348,14 @@
     .qs-panel.active { display: block; }
     .code-block {
       position: relative;
-      background: #060a14;
+      background: #050912;
       border: 1px solid var(--line);
       border-radius: 12px;
       padding: 18px 20px;
       overflow-x: auto;
       font-family: var(--mono);
       font-size: 0.87rem;
-      line-height: 1.7;
+      line-height: 1.72;
       color: #dbeafe;
     }
     .code-block .copy-abs {
@@ -334,48 +378,73 @@
 
     /* Architecture diagram */
     .arch {
-      background: var(--card);
-      border: 1px solid var(--line);
-      border-radius: 16px;
-      padding: 28px;
       display: grid;
       grid-template-columns: repeat(3, 1fr);
       gap: 18px;
       align-items: stretch;
     }
     .arch-col {
-      background: rgba(7, 11, 20, 0.7);
+      background: var(--card);
       border: 1px solid var(--line);
-      border-radius: 12px;
-      padding: 20px;
+      border-radius: 16px;
+      padding: 24px;
+      position: relative;
+      transition: border-color 0.2s ease, transform 0.2s ease;
+    }
+    .arch-col:hover { border-color: var(--line-strong); transform: translateY(-2px); }
+    .arch-step {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: rgba(56, 189, 248, 0.12);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      color: var(--cyan);
+      margin-bottom: 12px;
     }
     .arch-col h4 {
-      color: var(--cyan);
-      font-size: 0.92rem;
-      margin-bottom: 10px;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
+      color: #fff;
+      font-size: 1.05rem;
+      margin-bottom: 12px;
+      font-weight: 700;
     }
     .arch-col ul {
       list-style: none;
       display: grid;
-      gap: 8px;
-      font-size: 0.88rem;
+      gap: 9px;
+      font-size: 0.89rem;
       color: var(--muted);
     }
-    .arch-col li::before { content: "▸ "; color: var(--indigo); }
+    .arch-col li {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+    }
+    .arch-col li::before {
+      content: "";
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--indigo);
+      margin-top: 8px;
+      flex-shrink: 0;
+    }
 
     /* Repo cards */
     .repo-meta {
       display: flex;
       flex-wrap: wrap;
       gap: 8px;
-      margin: 14px 0 18px;
+      margin: 15px 0 20px;
     }
     .pill {
       font-size: 0.76rem;
       font-family: var(--mono);
-      padding: 3px 9px;
+      padding: 3px 10px;
       border-radius: 999px;
       background: rgba(129, 140, 248, 0.12);
       border: 1px solid rgba(129, 140, 248, 0.3);
@@ -400,7 +469,7 @@
       align-items: center;
       gap: 16px;
     }
-    .foot-links { display: flex; flex-wrap: wrap; gap: 18px; }
+    .foot-links { display: flex; flex-wrap: wrap; gap: 20px; }
     .foot-links a:hover { color: var(--text); }
 
     @media (max-width: 900px) {
@@ -408,6 +477,7 @@
       .grid-2 { grid-template-columns: 1fr; }
       .stats { grid-template-columns: repeat(2, 1fr); }
       .nav-links { display: none; }
+      .win-dots { display: none; }
     }
   </style>
 </head>
@@ -423,7 +493,7 @@
         <a href="#quickstart" data-i18n="nav_quickstart">快速开始</a>
         <a href="#architecture" data-i18n="nav_arch">架构设计</a>
         <a href="#repos" data-i18n="nav_repos">开源生态</a>
-        <a href="https://meta.ivjn.us" target="_blank" rel="noopener" data-i18n="nav_console">MetaServer 控制台</a>
+        <a href="https://meta.ivjn.us" target="_blank" rel="noopener" data-i18n="nav_console">云端控制台</a>
       </nav>
       <div class="nav-actions">
         <button class="btn btn-sm" id="langToggle" type="button">EN</button>
@@ -433,27 +503,28 @@
   </header>
 
   <main>
-    <section class="hero">
+    <section class="hero hero-bg">
       <div class="container">
         <div class="badge">
           <span class="dot"></span>
-          <span data-i18n="hero_badge">v0.6.2 · MIT 开源 · 永久 OIDC 签名发布 · 无需 rclone</span>
+          <span data-i18n="hero_badge">开源加密块存储 · Windows / macOS / Linux / Android</span>
         </div>
-        <h1 data-i18n-html="hero_title">下一代 <span>.Aran 加密块存储</span> 与全平台挂载生态</h1>
+        <h1 data-i18n-html="hero_title">下一代 <span>.Aran 加密块存储</span> 与全平台生态</h1>
         <p class="hero-sub" data-i18n="hero_sub">
-          基于内容寻址密文块与极简 JSON 清单，一条 npx 命令即可在 Windows / macOS / Linux 启动本地二级缓存、原生 WinFsp / WebDAV / SMB2 / NFSv3 挂载、P2P 协同加速，以及 cdn.ivjn.us 直连解密下载。
+          端到端分块加密、去重存储与流式随机解密。支持桌面端原生磁盘挂载、WebDAV / SMB / NFS 多协议本地网关、P2P 协同加速，并提供 Go / Rust / Android 全栈开源 SDK。
         </p>
         <div class="hero-cta">
           <a class="btn btn-primary" href="#quickstart" data-i18n="cta_start">立即开始</a>
-          <a class="btn" href="https://meta.ivjn.us/console" target="_blank" rel="noopener" data-i18n="cta_meta">打开 MetaServer 控制台</a>
-          <a class="btn" href="https://github.com/aran-fs/aran-cli/releases" target="_blank" rel="noopener" data-i18n="cta_dl">下载独立二进制</a>
+          <a class="btn" href="https://meta.ivjn.us/console" target="_blank" rel="noopener" data-i18n="cta_meta">打开云端控制台</a>
+          <a class="btn" href="https://github.com/aran-fs/aran-cli/releases" target="_blank" rel="noopener" data-i18n="cta_dl">下载客户端</a>
         </div>
 
         <div class="cmd-shell">
           <div class="cmd-tabs" role="tablist">
-            <button class="cmd-tab active" data-cmd="npx aran-cli" type="button">npx (离线全平台)</button>
-            <button class="cmd-tab" data-cmd="npx aran-cli-slim" type="button">npx slim (4.5 KB)</button>
-            <button class="cmd-tab" data-cmd="npx aran-cli fetch ./demo.mp4.Aran --cdn https://cdn.ivjn.us -o ./demo.mp4" type="button">CDN 直下</button>
+            <span class="win-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+            <button class="cmd-tab active" data-cmd="npx aran-cli" type="button" data-i18n="cmd_full">一行启动客户端</button>
+            <button class="cmd-tab" data-cmd="npx aran-cli-slim" type="button" data-i18n="cmd_slim">轻量版 (4.5 KB)</button>
+            <button class="cmd-tab" data-cmd="npx aran-cli mount --mount X:" type="button" data-i18n="cmd_mount">挂载本地磁盘</button>
             <button class="cmd-tab" data-cmd="go get github.com/aran-fs/aran-core" type="button">Go SDK</button>
           </div>
           <div class="cmd-body">
@@ -465,19 +536,19 @@
         <div class="stats">
           <div class="stat">
             <div class="stat-val">6</div>
-            <div class="stat-label" data-i18n="stat_plat">原生平台 (Win/macOS/Linux × x64/arm64)</div>
+            <div class="stat-label" data-i18n="stat_plat">桌面原生平台 (Win / macOS / Linux)</div>
           </div>
           <div class="stat">
-            <div class="stat-val">0</div>
-            <div class="stat-label" data-i18n="stat_deps">运行时依赖 · 无需 rclone</div>
+            <div class="stat-val">3</div>
+            <div class="stat-label" data-i18n="stat_sdk">核心语言 SDK (Go / Rust / Android)</div>
           </div>
           <div class="stat">
             <div class="stat-val">4</div>
-            <div class="stat-label" data-i18n="stat_proto">本地挂载协议 (WinFsp / WebDAV / SMB2 / NFSv3)</div>
+            <div class="stat-label" data-i18n="stat_proto">标准本地协议 (WinFsp / WebDAV / SMB / NFS)</div>
           </div>
           <div class="stat">
             <div class="stat-val">5</div>
-            <div class="stat-label" data-i18n="stat_cipher">加密算法 (AES / SM4 / Blowfish / RSA / PBKDF2-GCM)</div>
+            <div class="stat-label" data-i18n="stat_cipher">加密方案 (AES-256 / SM4 / Blowfish / RSA / GCM)</div>
           </div>
         </div>
       </div>
@@ -487,39 +558,51 @@
       <div class="container">
         <div class="sec-head">
           <div class="sec-kicker">CAPABILITIES</div>
-          <h2 data-i18n="feat_title">为大文件随机流式解密与跨端体验而生</h2>
-          <p class="sec-desc" data-i18n="feat_desc">从底层块加解密库到开箱即用的桌面托盘与命令行，全链路开源可控。</p>
+          <h2 data-i18n="feat_title">为大文件流式解密与跨端协作而生</h2>
+          <p class="sec-desc" data-i18n="feat_desc">从底层多语言加解密引擎到开箱即用的桌面客户端与命令行，全链路开源可控。</p>
         </div>
         <div class="grid-3">
           <div class="card">
-            <div class="card-icon">🔐</div>
-            <h3 data-i18n="f1_t">.Aran 内容寻址加密</h3>
-            <p data-i18n="f1_d">支持 AES-256-CBC、SM4、Blowfish、RSA 与 PBKDF2-SHA256 + AES-256-GCM key_wrap。按块 SHA-1 去重存储，原生支持 HTTP Range 206 视频秒拖播放。</p>
+            <div class="card-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+            </div>
+            <h3 data-i18n="f1_t">.Aran 分块加密与去重</h3>
+            <p data-i18n="f1_d">支持 AES-256-CBC、国密 SM4、Blowfish、RSA 与口令密钥保护。内容寻址按块去重存储，大视频与归档文件支持任意位置秒开与流式解密。</p>
           </div>
           <div class="card">
-            <div class="card-icon">💿</div>
-            <h3 data-i18n="f2_t">免 rclone 全端原生挂载</h3>
-            <p data-i18n="f2_d">Windows 内置 go-winfsp 原生直连（突破 WebClient 50MB 限制）；macOS 原生 mount_webdav + 菜单栏托盘；Linux 支持内置 NFSv3、davfs2 与 gio。</p>
+            <div class="card-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="7" rx="2"/><rect x="2" y="13" width="20" height="7" rx="2"/><circle cx="6" cy="7.5" r="1"/><circle cx="6" cy="16.5" r="1"/></svg>
+            </div>
+            <h3 data-i18n="f2_t">全端原生磁盘挂载</h3>
+            <p data-i18n="f2_d">Windows 原生 WinFsp 本地盘符直连，突破 50MB 单文件限制；macOS 原生 Finder 挂载与菜单栏托盘；Linux 支持内置 NFSv3 与多种桌面挂载方式。</p>
           </div>
           <div class="card">
-            <div class="card-icon">⚡</div>
-            <h3 data-i18n="f3_t">二级缓存 + P2P 竞速</h3>
-            <p data-i18n="f3_d">内存 LRU + 磁盘 LRU 二级块缓存与顺序预读；缓存未命中时 P2P UDP 节点群与 BlockServer / CDN 自动竞速，先到先得并校验密文块完整性。</p>
+            <div class="card-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            </div>
+            <h3 data-i18n="f3_t">双层缓存 + P2P 加速</h3>
+            <p data-i18n="f3_d">内存 + 磁盘双层本地缓存搭配智能顺序预读；多节点 P2P UDP 协同传输与块源自动竞速，所有密文块自动校验完整性。</p>
           </div>
           <div class="card">
-            <div class="card-icon">🌐</div>
+            <div class="card-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+            </div>
             <h3 data-i18n="f4_t">多协议本地网关</h3>
-            <p data-i18n="f4_d">单进程同时暴露本地 WebDAV（解密 / 与纯 .Aran /raw/）、SMB2/3 共享、NFSv3（无需 root / portmap）以及本地 Web 管理控制台 /_ui/。</p>
+            <p data-i18n="f4_d">单个客户端即可同时提供本地 WebDAV、SMB2/3 共享与 NFSv3 服务，并附带直观的本地 Web 控制台，轻松适配 Infuse、Kodi、Apple TV 等终端。</p>
           </div>
           <div class="card">
-            <div class="card-icon">📦</div>
-            <h3 data-i18n="f5_t">双形态 npx 零安装分发</h3>
-            <p data-i18n="f5_d">aran-cli 离线自包含全平台单包（纯走 npm/国内镜像）；aran-cli-slim 仅 4.5 KB，按需从 GitHub Releases 下载并强制校验 SHA256SUMS.txt。</p>
+            <div class="card-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
+            </div>
+            <h3 data-i18n="f5_t">开箱即用的全平台分发</h3>
+            <p data-i18n="f5_d">支持 npx 零安装启动，提供全平台离线包与 4.5 KB 轻量按需版两种形态，同时提供独立单文件可执行程序，无需复杂环境配置。</p>
           </div>
           <div class="card">
-            <div class="card-icon">🚀</div>
+            <div class="card-icon">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+            </div>
             <h3 data-i18n="f6_t">命令行直连上传下载</h3>
-            <p data-i18n="f6_d">免登录 fetch 直接从 cdn.ivjn.us 解密拉取文件；登录 MetaServer 后通过 ls / upload / download 一行命令完成加密分块去重上传与高速下载。</p>
+            <p data-i18n="f6_d">登录云端后通过 ls / upload / download 一行命令完成加密分块上传与高速下载；亦支持独立解析 .Aran 清单从任意块源离线解密拉取。</p>
           </div>
         </div>
       </div>
@@ -530,48 +613,33 @@
         <div class="sec-head">
           <div class="sec-kicker">QUICKSTART</div>
           <h2 data-i18n="qs_title">30 秒上手常见场景</h2>
-          <p class="sec-desc" data-i18n="qs_desc">无需安装 Go 环境或 rclone，只要有 Node.js 18+ 即可通过 npx 直接运行。</p>
+          <p class="sec-desc" data-i18n="qs_desc">只要有 Node.js 18+ 即可通过 npx 一行运行，也可直接下载独立二进制程序。</p>
         </div>
 
         <div class="qs-box">
           <div class="qs-tabs" role="tablist">
-            <button class="cmd-tab active" data-qs="cdn" type="button" data-i18n="qt_cdn">1. 从 cdn.ivjn.us 直下解密</button>
-            <button class="cmd-tab" data-qs="auth" type="button" data-i18n="qt_auth">2. 登录后上传与下载</button>
-            <button class="cmd-tab" data-qs="mount" type="button" data-i18n="qt_mount">3. 挂载磁盘 &amp; 托盘常驻</button>
+            <button class="cmd-tab active" data-qs="auth" type="button" data-i18n="qt_auth">1. 登录后上传与下载</button>
+            <button class="cmd-tab" data-qs="mount" type="button" data-i18n="qt_mount">2. 挂载磁盘 &amp; 托盘常驻</button>
+            <button class="cmd-tab" data-qs="fetch" type="button" data-i18n="qt_fetch">3. 离线清单直连解密</button>
             <button class="cmd-tab" data-qs="sdk" type="button" data-i18n="qt_sdk">4. 多语言 SDK (Go / Rust / Android)</button>
           </div>
 
-          <div class="qs-panel active" id="qs-cdn">
-            <div class="code-block">
-              <button class="btn btn-sm copy-abs" data-copy-target="code-cdn" type="button" data-i18n="copy">复制</button>
-              <pre><code id="code-cdn"># 方式 A：使用本地 .Aran 清单，从 https://cdn.ivjn.us 拉取密文块并实时解密
-npx aran-cli fetch ./demo.mp4.Aran --cdn https://cdn.ivjn.us -o ./demo.mp4
-
-# 方式 B：直接传远程 .Aran 清单 URL（也可用 4.5 KB 的 aran-cli-slim）
-npx aran-cli-slim fetch https://cdn.ivjn.us/path/to/demo.mp4.Aran --cdn https://cdn.ivjn.us -o ./demo.mp4
-
-# 若清单使用 key_wrap 口令保护或自定义密钥：
-npx aran-cli fetch ./secret.zip.Aran --cdn https://cdn.ivjn.us --password "your-password" -o ./secret.zip</code></pre>
-            </div>
-            <p class="qs-note" data-i18n-html="qs_cdn_note">无需登录 MetaServer，默认块源即为 <code>https://cdn.ivjn.us</code>，内置本地块缓存与原子写盘保护。</p>
-          </div>
-
-          <div class="qs-panel" id="qs-auth">
+          <div class="qs-panel active" id="qs-auth">
             <div class="code-block">
               <button class="btn btn-sm copy-abs" data-copy-target="code-auth" type="button" data-i18n="copy">复制</button>
-              <pre><code id="code-auth"># 1. 登录 MetaServer 并自动同步租户配置、仓库与块源
+              <pre><code id="code-auth"># 1. 登录云端账号并自动同步仓库与块源配置
 npx aran-cli login --server https://meta.ivjn.us --email you@example.com
 
 # 2. 列出云端目录与文件
 npx aran-cli ls /
 
-# 3. 加密分块、自动去重并上传本地文件到云端仓库
+# 3. 加密分块、自动去重并上传本地文件
 npx aran-cli upload ./demo.mp4 /videos/demo.mp4
 
-# 4. 下载并解密云端文件（本地缓存 -> P2P -> CDN/BlockServer 直连 -> 代理兜底）
+# 4. 下载并实时解密云端文件（优先命中本地缓存与 P2P 加速）
 npx aran-cli download /videos/demo.mp4 ./demo-downloaded.mp4
 
-# 也支持 --raw 仅导出或导入原始 .Aran 清单
+# 仅导出原始 .Aran 清单文件
 npx aran-cli download /videos/demo.mp4 ./demo.mp4.Aran --raw</code></pre>
             </div>
             <p class="qs-note" data-i18n-html="qs_auth_note">支持多仓库切换（<code>--vault &lt;slug&gt;</code>）、自定义加密算法（<code>--method AES|SM4|NONE</code>）和分块大小（<code>--block-size 4MB</code>）。</p>
@@ -583,8 +651,8 @@ npx aran-cli download /videos/demo.mp4 ./demo.mp4.Aran --raw</code></pre>
               <pre><code id="code-mount"># 启动系统托盘 + 本地 Web 控制台 (http://127.0.0.1:18080/_ui/)
 npx aran-cli
 
-# Windows 一键原生 WinFsp 挂载为本地盘符（无需 rclone，无 50MB 限制）
-npx aran-cli mount --mount X: --driver winfsp
+# Windows 一键原生挂载为本地盘符（无 50MB 单文件限制）
+npx aran-cli mount --mount X:
 
 # 若 Windows 尚未安装 WinFsp，可一键引导安装官方驱动
 npx aran-cli winfsp install
@@ -593,7 +661,22 @@ npx aran-cli winfsp install
 npx aran-cli config set --smb true --nfs true --p2p true
 npx aran-cli ui --no-open --listen 0.0.0.0:18080 --auth admin:strongpass</code></pre>
             </div>
-            <p class="qs-note" data-i18n-html="qs_mount_note">为保障安全，监听非回环地址（如 <code>0.0.0.0</code>）时客户端会强制要求传入 <code>--auth user:pass</code>。</p>
+            <p class="qs-note" data-i18n-html="qs_mount_note">为保障局域网安全，监听非本机地址（如 <code>0.0.0.0</code>）时客户端会自动要求配置 <code>--auth user:pass</code>。</p>
+          </div>
+
+          <div class="qs-panel" id="qs-fetch">
+            <div class="code-block">
+              <button class="btn btn-sm copy-abs" data-copy-target="code-fetch" type="button" data-i18n="copy">复制</button>
+              <pre><code id="code-fetch"># 方式 A：使用本地 .Aran 清单，从指定块源拉取密文块并实时解密
+npx aran-cli fetch ./demo.mp4.Aran --cdn https://your-block-cdn.example.com -o ./demo.mp4
+
+# 方式 B：直接传入远程 .Aran 清单 URL（也可用 4.5 KB 的 aran-cli-slim）
+npx aran-cli-slim fetch https://your-block-cdn.example.com/demo.mp4.Aran --cdn https://your-block-cdn.example.com -o ./demo.mp4
+
+# 若清单启用了口令保护：
+npx aran-cli fetch ./secret.zip.Aran --cdn https://your-block-cdn.example.com --password "your-password" -o ./secret.zip</code></pre>
+            </div>
+            <p class="qs-note" data-i18n-html="qs_fetch_note">无需登录账号，兼容任意静态 HTTP 块源或对象存储，内置本地块缓存与原子写盘保护。</p>
           </div>
 
           <div class="qs-panel" id="qs-sdk">
@@ -601,7 +684,7 @@ npx aran-cli ui --no-open --listen 0.0.0.0:18080 --auth admin:strongpass</code><
               <button class="btn btn-sm copy-abs" data-copy-target="code-sdk" type="button" data-i18n="copy">复制</button>
               <pre><code id="code-sdk"># Go SDK
 go get github.com/aran-fs/aran-core
-go run ./examples/cdn-download -manifest ./demo.mp4.Aran -cdn https://cdn.ivjn.us -out ./demo.mp4
+go run ./examples/cdn-download -manifest ./demo.mp4.Aran -cdn https://your-block-cdn.example.com -out ./demo.mp4
 
 # Rust SDK (Cargo.toml)
 aran-core = { git = "https://github.com/aran-fs/aran-core.git", tag = "v0.1.4" }
@@ -609,7 +692,7 @@ aran-core = { git = "https://github.com/aran-fs/aran-core.git", tag = "v0.1.4" }
 # Android / Kotlin SDK (Gradle)
 implementation 'org.fos.aran:aran:0.1.3'</code></pre>
             </div>
-            <p class="qs-note" data-i18n-html="qs_sdk_note"><code>aran-core</code> 提供 Go（<code>aran</code> / <code>cache</code> / <code>p2p</code> / <code>protocol</code>）、异步 Rust Crate（<code>rust-sdk/</code>）与原生 Android/Kotlin 库（<code>android-sdk/</code>），可直接嵌入桌面、移动端与服务端。</p>
+            <p class="qs-note" data-i18n-html="qs_sdk_note"><code>aran-core</code> 提供 Go 核心包、异步 Rust Crate（<code>rust-sdk/</code>）与原生 Android/Kotlin 库（<code>android-sdk/</code>），可直接嵌入桌面、移动端与服务端应用。</p>
           </div>
         </div>
       </div>
@@ -620,34 +703,37 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
         <div class="sec-head">
           <div class="sec-kicker">ARCHITECTURE</div>
           <h2 data-i18n="arch_title">分层解耦的开源架构</h2>
-          <p class="sec-desc" data-i18n="arch_desc">元数据、密文块存储与终端解密彻底分离，一份密文块可同时服务 WebDAV、原生盘符、CDN 与 P2P。</p>
+          <p class="sec-desc" data-i18n="arch_desc">元数据、密文块存储与终端解密彻底分离，一份加密数据可同时服务桌面磁盘、多协议网关、移动端与 P2P。</p>
         </div>
         <div class="arch">
           <div class="arch-col">
-            <h4 data-i18n="a1_t">终端挂载 &amp; CLI (aran-cli)</h4>
+            <span class="arch-step">01 · CLIENT</span>
+            <h4 data-i18n="a1_t">客户端与本地挂载 (aran-cli)</h4>
             <ul>
-              <li data-i18n="a1_1">npx aran-cli / npx aran-cli-slim 零安装运行</li>
-              <li data-i18n="a1_2">原生 WinFsp / WebDAV / SMB2 / NFSv3 挂载</li>
-              <li data-i18n="a1_3">系统托盘 + 本地 Web UI 控制台</li>
-              <li data-i18n="a1_4">fetch / ls / upload / download 直连传输</li>
+              <li data-i18n="a1_1">一行命令零安装启动（桌面托盘 + 本地 Web 控制台）</li>
+              <li data-i18n="a1_2">原生 WinFsp / WebDAV / SMB2 / NFSv3 多协议挂载</li>
+              <li data-i18n="a1_3">内存 + 磁盘双层块缓存与大文件顺序预读</li>
+              <li data-i18n="a1_4">命令行直连上传、下载与离线清单解密</li>
             </ul>
           </div>
           <div class="arch-col">
-            <h4 data-i18n="a2_t">多语言核心库 (aran-core)</h4>
+            <span class="arch-step">02 · CORE ENGINE</span>
+            <h4 data-i18n="a2_t">多语言核心引擎 (aran-core)</h4>
             <ul>
-              <li data-i18n="a2_1">.Aran 清单解析、流式加解密与随机 ReadAt</li>
-              <li data-i18n="a2_2">内存 + 磁盘二级 LRU 块缓存（防路径穿越）</li>
-              <li data-i18n="a2_3">UDP STUN v2 + 0xADAD P2P 块协议与限速做种</li>
-              <li data-i18n="a2_4">Go Packages + Rust Crate + Android/Kotlin SDK</li>
+              <li data-i18n="a2_1">.Aran 清单解析与流式随机加解密引擎</li>
+              <li data-i18n="a2_2">高命中率二级 LRU 块缓存与完整性校验</li>
+              <li data-i18n="a2_3">P2P UDP 节点协同传输与限速做种</li>
+              <li data-i18n="a2_4">Go / Rust / Android 原生多端开源 SDK</li>
             </ul>
           </div>
           <div class="arch-col">
-            <h4 data-i18n="a3_t">云端元数据 &amp; 块源</h4>
+            <span class="arch-step">03 · CLOUD &amp; STORAGE</span>
+            <h4 data-i18n="a3_t">元数据与弹性块存储</h4>
             <ul>
-              <li data-i18n="a3_1">MetaServer (meta.ivjn.us)：多租户目录树与外链分享</li>
-              <li data-i18n="a3_2">BlockServer (block.ivjn.us)：去重块存储与 /p2p 发现</li>
-              <li data-i18n="a3_3">CDN 加速 (cdn.ivjn.us)：全球边缘缓存密文块分发</li>
-              <li data-i18n="a3_4">双模输出：在线解密视图 + 纯 .Aran 结构视图</li>
+              <li data-i18n="a3_1">MetaServer：多租户文件目录树、权限与外链分享</li>
+              <li data-i18n="a3_2">BlockServer：内容寻址去重存储与节点协同发现</li>
+              <li data-i18n="a3_3">弹性块源：兼容任意对象存储与静态边缘分发</li>
+              <li data-i18n="a3_4">双视图输出：在线解密访问与原始 .Aran 清单导出</li>
             </ul>
           </div>
         </div>
@@ -658,13 +744,13 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
       <div class="container">
         <div class="sec-head">
           <div class="sec-kicker">OPEN SOURCE</div>
-          <h2 data-i18n="repo_title">Aran-FS 开源仓库与包索引</h2>
-          <p class="sec-desc" data-i18n="repo_desc">所有代码以 MIT 协议开源在 GitHub aran-fs 组织下，npm 发布均带 Sigstore Provenance 溯源证明。</p>
+          <h2 data-i18n="repo_title">Aran-FS 开源生态</h2>
+          <p class="sec-desc" data-i18n="repo_desc">所有核心库与客户端均以 MIT 协议开源，开放透明、支持私有化自托管与二次集成。</p>
         </div>
         <div class="grid-2">
           <div class="card">
             <h3>github.com/aran-fs/aran-core</h3>
-            <p data-i18n="r1_d">多语言公共核心库（Go / Rust / Android）：包含 .Aran 格式加解密引擎、二级块缓存、P2P UDP 协同传输与共享协议模型，供客户端、移动端、服务端与第三方工具复用。</p>
+            <p data-i18n="r1_d">多语言公共核心库（Go / Rust / Android）：包含 .Aran 格式加解密引擎、二级块缓存、P2P UDP 协同传输与共享协议模型，供客户端、移动端与服务端应用复用。</p>
             <div class="repo-meta">
               <span class="pill">Go &gt;= 1.24</span>
               <span class="pill">Rust Crate</span>
@@ -680,11 +766,11 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
           </div>
           <div class="card">
             <h3>github.com/aran-fs/aran-cli</h3>
-            <p data-i18n="r2_d">全平台本地缓存客户端与 npx 分发工程：内置 WinFsp / WebDAV / SMB2 / NFSv3 / 托盘 / Web UI 与 CLI 传输命令，全自动 OIDC 构建发布。</p>
+            <p data-i18n="r2_d">全平台桌面与命令行客户端：内置原生磁盘挂载、WebDAV / SMB2 / NFSv3 本地网关、系统托盘与 Web 控制台，支持 npx 零安装启动与单文件独立部署。</p>
             <div class="repo-meta">
               <span class="pill">npx aran-cli</span>
               <span class="pill">npx aran-cli-slim</span>
-              <span class="pill pill-green">v0.6.2</span>
+              <span class="pill pill-green">MIT</span>
             </div>
             <div style="display:flex;gap:10px;flex-wrap:wrap">
               <a class="btn btn-sm btn-primary" href="https://github.com/aran-fs/aran-cli" target="_blank" rel="noopener">GitHub Repo</a>
@@ -701,7 +787,7 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
     <div class="container foot-row">
       <div>© 2026 Aran-FS Contributors · MIT License · <span style="color:#cbd5e1">aran.ivjn.us</span></div>
       <div class="foot-links">
-        <a href="https://github.com/aran-fs" target="_blank" rel="noopener">GitHub Org</a>
+        <a href="https://github.com/aran-fs" target="_blank" rel="noopener">GitHub</a>
         <a href="https://www.npmjs.com/package/aran-cli" target="_blank" rel="noopener">npm aran-cli</a>
         <a href="https://www.npmjs.com/package/aran-cli-slim" target="_blank" rel="noopener">npm aran-cli-slim</a>
         <a href="https://meta.ivjn.us" target="_blank" rel="noopener">MetaServer</a>
@@ -716,64 +802,67 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
         nav_quickstart: "Quickstart",
         nav_arch: "Architecture",
         nav_repos: "Open Source",
-        nav_console: "MetaServer",
-        hero_badge: "v0.6.2 · MIT Open Source · Permanent OIDC Provenance · Zero rclone",
-        hero_title: "Encrypted <span>.Aran Block Storage</span> &amp; Cross-Platform Drive",
-        hero_sub: "Content-addressed encrypted blocks with tiny JSON manifests. Launch local tiered caching, native WinFsp / WebDAV / SMB2 / NFSv3 mounts, P2P UDP acceleration, and direct cdn.ivjn.us decryption with a single npx command.",
+        nav_console: "Cloud Console",
+        hero_badge: "Open-Source Encrypted Block Storage · Windows / macOS / Linux / Android",
+        hero_title: "Next-Gen <span>.Aran Encrypted Block Storage</span> &amp; Cross-Platform Ecosystem",
+        hero_sub: "End-to-end block encryption, deduplicated storage, and instant random-access streaming. Native desktop drive mounts, WebDAV / SMB / NFS local gateway, P2P acceleration, and Go / Rust / Android open-source SDKs.",
         cta_start: "Get Started",
-        cta_meta: "Open MetaServer Console",
-        cta_dl: "Download Binaries",
+        cta_meta: "Open Cloud Console",
+        cta_dl: "Download Client",
+        cmd_full: "Launch Client",
+        cmd_slim: "Slim (4.5 KB)",
+        cmd_mount: "Mount Drive",
         copy: "Copy",
         copied: "Copied",
-        stat_plat: "Native Targets (Win/macOS/Linux × x64/arm64)",
-        stat_deps: "Runtime Dependencies · Zero rclone",
-        stat_proto: "Local Mount Protocols (WinFsp / WebDAV / SMB2 / NFSv3)",
-        stat_cipher: "Cipher Suites (AES / SM4 / Blowfish / RSA / PBKDF2-GCM)",
-        feat_title: "Built for Random-Access Encrypted Streaming",
-        feat_desc: "Fully open-source stack from multi-language block cryptography (Go / Rust / Android) to zero-install desktop tray and CLI.",
-        f1_t: ".Aran Content-Addressed Crypto",
-        f1_d: "Supports AES-256-CBC, SM4, Blowfish, RSA, and PBKDF2-SHA256 + AES-256-GCM key_wrap with SHA-1 block deduplication and instant HTTP Range 206 seeking.",
-        f2_t: "Native Mounts Without rclone",
-        f2_d: "Direct native go-winfsp drive mounting on Windows (no 50 MB WebClient cap), native mount_webdav + menu bar tray on macOS, and built-in NFSv3 / davfs2 / gio on Linux.",
-        f3_t: "Tiered Cache + P2P Racing",
-        f3_d: "Memory + disk LRU block cache with sequential prefetching. Races UDP P2P swarm against BlockServer/CDN on misses and verifies SHA-1 block integrity.",
+        stat_plat: "Desktop Targets (Win / macOS / Linux)",
+        stat_sdk: "Core SDK Languages (Go / Rust / Android)",
+        stat_proto: "Local Protocols (WinFsp / WebDAV / SMB / NFS)",
+        stat_cipher: "Cipher Suites (AES-256 / SM4 / Blowfish / RSA / GCM)",
+        feat_title: "Built for Streaming Decryption & Cross-Device Access",
+        feat_desc: "Fully open-source stack from multi-language block cryptography to ready-to-use desktop tray and CLI.",
+        f1_t: ".Aran Block Encryption & Dedup",
+        f1_d: "Supports AES-256-CBC, SM4, Blowfish, RSA, and passphrase key protection. Content-addressed block deduplication enables instant seeking on large videos and archives.",
+        f2_t: "Native Cross-Platform Drive Mounts",
+        f2_d: "Native WinFsp local drives on Windows without the 50 MB file cap, native Finder mounting & menu bar tray on macOS, and built-in NFSv3 & desktop mounts on Linux.",
+        f3_t: "Two-Tier Cache + P2P Acceleration",
+        f3_d: "Memory and disk LRU caching with smart sequential prefetching. Races UDP P2P peers against block storage on cache misses while verifying every block's integrity.",
         f4_t: "Multi-Protocol Local Gateway",
-        f4_d: "Expose decrypted WebDAV (/), raw .Aran manifests (/raw/), SMB2/3 shares, rootless NFSv3, and a local Web UI (/_ui/) from one binary.",
-        f5_t: "Dual npx Distribution",
-        f5_d: "aran-cli bundles all 6 platforms for pure npm/mirror offline installs; aran-cli-slim (4.5 KB) fetches your binary on demand from GitHub Releases with fail-closed SHA-256 checks.",
+        f4_d: "Serve local WebDAV, SMB2/3 shares, NFSv3, and an intuitive local Web console from a single client — seamlessly compatible with Infuse, Kodi, and Apple TV.",
+        f5_t: "Ready Out of the Box",
+        f5_d: "Launch instantly with npx in either self-contained offline or 4.5 KB slim mode, or deploy standalone single-file binaries with zero extra setup.",
         f6_t: "Direct CLI File Transfers",
-        f6_d: "Use fetch without login to decrypt directly from cdn.ivjn.us, or log in to MetaServer for one-command ls, deduplicated encrypted upload, and cached download.",
+        f6_d: "Log in for one-command ls, deduplicated encrypted upload, and cached download — or use fetch offline to decrypt .Aran manifests directly from any block source.",
         qs_title: "Up and Running in 30 Seconds",
-        qs_desc: "No Go toolchain or rclone required — just Node.js 18+ and npx.",
-        qt_cdn: "1. Direct Download from cdn.ivjn.us",
-        qt_auth: "2. Login, Upload & Download",
-        qt_mount: "3. Drive Mount & System Tray",
+        qs_desc: "Run instantly with Node.js 18+ via npx, or download standalone binaries directly.",
+        qt_auth: "1. Login, Upload & Download",
+        qt_mount: "2. Drive Mount & System Tray",
+        qt_fetch: "3. Direct Manifest Decrypt",
         qt_sdk: "4. Multi-Language SDKs (Go / Rust / Android)",
-        qs_cdn_note: "No MetaServer login needed. Defaults to <code>https://cdn.ivjn.us</code> with local block caching and atomic file writes.",
         qs_auth_note: "Supports multi-vault (<code>--vault &lt;slug&gt;</code>), custom ciphers (<code>--method AES|SM4|NONE</code>), and chunk sizes (<code>--block-size 4MB</code>).",
-        qs_mount_note: "Non-loopback bindings (such as <code>0.0.0.0</code>) require explicit <code>--auth user:pass</code> protection.",
-        qs_sdk_note: "<code>aran-core</code> provides Go packages (<code>aran</code>, <code>cache</code>, <code>p2p</code>, <code>protocol</code>), an async Rust crate (<code>rust-sdk/</code>), and a native Android/Kotlin library (<code>android-sdk/</code>).",
+        qs_mount_note: "For LAN safety, binding to non-loopback addresses (such as <code>0.0.0.0</code>) automatically requires <code>--auth user:pass</code>.",
+        qs_fetch_note: "No account login needed. Compatible with any static HTTP block source or object storage, with local caching and atomic file writes.",
+        qs_sdk_note: "<code>aran-core</code> provides Go packages, an async Rust crate (<code>rust-sdk/</code>), and a native Android/Kotlin library (<code>android-sdk/</code>) for desktop, mobile, and server apps.",
         arch_title: "Clean, Layered Open-Source Architecture",
-        arch_desc: "Metadata, encrypted blocks, and client decryption are decoupled so one block pool powers WebDAV, native drives, CDN, and P2P.",
-        a1_t: "Client & Mounts (aran-cli)",
-        a1_1: "Zero-install npx aran-cli & npx aran-cli-slim",
-        a1_2: "Native WinFsp, WebDAV, SMB2/3, and NFSv3",
-        a1_3: "Resident system tray + local Web UI",
-        a1_4: "Direct CLI fetch / ls / upload / download",
+        arch_desc: "Metadata, encrypted blocks, and client decryption are decoupled so one encrypted dataset powers desktop drives, media gateways, mobile apps, and P2P.",
+        a1_t: "Client & Local Mounts (aran-cli)",
+        a1_1: "Zero-install launch with system tray & local Web console",
+        a1_2: "Native WinFsp, WebDAV, SMB2/3, and NFSv3 mounts",
+        a1_3: "Memory + disk tiered caching & sequential prefetching",
+        a1_4: "Direct CLI upload, download, and offline manifest decryption",
         a2_t: "Multi-Language Core (aran-core)",
-        a2_1: ".Aran manifest parser, streaming cipher & ReadAt",
-        a2_2: "Two-tier memory + disk LRU block cache",
-        a2_3: "UDP STUN v2 + 0xADAD P2P swarm & rate-limited seeder",
-        a2_4: "Go Packages + Rust Crate + Android/Kotlin SDK",
-        a3_t: "Cloud Metadata & Block Sources",
-        a3_1: "MetaServer (meta.ivjn.us): multi-tenant tree & shares",
-        a3_2: "BlockServer (block.ivjn.us): deduplicated blocks & /p2p",
-        a3_3: "CDN Edge (cdn.ivjn.us): global ciphertext block delivery",
-        a3_4: "Dual mode: decrypted view + raw .Aran view",
-        repo_title: "Aran-FS Open-Source Repositories",
-        repo_desc: "MIT licensed under the aran-fs GitHub organization, published to npm with OIDC Sigstore Provenance.",
-        r1_d: "Multi-language core libraries (Go / Rust / Android) providing .Aran cryptography, tiered block LRU cache, UDP P2P swarm, and shared protocol types.",
-        r2_d: "Cross-platform local caching client & npx launcher with WinFsp, WebDAV, SMB2/3, NFSv3, tray, and CLI transfer commands."
+        a2_1: ".Aran manifest parsing & streaming random-access crypto",
+        a2_2: "High-hit-rate two-tier LRU block cache & integrity verification",
+        a2_3: "P2P UDP peer swarm acceleration & rate-limited seeding",
+        a2_4: "Native Go, Rust, and Android/Kotlin open-source SDKs",
+        a3_t: "Metadata & Elastic Block Storage",
+        a3_1: "MetaServer: multi-tenant directory tree, permissions & share links",
+        a3_2: "BlockServer: content-addressed deduplication & peer discovery",
+        a3_3: "Elastic Block Sources: works with any object storage or static CDN",
+        a3_4: "Dual View: live decrypted access & raw .Aran manifest export",
+        repo_title: "Aran-FS Open-Source Ecosystem",
+        repo_desc: "All core libraries and clients are MIT licensed — transparent, self-hostable, and ready to integrate.",
+        r1_d: "Multi-language core libraries (Go / Rust / Android) providing .Aran cryptography, tiered block cache, P2P UDP swarm, and shared protocol models.",
+        r2_d: "Cross-platform desktop & CLI client with native drive mounts, WebDAV / SMB2 / NFSv3 local gateway, system tray, and local Web console."
       }
     };
 
@@ -811,6 +900,19 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
       });
     });
 
+    async function copyText(text, btn) {
+      try {
+        await navigator.clipboard.writeText(text);
+        const orig = btn.textContent;
+        btn.textContent = lang === "en" ? i18n.en.copied : "已复制";
+        setTimeout(() => { btn.textContent = orig; }, 1400);
+      } catch {}
+    }
+
+    document.getElementById("copyHero").addEventListener("click", (e) => {
+      copyText(heroCmdEl.textContent, e.currentTarget);
+    });
+
     // Quickstart tabs
     document.querySelectorAll(".qs-tabs .cmd-tab").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -821,22 +923,10 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
       });
     });
 
-    // Copy helper
-    async function copyText(text, btn) {
-      try {
-        await navigator.clipboard.writeText(text);
-        const orig = btn.textContent;
-        btn.textContent = lang === "en" ? "Copied!" : "已复制";
-        setTimeout(() => (btn.textContent = orig), 1400);
-      } catch {}
-    }
-    document.getElementById("copyHero").addEventListener("click", (e) => {
-      copyText(heroCmdEl.textContent, e.currentTarget);
-    });
     document.querySelectorAll("[data-copy-target]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        const el = document.getElementById(btn.dataset.copyTarget);
-        if (el) copyText(el.textContent, btn);
+        const target = document.getElementById(btn.dataset.copyTarget);
+        if (target) copyText(target.textContent, btn);
       });
     });
   </script>
