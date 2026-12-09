@@ -40,9 +40,10 @@ type LocalServer struct {
 	mu           sync.RWMutex
 	bundle       *ConfigBundle
 	vaultSlug    string
-	mode         string // decrypted | raw | both
-	modeOverride bool
-	allowWrite   bool
+	mode              string // decrypted | raw | both
+	modeOverride      bool
+	diskLimitOverride bool
+	allowWrite        bool
 	prefetch     int
 	syncInterval time.Duration
 	authUser     string
@@ -143,12 +144,14 @@ func NewLocalServer(opts LocalServerOptions) (*LocalServer, error) {
 	}
 
 	diskStr := opts.CacheDisk
+	diskLimitOverride := strings.TrimSpace(opts.CacheDisk) != ""
 	if diskStr == "" {
 		diskStr = cc.CacheDiskBytes
 	}
-	diskMax, err := protocol.ParseByteSize(diskStr)
-	if err != nil || diskMax < 0 {
+	diskMax, diskMaxPct, err := protocol.ParseDiskCacheLimit(diskStr)
+	if err != nil || (diskMax < 0 && diskMaxPct <= 0) {
 		diskMax = 4 << 30
+		diskMaxPct = 0
 	}
 
 	syncSecs := cc.SyncIntervalSecs
@@ -157,19 +160,23 @@ func NewLocalServer(opts LocalServerOptions) (*LocalServer, error) {
 	}
 
 	cache := arancache.NewTieredCache(memMax, cacheDir, diskMax)
+	if diskMaxPct > 0 {
+		cache.SetDiskLimit(0, diskMaxPct)
+	}
 	fetcher := NewCachingBlockFetcher(api, cache, vault, bundle)
 
 	ls := &LocalServer{
-		api:           api,
-		profilePath:   opts.ProfilePath,
-		profile:       opts.Profile,
-		cache:         cache,
-		lockSys:       webdav.NewMemLS(),
-		bundle:        bundle,
-		vaultSlug:     vault,
-		mode:          mode,
-		modeOverride:  modeOverride,
-		allowWrite:    cc.AllowWrite,
+		api:               api,
+		profilePath:       opts.ProfilePath,
+		profile:           opts.Profile,
+		cache:             cache,
+		lockSys:           webdav.NewMemLS(),
+		bundle:            bundle,
+		vaultSlug:         vault,
+		mode:              mode,
+		modeOverride:      modeOverride,
+		diskLimitOverride: diskLimitOverride,
+		allowWrite:        cc.AllowWrite,
 		prefetch:      cc.PrefetchAhead,
 		syncInterval:  time.Duration(syncSecs) * time.Second,
 		authUser:      opts.BasicUser,
@@ -394,10 +401,13 @@ func (s *LocalServer) ApplyBundle(b *ConfigBundle) {
 		if b.Config.SyncIntervalSecs >= 5 {
 			s.syncInterval = time.Duration(b.Config.SyncIntervalSecs) * time.Second
 		}
-		memMax, err1 := protocol.ParseByteSize(b.Config.CacheMemBytes)
-		diskMax, err2 := protocol.ParseByteSize(b.Config.CacheDiskBytes)
-		if err1 == nil && err2 == nil {
-			s.cache.SetLimits(memMax, diskMax)
+		if memMax, err1 := protocol.ParseByteSize(b.Config.CacheMemBytes); err1 == nil {
+			s.cache.SetLimits(memMax, -1)
+		}
+		if !s.diskLimitOverride {
+			if diskMax, diskMaxPct, err2 := protocol.ParseDiskCacheLimit(b.Config.CacheDiskBytes); err2 == nil {
+				s.cache.SetDiskLimit(diskMax, diskMaxPct)
+			}
 		}
 	}
 	s.mu.Unlock()
@@ -432,6 +442,9 @@ func (s *LocalServer) StartSyncLoop(ctx context.Context) {
 					log.Printf("[aran-client] config sync warning: %v", err)
 				}
 				cancel()
+				if s.cache != nil {
+					s.cache.EnforceDiskLimits()
+				}
 			}
 		}
 	}()

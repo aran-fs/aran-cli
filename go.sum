@@ -1,7 +1,7 @@
 fyne.io/systray v1.12.2 h1:Y8DZxgLHsVQt6rY9Zrkkg+j67S7vv/1F2viOWKPpVeA=
 fyne.io/systray v1.12.2/go.mod h1:RVwqP9nYMo7h5zViCBHri2FgjXF7H2cub7MAq4NSoLs=
-github.com/aran-fs/aran-core v0.2.0 h1:/x2lAjI+MvscCMvaTDAFWfbFFgovHrpqQDWMXaBHQGU=
-github.com/aran-fs/aran-core v0.2.0/go.mod h1:9CAP5xaCNhNzYM20XjKZg1DtkwAnqjdVcUuh8j9FtZ4=
+github.com/aran-fs/aran-core v0.2.1-0.20261209164231-2e2cc381e9f8 h1:lqJPxOmMoKhRaYcVX1g+28Zm27dCA8E0HGxildmXeW4=
+github.com/aran-fs/aran-core v0.2.1-0.20261209164231-2e2cc381e9f8/go.mod h1:9CAP5xaCNhNzYM20XjKZg1DtkwAnqjdVcUuh8j9FtZ4=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/geoffgarside/ber v1.1.0 h1:qTmFG4jJbwiSzSXoNJeHcOprVzZ8Ulde2Rrrifu5U9w=
@@ -28,8 +28,6 @@ github.com/rasky/go-xdr v0.0.0-20170124162913-1a41d1a06c93 h1:UVArwN/wkKjMVhh2EQ
 github.com/rasky/go-xdr v0.0.0-20170124162913-1a41d1a06c93/go.mod h1:Nfe4efndBz4TibWycNE+lqyJZiMX4ycx+QKV8Ta0f/o=
 github.com/rogpeppe/go-internal v1.14.1 h1:UQB4HGPB6osV0SQTLymcB4TgvyWu6ZyliaW0tI/otEQ=
 github.com/rogpeppe/go-internal v1.14.1/go.mod h1:MaRKkUm5W0goXpeCfT7UZI6fk/L7L7so1lCWt35ZSgc=
-github.com/sonroyaalmerol/go-smb-server v0.2.0 h1:QJrFDuw8vml6eErSlq4wyZVa3d7UJfUd5K8j01cj6aI=
-github.com/sonroyaalmerol/go-smb-server v0.2.0/go.mod h1:6rt8PcsPHQd8gIt8ucmLq0y19VTabiK6nK4KTJ8HZ10=
 github.com/stretchr/testify v1.11.1 h1:7s2iGBzp5EwR7/aIZr8ao5+dra3wiQyKjjFuvgVKu7U=
 github.com/stretchr/testify v1.11.1/go.mod h1:wZwfW3scLgRK+23gO65QZefKpKQRnfz6sD981Nm4B6U=
 github.com/willscott/go-nfs v0.1.0 h1:JIKQz0V9avsb4oYOIzTQBazh3FFYExCGuXqM1BaA/ns=

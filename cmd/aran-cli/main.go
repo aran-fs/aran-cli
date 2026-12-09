@@ -415,7 +415,12 @@ func cmdStatus(args []string) error {
 	}
 	cacheDir := client.ScopedCacheDirForProfile(cacheBaseDir, prof)
 	st := arancache.NewTieredCache(0, cacheDir, 1).Stats()
-	fmt.Printf("本地磁盘缓存目录: %s (当前占用 %.2f MiB)\n", cacheDir, float64(st.DiskBytes)/(1024*1024))
+	if st.DiskVolumeTotalBytes > 0 {
+		fmt.Printf("本地磁盘缓存目录: %s (当前占用 %.2f MiB | 所在分区 %.1f%% / %.1f GiB)\n",
+			cacheDir, float64(st.DiskBytes)/(1024*1024), st.DiskVolumeUsedPercent, float64(st.DiskVolumeTotalBytes)/(1024*1024*1024))
+	} else {
+		fmt.Printf("本地磁盘缓存目录: %s (当前占用 %.2f MiB)\n", cacheDir, float64(st.DiskBytes)/(1024*1024))
+	}
 	return nil
 }
 
@@ -498,7 +503,7 @@ func cmdConfig(args []string) error {
 		mountPt := fs.String("mount", "", "默认挂载点 (如 Z: / ~/Aran / ~/aran)")
 		cacheDir := fs.String("cache-dir", "", "本地缓存目录")
 		cacheMem := fs.String("cache-mem", "", "内存缓存上限 (如 256MB)")
-		cacheDisk := fs.String("cache-disk", "", "磁盘缓存上限 (如 8GB)")
+		cacheDisk := fs.String("cache-disk", "", "磁盘缓存上限 (如 8GB 或 80% 动态水位)")
 		prefetch := fs.Int("prefetch", -1, "预读块数 (0-16)")
 		syncSecs := fs.Int("sync-interval", -1, "同步周期秒数 (5-3600)")
 		directStr := fs.String("direct", "", "是否优先直连块源 (true|false)")

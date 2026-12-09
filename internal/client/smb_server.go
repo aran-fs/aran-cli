@@ -107,7 +107,7 @@ func (s *SMBServer) Start() error {
 	if s.user != "" && s.pass != "" {
 		authFactory = ntlmssp.NewServer(&smbSingleUserCreds{user: s.user, pass: s.pass}, "ARAN")
 	} else {
-		authFactory = auth.AlwaysAllowFactory()
+		authFactory = ntlmssp.NewGuestServer("ARAN")
 	}
 
 	srv, err := smbserver.New(

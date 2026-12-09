@@ -4,7 +4,7 @@ go 1.26
 
 require (
 	fyne.io/systray v1.12.2
-	github.com/aran-fs/aran-core v0.2.0
+	github.com/aran-fs/aran-core v0.2.1-0.20261209164231-2e2cc381e9f8
 	github.com/go-git/go-billy/v5 v5.9.2
 	github.com/google/uuid v1.6.0
 	github.com/sonroyaalmerol/go-smb-server v0.2.0
@@ -24,3 +24,5 @@ require (
 	github.com/willscott/go-nfs-client v0.0.0-20261119163802-435f28074572 // indirect
 	golang.org/x/crypto v0.54.0 // indirect
 )
+
+replace github.com/sonroyaalmerol/go-smb-server => ./third_party/go-smb-server
