@@ -175,14 +175,14 @@ func platformInstallWinFsp(ctx context.Context) (WinFspStatus, error) {
 		return platformDetectWinFsp(), err
 	}
 
-	msiPath := filepath.Join(os.TempDir(), fmt.Sprintf("winfsp-setup-%d.msi", time.Now().Unix()))
-	f, err := os.Create(msiPath)
+	f, err := os.CreateTemp("", "winfsp-setup-*.msi")
 	if err != nil {
 		winfspInstallMu.Lock()
 		winfspLastErr = err.Error()
 		winfspInstallMu.Unlock()
 		return platformDetectWinFsp(), err
 	}
+	msiPath := f.Name()
 	n, cpErr := io.Copy(f, resp.Body)
 	_ = f.Close()
 	defer os.Remove(msiPath)
@@ -258,10 +258,16 @@ func verifyWinFspMSI(ctx context.Context, msiPath string) error {
 	)
 	vCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
+	var stderrBuf bytes.Buffer
 	cmd := exec.CommandContext(vCtx, "powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", psVerify)
-	out, err := cmd.CombinedOutput()
+	cmd.Stderr = &stderrBuf
+	out, err := cmd.Output()
 	if err != nil {
-		return fmt.Errorf("Authenticode signature check failed: %v (%s)", err, strings.TrimSpace(string(out)))
+		detail := strings.TrimSpace(stderrBuf.String())
+		if detail == "" {
+			detail = strings.TrimSpace(string(out))
+		}
+		return fmt.Errorf("Authenticode signature check failed: %v (%s)", err, detail)
 	}
 	var sig struct {
 		Status  string `json:"Status"`
@@ -274,7 +280,7 @@ func verifyWinFspMSI(ctx context.Context, msiPath string) error {
 		return fmt.Errorf("invalid MSI Authenticode status %q (subject=%q)", sig.Status, sig.Subject)
 	}
 	subj := strings.ToLower(sig.Subject)
-	if !strings.Contains(subj, "navimatics") && !strings.Contains(subj, "bill zissimopoulos") && !strings.Contains(subj, "winfsp") {
+	if !strings.Contains(subj, "navimatics") && !strings.Contains(subj, "bill zissimopoulos") {
 		return fmt.Errorf("unexpected MSI signer certificate subject %q", sig.Subject)
 	}
 	return nil

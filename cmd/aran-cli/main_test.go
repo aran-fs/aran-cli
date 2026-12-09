@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"flag"
 	"os"
 	"path/filepath"
@@ -36,37 +37,47 @@ func TestResolveSecretInput(t *testing.T) {
 	if err := os.WriteFile(secFile, []byte("  file-secret\r\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("TEST_ARAN_SECRET", "env-secret")
+	t.Setenv("TEST_ARAN_SECRET", "  env-secret  ")
 
-	// Direct flag takes highest precedence
-	got, err := resolveSecretInput(" direct-secret ", secFile, "TEST_ARAN_SECRET")
+	// When trimWhitespace=true (Base64 KEM keys): strips surrounding whitespace everywhere
+	got, err := resolveSecretInput(" direct-secret ", secFile, "TEST_ARAN_SECRET", true)
 	if err != nil || got != "direct-secret" {
 		t.Fatalf("expected direct-secret, got %q err=%v", got, err)
 	}
-
-	// Secret file takes precedence over env
-	got, err = resolveSecretInput("", secFile, "TEST_ARAN_SECRET")
+	got, err = resolveSecretInput("", secFile, "TEST_ARAN_SECRET", true)
 	if err != nil || got != "file-secret" {
 		t.Fatalf("expected file-secret, got %q err=%v", got, err)
 	}
-
-	// Env fallback
-	got, err = resolveSecretInput("", "", "TEST_ARAN_SECRET")
+	got, err = resolveSecretInput("", "", "TEST_ARAN_SECRET", true)
 	if err != nil || got != "env-secret" {
 		t.Fatalf("expected env-secret, got %q err=%v", got, err)
 	}
 
+	// When trimWhitespace=false (passwords/keys): preserves spaces and strips only trailing CR/LF from files
+	got, err = resolveSecretInput("  pass word  ", secFile, "TEST_ARAN_SECRET", false)
+	if err != nil || got != "  pass word  " {
+		t.Fatalf("expected exact whitespace password, got %q err=%v", got, err)
+	}
+	got, err = resolveSecretInput("", secFile, "TEST_ARAN_SECRET", false)
+	if err != nil || got != "  file-secret" {
+		t.Fatalf("expected leading-space file secret with CRLF stripped, got %q err=%v", got, err)
+	}
+	got, err = resolveSecretInput("", "", "TEST_ARAN_SECRET", false)
+	if err != nil || got != "  env-secret  " {
+		t.Fatalf("expected exact env secret whitespace, got %q err=%v", got, err)
+	}
+
 	// Missing secret file returns error
-	if _, err := resolveSecretInput("", filepath.Join(tmp, "missing.txt"), ""); err == nil {
+	if _, err := resolveSecretInput("", filepath.Join(tmp, "missing.txt"), "", false); err == nil {
 		t.Fatalf("expected error for missing secret file")
 	}
 
-	// Empty secret file returns error
+	// Empty / CR-LF-only secret file returns error
 	emptyFile := filepath.Join(tmp, "empty.txt")
-	if err := os.WriteFile(emptyFile, []byte("   \n"), 0o600); err != nil {
+	if err := os.WriteFile(emptyFile, []byte("\r\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := resolveSecretInput("", emptyFile, ""); err == nil {
+	if _, err := resolveSecretInput("", emptyFile, "", false); err == nil {
 		t.Fatalf("expected error for empty secret file")
 	}
 }
@@ -159,4 +170,42 @@ func TestCLIKeygenEncryptInspectVerifyRoundtrip(t *testing.T) {
 		t.Fatalf("unexpected 0-byte inspection: %+v", info)
 	}
 }
+
+func TestCmdKeygenForceAndHelpFlag(t *testing.T) {
+	tmp := t.TempDir()
+	pubPath := filepath.Join(tmp, "k.pub")
+	privPath := filepath.Join(tmp, "k.priv")
+
+	if err := os.WriteFile(pubPath, []byte("existing-pub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdKeygen([]string{"--out-pub", pubPath}); err == nil {
+		t.Fatalf("expected cmdKeygen to refuse overwriting existing public key without --force")
+	}
+
+	if err := os.WriteFile(privPath, []byte("existing-priv"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdKeygen([]string{"--out-priv", privPath}); err == nil {
+		t.Fatalf("expected cmdKeygen to refuse overwriting existing private key without --force")
+	}
+
+	if err := cmdKeygen([]string{"--force", "--out-pub", pubPath, "--out-priv", privPath}); err != nil {
+		t.Fatalf("cmdKeygen --force failed: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(privPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("expected overwritten private key perm 0600, got %#o", fi.Mode().Perm())
+		}
+	}
+
+	if err := cmdKeygen([]string{"--help"}); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("expected flag.ErrHelp, got %v", err)
+	}
+}
+
 

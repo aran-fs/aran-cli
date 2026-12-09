@@ -1013,3 +1013,96 @@ func TestVaultMLKEMDefaultsStatusRedactionAndAPIPutMethodOverride(t *testing.T) 
 	}
 }
 
+func TestReviewFixesWhitespacePasswordCorruptPoolAndBoundedManifest(t *testing.T) {
+	const paddedPass = "  padded pass  "
+
+	// 1. resolveVaultWriteOptions preserves exact whitespace in explicit password
+	opts, err := resolveVaultWriteOptions(nil, "AES-GCM-DET", 64, "k", paddedPass, "", "", false)
+	if err != nil {
+		t.Fatalf("resolveVaultWriteOptions: %v", err)
+	}
+	if string(opts.WrapPassword) != paddedPass {
+		t.Fatalf("expected exact WrapPassword %q, got %q", paddedPass, string(opts.WrapPassword))
+	}
+
+	// 2. EncryptLocalFile preserves whitespace password AND detects/repairs corrupt block in local pool
+	tmp := t.TempDir()
+	inPath := filepath.Join(tmp, "payload.bin")
+	payload := bytes.Repeat([]byte("R"), 64)
+	if err := os.WriteFile(inPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(tmp, "payload.bin.Aran")
+	poolDir := filepath.Join(tmp, "pool")
+
+	encOpts := LocalEncryptOptions{
+		InputPath:  inPath,
+		OutputPath: manifestPath,
+		PoolDir:    poolDir,
+		Method:     "AES-GCM-DET",
+		BlockSize:  64,
+		Key:        "fixed-deterministic-repair-key!!",
+		Password:   paddedPass,
+	}
+	if _, err := EncryptLocalFile(t.Context(), encOpts); err != nil {
+		t.Fatalf("initial EncryptLocalFile: %v", err)
+	}
+
+	rawM, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := aran.ParseManifest(rawM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unwrappedKey, err := aran.ResolveKey(nil, m, []byte(paddedPass))
+	if err != nil {
+		t.Fatalf("ResolveKey with whitespace password failed: %v", err)
+	}
+	if string(unwrappedKey) != encOpts.Key {
+		t.Fatalf("unexpected resolved key: got %q want %q", string(unwrappedKey), encOpts.Key)
+	}
+	if _, err := aran.ResolveKey(nil, m, []byte(strings.TrimSpace(paddedPass))); err == nil {
+		t.Fatalf("expected trimmed password not to unwrap whitespace password")
+	}
+
+	// Corrupt the existing block in poolDir and verify VerifyLocalManifest flags it
+	blkHash := m.UniqueHashes()[0]
+	blkPath := filepath.Join(poolDir, blkHash)
+	if err := os.WriteFile(blkPath, []byte("corrupt-pool-block"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badVerify, err := VerifyLocalManifest(manifestPath, poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if badVerify.OK || len(badVerify.CorruptBlocks) != 1 {
+		t.Fatalf("expected 1 corrupt block before repair, got %+v", badVerify)
+	}
+
+	// Re-running EncryptLocalFile repairs the corrupt block instead of trusting Stat-only
+	if _, err := EncryptLocalFile(t.Context(), encOpts); err != nil {
+		t.Fatalf("repair EncryptLocalFile: %v", err)
+	}
+	goodVerify, err := VerifyLocalManifest(manifestPath, poolDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !goodVerify.OK || len(goodVerify.CorruptBlocks) != 0 || goodVerify.VerifiedBlocks != 1 {
+		t.Fatalf("expected repaired pool block to pass verify, got %+v", goodVerify)
+	}
+
+	// 3. readBoundedManifest enforces maxManifestBytes
+	small := []byte(`{"block_size":64}`)
+	gotSmall, err := readBoundedManifest(bytes.NewReader(small))
+	if err != nil || !bytes.Equal(gotSmall, small) {
+		t.Fatalf("readBoundedManifest small failed: err=%v len=%d", err, len(gotSmall))
+	}
+	oversized := bytes.NewReader(make([]byte, maxManifestBytes+1))
+	if _, err := readBoundedManifest(oversized); err == nil {
+		t.Fatalf("expected error for manifest exceeding maxManifestBytes")
+	}
+}
+
+

@@ -2,6 +2,8 @@ package client
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +15,19 @@ import (
 
 	"github.com/aran-fs/aran-core/aran"
 )
+
+const maxManifestBytes = aran.MaxManifestBytes
+
+func readBoundedManifest(r io.Reader) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, int64(maxManifestBytes)+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxManifestBytes {
+		return nil, fmt.Errorf("manifest exceeds maximum size of %d bytes", maxManifestBytes)
+	}
+	return raw, nil
+}
 
 // LocalEncryptOptions configures offline .Aran encryption into a local block pool + manifest.
 type LocalEncryptOptions struct {
@@ -69,14 +84,32 @@ type localPoolUploader struct {
 	dir string
 }
 
+func (u *localPoolUploader) hasValidBlock(normHash string) bool {
+	if !blockHex40Re.MatchString(normHash) {
+		return false
+	}
+	p := filepath.Join(u.dir, normHash)
+	fi, err := os.Stat(p)
+	if err != nil || fi.IsDir() {
+		return false
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	h := sha1.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return false
+	}
+	return strings.EqualFold(hex.EncodeToString(h.Sum(nil)), normHash)
+}
+
 func (u *localPoolUploader) CheckBlocks(_ context.Context, hashes []string) (map[string]bool, error) {
 	owned := make(map[string]bool, len(hashes))
 	for _, h := range hashes {
 		norm := strings.ToUpper(strings.TrimSpace(h))
-		if !blockHex40Re.MatchString(norm) {
-			continue
-		}
-		if fi, err := os.Stat(filepath.Join(u.dir, norm)); err == nil && !fi.IsDir() {
+		if u.hasValidBlock(norm) {
 			owned[norm] = true
 			owned[h] = true
 		}
@@ -87,7 +120,7 @@ func (u *localPoolUploader) CheckBlocks(_ context.Context, hashes []string) (map
 func (u *localPoolUploader) UploadBlock(_ context.Context, ciphertext []byte) (string, error) {
 	h := aran.BlockHash(ciphertext)
 	dst := filepath.Join(u.dir, h)
-	if fi, err := os.Stat(dst); err == nil && !fi.IsDir() {
+	if u.hasValidBlock(h) {
 		return h, nil
 	}
 	if err := os.MkdirAll(u.dir, 0o755); err != nil {
@@ -235,7 +268,7 @@ func inspectManifestWithClient(ctx context.Context, source string, httpClient *h
 		if resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("fetch manifest %s: HTTP %d", fetchTarget, resp.StatusCode)
 		}
-		raw, err = io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+		raw, err = readBoundedManifest(resp.Body)
 		if err != nil {
 			return nil, err
 		}

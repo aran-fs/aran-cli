@@ -204,7 +204,7 @@ func FetchFromCDN(ctx context.Context, opts FetchOptions) (*FetchResult, error) 
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 			return nil, fmt.Errorf("download manifest %s: HTTP %d: %s", fetchSrc, resp.StatusCode, strings.TrimSpace(string(body)))
 		}
-		rawManifest, err = io.ReadAll(resp.Body)
+		rawManifest, err = readBoundedManifest(resp.Body)
 		if err != nil {
 			return nil, fmt.Errorf("read manifest body: %w", err)
 		}
@@ -450,7 +450,7 @@ func ValidateCipherMethod(method string) (string, error) {
 }
 
 func resolveVaultWriteOptions(vi *VaultInfo, methodOverride string, blockSizeOverride int, keyOverride, passwordOverride, kemPubOverride, kemOverride string, embedKey bool) (aran.EncryptOptions, error) {
-	explicitPw := strings.TrimSpace(passwordOverride)
+	explicitPw := passwordOverride
 	explicitKemPub := strings.TrimSpace(kemPubOverride)
 	if explicitPw != "" && explicitKemPub != "" {
 		return aran.EncryptOptions{}, fmt.Errorf("--password and --kem-public-key are mutually exclusive")

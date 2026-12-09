@@ -96,6 +96,9 @@ func main() {
 	}
 
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			os.Exit(0)
+		}
 		fmt.Fprintf(os.Stderr, "错误: %v\n", err)
 		os.Exit(1)
 	}
@@ -957,23 +960,45 @@ func parseInterspersedFlags(fs *flag.FlagSet, args []string) error {
 	return fs.Parse(reordered)
 }
 
-func resolveSecretInput(directVal, filePath, envVar string) (string, error) {
-	if v := strings.TrimSpace(directVal); v != "" {
-		return v, nil
+func resolveSecretInput(directVal, filePath, envVar string, trimWhitespace bool) (string, error) {
+	if trimWhitespace {
+		if v := strings.TrimSpace(directVal); v != "" {
+			return v, nil
+		}
+		if fp := strings.TrimSpace(filePath); fp != "" {
+			raw, err := os.ReadFile(fp)
+			if err != nil {
+				return "", fmt.Errorf("读取密钥文件 %s 失败: %w", fp, err)
+			}
+			v := strings.TrimSpace(string(raw))
+			if v == "" {
+				return "", fmt.Errorf("密钥文件 %s 内容为空", fp)
+			}
+			return v, nil
+		}
+		if envVar != "" {
+			if v := strings.TrimSpace(os.Getenv(envVar)); v != "" {
+				return v, nil
+			}
+		}
+		return "", nil
+	}
+	if directVal != "" {
+		return directVal, nil
 	}
 	if fp := strings.TrimSpace(filePath); fp != "" {
 		raw, err := os.ReadFile(fp)
 		if err != nil {
 			return "", fmt.Errorf("读取密钥文件 %s 失败: %w", fp, err)
 		}
-		v := strings.TrimSpace(string(raw))
+		v := strings.TrimRight(string(raw), "\r\n")
 		if v == "" {
 			return "", fmt.Errorf("密钥文件 %s 内容为空", fp)
 		}
 		return v, nil
 	}
 	if envVar != "" {
-		if v := strings.TrimSpace(os.Getenv(envVar)); v != "" {
+		if v := os.Getenv(envVar); v != "" {
 			return v, nil
 		}
 	}
@@ -1017,15 +1042,15 @@ func cmdFetch(args []string) error {
 		cdnVal = ""
 	}
 
-	resolvedKey, err := resolveSecretInput(*key, "", "ARAN_KEY")
+	resolvedKey, err := resolveSecretInput(*key, "", "ARAN_KEY", false)
 	if err != nil {
 		return err
 	}
-	resolvedPass, err := resolveSecretInput(*password, *passwordFile, "ARAN_PASSWORD")
+	resolvedPass, err := resolveSecretInput(*password, *passwordFile, "ARAN_PASSWORD", false)
 	if err != nil {
 		return err
 	}
-	resolvedKEMPriv, err := resolveSecretInput(*kemPriv, *kemPrivFile, "ARAN_KEM_PRIVATE_KEY")
+	resolvedKEMPriv, err := resolveSecretInput(*kemPriv, *kemPrivFile, "ARAN_KEM_PRIVATE_KEY", true)
 	if err != nil {
 		return err
 	}
@@ -1139,15 +1164,15 @@ func cmdUpload(args []string) error {
 		blockSize = int(n)
 	}
 
-	resolvedKey, err := resolveSecretInput(*key, "", "ARAN_KEY")
+	resolvedKey, err := resolveSecretInput(*key, "", "ARAN_KEY", false)
 	if err != nil {
 		return err
 	}
-	resolvedPass, err := resolveSecretInput(*password, *passwordFile, "ARAN_PASSWORD")
+	resolvedPass, err := resolveSecretInput(*password, *passwordFile, "ARAN_PASSWORD", false)
 	if err != nil {
 		return err
 	}
-	resolvedKEMPub, err := resolveSecretInput(*kemPub, *kemPubFile, "ARAN_KEM_PUBLIC_KEY")
+	resolvedKEMPub, err := resolveSecretInput(*kemPub, *kemPubFile, "ARAN_KEM_PUBLIC_KEY", true)
 	if err != nil {
 		return err
 	}
@@ -1204,15 +1229,15 @@ func cmdDownload(args []string) error {
 	if targetOut == "" && fs.NArg() >= 2 {
 		targetOut = fs.Arg(1)
 	}
-	resolvedKey, err := resolveSecretInput(*key, "", "ARAN_KEY")
+	resolvedKey, err := resolveSecretInput(*key, "", "ARAN_KEY", false)
 	if err != nil {
 		return err
 	}
-	resolvedPass, err := resolveSecretInput(*password, *passwordFile, "ARAN_PASSWORD")
+	resolvedPass, err := resolveSecretInput(*password, *passwordFile, "ARAN_PASSWORD", false)
 	if err != nil {
 		return err
 	}
-	resolvedKEMPriv, err := resolveSecretInput(*kemPriv, *kemPrivFile, "ARAN_KEM_PRIVATE_KEY")
+	resolvedKEMPriv, err := resolveSecretInput(*kemPriv, *kemPrivFile, "ARAN_KEM_PRIVATE_KEY", true)
 	if err != nil {
 		return err
 	}
@@ -1248,12 +1273,86 @@ func cmdDownload(args []string) error {
 	return nil
 }
 
+func writeKeyFile(path string, data []byte, perm os.FileMode, force bool) error {
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		dirPerm := os.FileMode(0o755)
+		if perm == 0o600 {
+			dirPerm = 0o700
+		}
+		if err := os.MkdirAll(dir, dirPerm); err != nil {
+			return fmt.Errorf("创建目录失败: %w", err)
+		}
+	}
+	if !force {
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
+		if err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("密钥文件已存在: %s（如需覆盖请显式传入 --force）", path)
+			}
+			return err
+		}
+		_, writeErr := f.Write(data)
+		closeErr := f.Close()
+		if writeErr != nil {
+			_ = os.Remove(path)
+			return writeErr
+		}
+		if closeErr != nil {
+			_ = os.Remove(path)
+			return closeErr
+		}
+		return nil
+	}
+	tmpDir := dir
+	if tmpDir == "" {
+		tmpDir = "."
+	}
+	tmp, err := os.CreateTemp(tmpDir, ".aran-key-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		if _, statErr := os.Stat(path); statErr == nil {
+			_ = os.Remove(path)
+			if retryErr := os.Rename(tmpPath, path); retryErr == nil {
+				cleanup = false
+				return nil
+			} else {
+				return retryErr
+			}
+		}
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 func cmdKeygen(args []string) error {
 	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
 	kemAlg := fs.String("kem", "ml-kem-768", "ML-KEM 参数集 (ml-kem-768 | ml-kem-1024)")
 	outPub := fs.String("out-pub", "", "保存公钥 (Base64) 的文件路径")
 	outPriv := fs.String("out-priv", "", "保存私钥种子 (Base64, 权限 0600) 的文件路径")
 	asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+	force := fs.Bool("force", false, "允许覆盖已存在的公钥/私钥文件")
 	if err := parseInterspersedFlags(fs, args); err != nil {
 		return err
 	}
@@ -1270,23 +1369,13 @@ func cmdKeygen(args []string) error {
 	privB64 := base64.StdEncoding.EncodeToString(dkSeed)
 
 	if pubPath := strings.TrimSpace(*outPub); pubPath != "" {
-		if dir := filepath.Dir(pubPath); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
-				return fmt.Errorf("创建公钥目录失败: %w", err)
-			}
-		}
-		if err := os.WriteFile(pubPath, []byte(pubB64+"\n"), 0o644); err != nil {
+		if err := writeKeyFile(pubPath, []byte(pubB64+"\n"), 0o644, *force); err != nil {
 			return fmt.Errorf("写入公钥文件失败: %w", err)
 		}
 	}
 	privSavedPath := strings.TrimSpace(*outPriv)
 	if privSavedPath != "" {
-		if dir := filepath.Dir(privSavedPath); dir != "" && dir != "." {
-			if err := os.MkdirAll(dir, 0o700); err != nil {
-				return fmt.Errorf("创建私钥目录失败: %w", err)
-			}
-		}
-		if err := os.WriteFile(privSavedPath, []byte(privB64+"\n"), 0o600); err != nil {
+		if err := writeKeyFile(privSavedPath, []byte(privB64+"\n"), 0o600, *force); err != nil {
 			return fmt.Errorf("写入私钥文件失败: %w", err)
 		}
 	}
@@ -1357,15 +1446,15 @@ func cmdEncrypt(args []string) error {
 		blockSize = int(n)
 	}
 
-	resolvedKey, err := resolveSecretInput(*key, "", "ARAN_KEY")
+	resolvedKey, err := resolveSecretInput(*key, "", "ARAN_KEY", false)
 	if err != nil {
 		return err
 	}
-	resolvedPass, err := resolveSecretInput(*password, *passwordFile, "ARAN_PASSWORD")
+	resolvedPass, err := resolveSecretInput(*password, *passwordFile, "ARAN_PASSWORD", false)
 	if err != nil {
 		return err
 	}
-	resolvedKEMPub, err := resolveSecretInput(*kemPub, *kemPubFile, "ARAN_KEM_PUBLIC_KEY")
+	resolvedKEMPub, err := resolveSecretInput(*kemPub, *kemPubFile, "ARAN_KEM_PUBLIC_KEY", true)
 	if err != nil {
 		return err
 	}
