@@ -15,6 +15,12 @@ npx aran-cli encrypt ./video.mp4 --method AES-GCM-DET --kem-public-key-file ./ke
 npx aran-cli inspect ./video.mp4.Aran
 npx aran-cli verify ./video.mp4.Aran
 
+# Pack small files & tails offline into shared 4MB blocks, inspect, compact, or unpack
+npx aran-cli pack ./photos -o ./photos-aran --method AES-GCM-DET --strategy hybrid
+npx aran-cli inspect ./photos-aran/thumb.jpg.Aran
+npx aran-cli compact ./photos-aran --dry-run
+npx aran-cli unpack ./photos-aran/thumb.jpg.Aran -o ./thumb-standalone.jpg.Aran
+
 # Decrypt from local manifest, HTTPS URL, or aran:// link
 npx aran-cli fetch ./video.mp4.Aran --cdn https://cdn.ivjn.us -o ./video.mp4
 npx aran-cli fetch aran://cdn.ivjn.us/path/to/demo.mp4.Aran --kem-private-key-file ./kem.priv -o ./demo.mp4
@@ -31,6 +37,13 @@ npx aran-cli ls /
 
 # Upload a local file (encrypts + deduplicates blocks + saves .Aran manifest)
 npx aran-cli upload ./demo.mp4 /videos/demo.mp4 --method AES-GCM-DET
+
+# Batch-upload a folder while packing small files & file tails into shared 4MB blocks
+npx aran-cli upload --pack ./photos /photos --strategy hybrid
+
+# Defragment under-utilized small files & tails in a remote folder (preview first with --dry-run)
+npx aran-cli compact /photos --dry-run
+npx aran-cli compact /photos
 
 # Download & decrypt a remote file
 npx aran-cli download /videos/demo.mp4 ./demo.mp4

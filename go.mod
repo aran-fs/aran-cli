@@ -4,7 +4,7 @@ go 1.26
 
 require (
 	fyne.io/systray v1.12.2
-	github.com/aran-fs/aran-core v0.2.1-0.20261209164231-2e2cc381e9f8
+	github.com/aran-fs/aran-core v0.2.1-0.20261209174240-40d6718d2caa
 	github.com/go-git/go-billy/v5 v5.9.2
 	github.com/google/uuid v1.6.0
 	github.com/hirochachacha/go-smb2 v1.1.0

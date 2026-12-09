@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aran-fs/aran-core/aran"
 	arancache "github.com/aran-fs/aran-core/cache"
 	"github.com/aran-fs/aran-core/protocol"
 )
@@ -50,6 +51,11 @@ type Manager struct {
 	warmActive bool
 	warmCancel context.CancelFunc
 	warmState  *WarmJobStatus
+
+	compactMu     sync.RWMutex
+	compactActive bool
+	compactCancel context.CancelFunc
+	compactState  *CompactJobStatus
 }
 
 func NewManager(opts LocalServerOptions, boundAddr string) *Manager {
@@ -115,6 +121,7 @@ func (m *Manager) Shutdown() {
 	ls := m.localSrv
 	m.mu.Unlock()
 	m.cancelWarmJob(false)
+	m.cancelCompactJob(false)
 	if mh != nil {
 		_ = mh.Unmount()
 	}
@@ -501,6 +508,12 @@ func (m *Manager) handleAPI(w http.ResponseWriter, r *http.Request) {
 		m.apiWarmStart(w, r)
 	case sub == "/warm/cancel" && r.Method == http.MethodPost:
 		m.apiWarmCancel(w, r)
+	case sub == "/compact" && r.Method == http.MethodGet:
+		m.apiCompactStatus(w, r)
+	case sub == "/compact" && r.Method == http.MethodPost:
+		m.apiCompactStart(w, r)
+	case sub == "/compact/cancel" && r.Method == http.MethodPost:
+		m.apiCompactCancel(w, r)
 	default:
 		writeLocalError(w, http.StatusNotFound, "unknown local api route")
 	}
@@ -640,6 +653,7 @@ func (m *Manager) apiStatus(w http.ResponseWriter, r *http.Request) {
 		"winfsp":           DetectWinFsp(),
 		"mount":            mountInfo,
 		"warm":             m.WarmStatus(),
+		"compact":          m.CompactStatus(),
 	})
 }
 
@@ -736,6 +750,7 @@ func (m *Manager) apiLogin(w http.ResponseWriter, r *http.Request) {
 	m.syncCancel = cancel
 	m.mu.Unlock()
 	m.cancelWarmJob(false)
+	m.cancelCompactJob(false)
 	if prevLS != nil {
 		prevLS.Close()
 	}
@@ -746,6 +761,7 @@ func (m *Manager) apiLogin(w http.ResponseWriter, r *http.Request) {
 
 func (m *Manager) apiLogout(w http.ResponseWriter, _ *http.Request) {
 	m.cancelWarmJob(true)
+	m.cancelCompactJob(true)
 	m.Shutdown()
 	m.mu.Lock()
 	m.localSrv = nil
@@ -1426,6 +1442,218 @@ func (m *Manager) apiWarmStart(w http.ResponseWriter, r *http.Request) {
 
 func (m *Manager) apiWarmCancel(w http.ResponseWriter, _ *http.Request) {
 	cancelled := m.cancelWarmJob(false)
+	writeLocalJSON(w, http.StatusOK, map[string]any{"ok": true, "cancelled": cancelled})
+}
+
+// CompactStatus returns a snapshot of the current or most recent background compaction job (or nil if none).
+func (m *Manager) CompactStatus() *CompactJobStatus {
+	m.compactMu.RLock()
+	defer m.compactMu.RUnlock()
+	if m.compactState == nil {
+		return nil
+	}
+	cp := *m.compactState
+	if m.compactState.FinishedAt != nil {
+		f := *m.compactState.FinishedAt
+		cp.FinishedAt = &f
+	}
+	if m.compactState.Result != nil {
+		rCopy := *m.compactState.Result
+		if len(m.compactState.Result.Errors) > 0 {
+			rCopy.Errors = append([]string(nil), m.compactState.Result.Errors...)
+		}
+		cp.Result = &rCopy
+	}
+	return &cp
+}
+
+func (m *Manager) cancelCompactJob(clearState bool) bool {
+	m.compactMu.Lock()
+	wasActive := m.compactActive
+	cancel := m.compactCancel
+	m.compactCancel = nil
+	if clearState {
+		m.compactActive = false
+		m.compactState = nil
+	}
+	m.compactMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return wasActive
+}
+
+func (m *Manager) apiCompactStatus(w http.ResponseWriter, _ *http.Request) {
+	st := m.CompactStatus()
+	if st == nil {
+		writeLocalJSON(w, http.StatusOK, CompactJobStatus{Running: false})
+		return
+	}
+	writeLocalJSON(w, http.StatusOK, st)
+}
+
+func (m *Manager) apiCompactStart(w http.ResponseWriter, r *http.Request) {
+	ls := m.LocalServer()
+	if ls == nil {
+		writeLocalError(w, http.StatusUnauthorized, "not logged in")
+		return
+	}
+
+	var req struct {
+		Vault       string  `json:"vault"`
+		Path        string  `json:"path"`
+		Recursive   *bool   `json:"recursive"`
+		Strategy    string  `json:"strategy"`
+		Threshold   float64 `json:"threshold"`
+		DryRun      bool    `json:"dry_run"`
+		Concurrency int     `json:"concurrency"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeLocalError(w, http.StatusBadRequest, "invalid JSON request body: "+err.Error())
+		return
+	}
+
+	ls.mu.RLock()
+	allowWrite := ls.allowWrite
+	defaultVault := ls.vaultSlug
+	ls.mu.RUnlock()
+	if !req.DryRun && !allowWrite {
+		writeLocalError(w, http.StatusForbidden, "writes are disabled by policy (allow_write=false); use dry_run=true to preview")
+		return
+	}
+
+	strat, err := aran.NormalizePackStrategy(req.Strategy)
+	if err != nil {
+		writeLocalError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	normPath, err := protocol.NormalizePath(req.Path)
+	if err != nil {
+		writeLocalError(w, http.StatusBadRequest, "invalid path: "+err.Error())
+		return
+	}
+	vault := strings.TrimSpace(req.Vault)
+	if vault == "" {
+		vault = defaultVault
+	}
+	if vault == "" {
+		vault = "default"
+	}
+	recursive := true
+	if req.Recursive != nil {
+		recursive = *req.Recursive
+	}
+	threshold := req.Threshold
+	if threshold <= 0 || threshold > 1 {
+		threshold = defaultCompactThreshold
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	now := time.Now()
+	jobID := fmt.Sprintf("compact-%d", now.UnixNano())
+
+	m.compactMu.Lock()
+	if m.compactActive {
+		m.compactMu.Unlock()
+		cancel()
+		writeLocalError(w, http.StatusConflict, "已有碎片整理任务正在运行，请等待完成或先取消")
+		return
+	}
+	m.compactActive = true
+	m.compactCancel = cancel
+	m.compactState = &CompactJobStatus{
+		ID:        jobID,
+		Running:   true,
+		Vault:     vault,
+		Target:    normPath,
+		Strategy:  strat,
+		DryRun:    req.DryRun,
+		Recursive: recursive,
+		StartedAt: now,
+		Progress: CompactProgress{
+			Phase:    "scanning",
+			Target:   normPath,
+			Vault:    vault,
+			Strategy: strat,
+			DryRun:   req.DryRun,
+		},
+	}
+	initial := *m.compactState
+	m.compactMu.Unlock()
+
+	go func() {
+		defer cancel()
+		res, cErr := CompactVaultWithServer(ctx, ls, CompactOptions{
+			Vault:       vault,
+			Target:      normPath,
+			Recursive:   recursive,
+			Strategy:    strat,
+			Threshold:   threshold,
+			DryRun:      req.DryRun,
+			Concurrency: req.Concurrency,
+			OnProgress: func(p CompactProgress) {
+				m.compactMu.Lock()
+				if m.compactState != nil && m.compactState.ID == jobID {
+					m.compactState.Progress = p
+				}
+				m.compactMu.Unlock()
+			},
+		})
+
+		fin := time.Now()
+		m.compactMu.Lock()
+		defer m.compactMu.Unlock()
+		m.compactActive = false
+		m.compactCancel = nil
+		if m.compactState == nil || m.compactState.ID != jobID {
+			return
+		}
+		m.compactState.Running = false
+		m.compactState.FinishedAt = &fin
+		m.compactState.Result = res
+		if res != nil {
+			m.compactState.Target = res.Target
+			m.compactState.Progress = CompactProgress{
+				Phase:          "done",
+				Target:         res.Target,
+				Vault:          res.Vault,
+				Strategy:       res.Strategy,
+				DryRun:         res.DryRun,
+				FilesScanned:   res.FilesScanned,
+				FilesEligible:  res.FilesEligible,
+				FilesCompacted: res.FilesCompacted,
+				FilesSkipped:   res.FilesSkipped,
+				FilesFailed:    res.FilesFailed,
+				OldBlocks:      res.OldBlocksReplaced,
+				NewBlocks:      res.NewPackBlocks,
+				BlocksSaved:    res.BlocksSaved,
+				BytesSavedEst:  res.BytesSavedEst,
+				ElapsedMs:      res.DurationMs,
+			}
+		}
+		if cErr != nil {
+			m.compactState.Error = cErr.Error()
+			m.compactState.Progress.LastError = cErr.Error()
+			if errors.Is(cErr, context.Canceled) {
+				m.compactState.Progress.Phase = "cancelled"
+			} else {
+				m.compactState.Progress.Phase = "failed"
+			}
+		} else if res != nil && res.FilesFailed > 0 {
+			msg := fmt.Sprintf("整理完成但有部分失败（%d 个文件错误）", res.FilesFailed)
+			m.compactState.Error = msg
+			m.compactState.Progress.LastError = msg
+			m.compactState.Progress.Phase = "failed"
+		} else {
+			m.compactState.Progress.Phase = "done"
+		}
+	}()
+
+	writeLocalJSON(w, http.StatusAccepted, initial)
+}
+
+func (m *Manager) apiCompactCancel(w http.ResponseWriter, _ *http.Request) {
+	cancelled := m.cancelCompactJob(false)
 	writeLocalJSON(w, http.StatusOK, map[string]any{"ok": true, "cancelled": cancelled})
 }
 

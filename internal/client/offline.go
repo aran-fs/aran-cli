@@ -84,16 +84,20 @@ type LocalEncryptResult struct {
 
 // ManifestInspection describes a parsed .Aran manifest for inspection output.
 type ManifestInspection struct {
-	Source       string  `json:"source"`
-	Method       string  `json:"method"`
-	Size         int64   `json:"size"`
-	BlockSize    int     `json:"block_size"`
-	BlockCount   int     `json:"block_count"`
-	UniqueBlocks int     `json:"unique_blocks"`
-	DedupRatio   float64 `json:"dedup_ratio"` // fraction of redundant block entries saved by dedup (0..1)
-	KeyMode      string  `json:"key_mode"`    // "default" | "embedded" | "password" | "ml-kem-768" | "ml-kem-1024"
-	KEM          string  `json:"kem,omitempty"`
-	PBKDF2Iter   int     `json:"pbkdf2_iter,omitempty"`
+	Source        string  `json:"source"`
+	Method        string  `json:"method"`
+	Size          int64   `json:"size"`
+	BlockSize     int     `json:"block_size"`
+	BlockCount    int     `json:"block_count"`
+	UniqueBlocks  int     `json:"unique_blocks"`
+	DedupRatio    float64 `json:"dedup_ratio"` // fraction of redundant block entries saved by dedup (0..1)
+	KeyMode       string  `json:"key_mode"`    // "default" | "embedded" | "password" | "ml-kem-768" | "ml-kem-1024"
+	KEM           string  `json:"kem,omitempty"`
+	PBKDF2Iter    int     `json:"pbkdf2_iter,omitempty"`
+	Packed        bool    `json:"packed,omitempty"`
+	PackedEntries int     `json:"packed_entries,omitempty"`
+	TailDataBytes int     `json:"tail_data_bytes,omitempty"`
+	TailOffset    int     `json:"tail_offset,omitempty"`
 }
 
 // VerifyResult reports the integrity check over all blocks referenced by a local manifest.
@@ -319,15 +323,32 @@ func inspectManifestWithClient(ctx context.Context, source string, httpClient *h
 		ratio = float64(total-unique) / float64(total)
 	}
 
+	packedEntries := 0
+	for i, b := range m.BlockList {
+		if b.Offset > 0 || (i < total-1 && b.DataSize != m.BlockSize) {
+			packedEntries++
+		}
+	}
+	var tailBytes, tailOff int
+	if total > 0 {
+		last := m.BlockList[total-1]
+		tailBytes = last.DataSize
+		tailOff = last.Offset
+	}
+
 	res := &ManifestInspection{
-		Source:       redactSourceURL(src),
-		Method:       m.Method,
-		Size:         m.Size,
-		BlockSize:    m.BlockSize,
-		BlockCount:   total,
-		UniqueBlocks: unique,
-		DedupRatio:   ratio,
-		KeyMode:      "default",
+		Source:        redactSourceURL(src),
+		Method:        m.Method,
+		Size:          m.Size,
+		BlockSize:     m.BlockSize,
+		BlockCount:    total,
+		UniqueBlocks:  unique,
+		DedupRatio:    ratio,
+		KeyMode:       "default",
+		Packed:        m.HasPackedEntries(),
+		PackedEntries: packedEntries,
+		TailDataBytes: tailBytes,
+		TailOffset:    tailOff,
 	}
 	if m.KeyWrap != nil {
 		if m.KeyWrap.KEM != "" {

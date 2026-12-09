@@ -15,6 +15,9 @@ npx aran-cli-slim keygen --kem ml-kem-768 --out-pub ./kem.pub --out-priv ./kem.p
 npx aran-cli-slim encrypt ./video.mp4 --method AES-GCM-DET --kem-public-key-file ./kem.pub -o ./video.mp4.Aran
 npx aran-cli-slim inspect ./video.mp4.Aran
 npx aran-cli-slim verify ./video.mp4.Aran
+npx aran-cli-slim pack ./photos -o ./photos-aran --method AES-GCM-DET
+npx aran-cli-slim compact ./photos-aran --dry-run
+npx aran-cli-slim unpack ./photos-aran/thumb.jpg.Aran -o ./thumb-standalone.jpg.Aran
 
 npx aran-cli-slim fetch ./video.mp4.Aran --cdn https://cdn.ivjn.us --kem-private-key-file ./kem.priv -o ./video.mp4
 npx aran-cli-slim fetch aran://cdn.ivjn.us/path/to/demo.mp4.Aran -o ./demo.mp4
@@ -26,6 +29,8 @@ npx aran-cli-slim fetch aran://cdn.ivjn.us/path/to/demo.mp4.Aran -o ./demo.mp4
 npx aran-cli-slim login --server https://meta.ivjn.us --email you@example.com
 npx aran-cli-slim ls /
 npx aran-cli-slim upload ./demo.mp4 /videos/demo.mp4 --method AES-GCM-DET
+npx aran-cli-slim upload --pack ./photos /photos --strategy hybrid
+npx aran-cli-slim compact /photos --dry-run
 npx aran-cli-slim download /videos/demo.mp4 ./demo.mp4
 npx aran-cli-slim warm /videos/
 ```

@@ -110,6 +110,24 @@ node npm/scripts/build.mjs
 node npm/scripts/verify.mjs
 ```
 
+## Small-File & Tail Packing (`pack` / `compact` / `unpack`)
+
+Aran protocol supports protocol-native `@offset` sub-block slicing (`HASH,data_size@offset`), letting many small files and non-full `4MB` file tails share packed blocks cleanly inside a single encryption domain (`hybrid`, `ffd`, or `stream` strategy):
+
+```bash
+# Offline directory packing -> Inspect sub-block slices -> Compact fragmented pool -> Detach a single file
+aran-cli pack ./photos -o ./photos-aran --method AES-GCM-DET --strategy hybrid
+aran-cli inspect ./photos-aran/thumb.jpg.Aran
+aran-cli compact ./photos-aran --dry-run
+aran-cli compact ./photos-aran --prune-unreferenced
+aran-cli unpack ./photos-aran/thumb.jpg.Aran -o ./thumb-standalone.jpg.Aran
+
+# Online MetaServer vault batch pack upload & server-side folder compaction (also available via Web UI)
+aran-cli upload --pack ./photos /photos --strategy hybrid
+aran-cli compact /photos --dry-run
+aran-cli compact /photos
+```
+
 ## Official Website
 
 Source code for **https://aran.ivjn.us** lives in [`website/`](website/).

@@ -360,3 +360,200 @@ func TestCmdWarmLocalAndCDNModes(t *testing.T) {
 	}
 }
 
+func TestCmdPackCompactUnpackAndInspectCLI(t *testing.T) {
+	if err := cmdPack([]string{"--help"}); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("expected flag.ErrHelp for cmdPack --help, got %v", err)
+	}
+	if err := cmdCompact([]string{"--help"}); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("expected flag.ErrHelp for cmdCompact --help, got %v", err)
+	}
+	if err := cmdUnpack([]string{"--help"}); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("expected flag.ErrHelp for cmdUnpack --help, got %v", err)
+	}
+
+	tmp := t.TempDir()
+	t.Setenv("HOME", tmp)
+
+	runWithCapturedStdout := func(fn func() error) ([]byte, error) {
+		old := os.Stdout
+		rPipe, wPipe, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdout = wPipe
+		outCh := make(chan []byte, 1)
+		go func() {
+			b, _ := io.ReadAll(rPipe)
+			outCh <- b
+		}()
+		runErr := fn()
+		_ = wPipe.Close()
+		os.Stdout = old
+		return <-outCh, runErr
+	}
+
+	srcDir := filepath.Join(tmp, "src")
+	if err := os.MkdirAll(srcDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "zero.bin"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "s1.bin"), bytes.Repeat([]byte("CLI-PACK-1-"), 30), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "s2.bin"), bytes.Repeat([]byte("CLI-PACK-2-"), 45), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "big.bin"), bytes.Repeat([]byte("CLI-BIG-"), 300), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	packedDir := filepath.Join(tmp, "packed")
+	packedPool := filepath.Join(packedDir, "meta")
+	outPack, err := runWithCapturedStdout(func() error {
+		return cmdPack([]string{
+			srcDir, packedDir,
+			"--pool", packedPool,
+			"--method", "AES-GCM-DET",
+			"--block-size", "2048",
+			"--strategy", "hybrid",
+			"--password", "cli-pack-pw",
+			"--json",
+		})
+	})
+	if err != nil {
+		t.Fatalf("cmdPack: %v", err)
+	}
+	var packRes client.PackResult
+	if err := json.Unmarshal(outPack, &packRes); err != nil {
+		t.Fatalf("decode cmdPack JSON: %v\nraw=%s", err, string(outPack))
+	}
+	if packRes.FilesTotal != 4 || packRes.BlocksSaved <= 0 {
+		t.Fatalf("unexpected cmdPack result: %+v", packRes)
+	}
+
+	// Find a packed manifest with Packed=true via cmdInspect --json, verify via cmdVerify, and unpack via cmdUnpack --json.
+	var packedTarget string
+	for _, name := range []string{"s1.bin.Aran", "s2.bin.Aran", "big.bin.Aran"} {
+		mp := filepath.Join(packedDir, name)
+		outIns, err := runWithCapturedStdout(func() error {
+			return cmdInspect([]string{mp, "--json"})
+		})
+		if err != nil {
+			t.Fatalf("cmdInspect(%s): %v", name, err)
+		}
+		var info client.ManifestInspection
+		if err := json.Unmarshal(outIns, &info); err != nil {
+			t.Fatalf("decode cmdInspect JSON: %v", err)
+		}
+		if info.Packed {
+			packedTarget = mp
+			break
+		}
+	}
+	if packedTarget == "" {
+		t.Fatalf("expected at least one packed manifest reporting Packed=true in cmdInspect")
+	}
+	if err := cmdVerify([]string{packedTarget, "--pool", packedPool}); err != nil {
+		t.Fatalf("cmdVerify(packed): %v", err)
+	}
+
+	unpackedPath := filepath.Join(tmp, "standalone.Aran")
+	unpackedPool := filepath.Join(tmp, "standalone-meta")
+	outUnpack, err := runWithCapturedStdout(func() error {
+		return cmdUnpack([]string{
+			packedTarget,
+			"-o", unpackedPath,
+			"--pool", packedPool,
+			"--out-pool", unpackedPool,
+			"--password", "cli-pack-pw",
+			"--json",
+		})
+	})
+	if err != nil {
+		t.Fatalf("cmdUnpack: %v", err)
+	}
+	var unpackRes client.UnpackResult
+	if err := json.Unmarshal(outUnpack, &unpackRes); err != nil {
+		t.Fatalf("decode cmdUnpack JSON: %v", err)
+	}
+	if unpackRes.Blocks == 0 {
+		t.Fatalf("unexpected cmdUnpack result: %+v", unpackRes)
+	}
+	if err := cmdVerify([]string{unpackedPath, "--pool", unpackedPool}); err != nil {
+		t.Fatalf("cmdVerify(unpacked): %v", err)
+	}
+	outUnpackedInspect, err := runWithCapturedStdout(func() error {
+		return cmdInspect([]string{unpackedPath, "--json"})
+	})
+	if err != nil {
+		t.Fatalf("cmdInspect(unpacked): %v", err)
+	}
+	var unpackedInfo client.ManifestInspection
+	if err := json.Unmarshal(outUnpackedInspect, &unpackedInfo); err != nil {
+		t.Fatal(err)
+	}
+	if unpackedInfo.Packed {
+		t.Fatalf("expected unpacked manifest Packed=false, got %+v", unpackedInfo)
+	}
+
+	// Separately encrypted manifests via cmdEncrypt -> cmdCompact --dry-run --json -> cmdCompact --prune-unreferenced --json
+	fragDir := filepath.Join(tmp, "frag-cli")
+	fragPool := filepath.Join(fragDir, "meta")
+	if err := os.MkdirAll(fragDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range []struct {
+		name string
+		size int
+	}{
+		{"a.bin", 350},
+		{"b.bin", 450},
+		{"c.bin", 550},
+	} {
+		inF := filepath.Join(tmp, "raw-"+item.name)
+		if err := os.WriteFile(inF, bytes.Repeat([]byte(item.name), item.size/len(item.name)+1)[:item.size], 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := cmdEncrypt([]string{
+			inF,
+			"-o", filepath.Join(fragDir, item.name+".Aran"),
+			"--pool", fragPool,
+			"--method", "AES-GCM-DET",
+			"--block-size", "2048",
+			"--key", "cli-compact-shared-key-32-bytes!",
+			"--embed-key",
+		}); err != nil {
+			t.Fatalf("cmdEncrypt(%s): %v", item.name, err)
+		}
+	}
+
+	outDry, err := runWithCapturedStdout(func() error {
+		return cmdCompact([]string{fragDir, "--pool", fragPool, "--dry-run", "--json"})
+	})
+	if err != nil {
+		t.Fatalf("cmdCompact --dry-run: %v", err)
+	}
+	var dryRes client.CompactResult
+	if err := json.Unmarshal(outDry, &dryRes); err != nil {
+		t.Fatal(err)
+	}
+	if !dryRes.DryRun || dryRes.BlocksSaved <= 0 {
+		t.Fatalf("unexpected cmdCompact dry-run result: %+v", dryRes)
+	}
+
+	outComp, err := runWithCapturedStdout(func() error {
+		return cmdCompact([]string{fragDir, "--pool", fragPool, "--prune-unreferenced", "--json"})
+	})
+	if err != nil {
+		t.Fatalf("cmdCompact --prune-unreferenced: %v", err)
+	}
+	var compRes client.CompactResult
+	if err := json.Unmarshal(outComp, &compRes); err != nil {
+		t.Fatal(err)
+	}
+	if compRes.FilesCompacted != 3 || compRes.BlocksSaved <= 0 || compRes.PrunedBlocks <= 0 {
+		t.Fatalf("unexpected cmdCompact live result: %+v", compRes)
+	}
+}

@@ -720,6 +720,7 @@
               <option value="both">预热：本地+CDN</option>
             </select>
             <button id="btnWarmDir" class="sec sm" type="button" onclick="startWarm(curPath, true)">预热当前目录</button>
+            <button id="btnCompactDir" class="sec sm" type="button" onclick="startCompact(curPath)">整理碎片</button>
           </div>
           <div class="row">
             <button class="sec sm" id="btnMkdir" type="button" onclick="promptMkdir()">+ 新建文件夹</button>
@@ -748,6 +749,14 @@
             <span id="warmPill" class="pill blue">0</span>
             <button id="btnWarmCancel" class="sec sm" type="button" onclick="cancelWarm()">取消</button>
             <button id="btnWarmClose" class="sec sm hidden" type="button" onclick="dismissWarmBanner()">关闭</button>
+          </span>
+        </div>
+        <div id="compactBanner" class="upload-banner hidden">
+          <span id="compactText">正在整理碎片…</span>
+          <span class="row" style="gap:8px">
+            <span id="compactPill" class="pill blue">0</span>
+            <button id="btnCompactCancel" class="sec sm" type="button" onclick="cancelCompact()">取消</button>
+            <button id="btnCompactClose" class="sec sm hidden" type="button" onclick="dismissCompactBanner()">关闭</button>
           </span>
         </div>
 
@@ -1007,6 +1016,9 @@ let lastModalTrigger = null;
 let warmPollTimer = null;
 let dismissedWarmId = '';
 let lastWarmId = '';
+let compactPollTimer = null;
+let dismissedCompactId = '';
+let lastCompactId = '';
 
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function fmtBytes(n){n=Number(n||0);if(n<1024)return n+' B';const u=['KiB','MiB','GiB','TiB'];let i=-1;do{n/=1024;i++;}while(n>=1024&&i<u.length-1);return n.toFixed(n>=10?1:2)+' '+u[i];}
@@ -1221,7 +1233,9 @@ function renderStatus(){
   document.getElementById('btnMkdir').disabled = !canWrite;
   document.getElementById('btnUploadPlain').disabled = !canWrite;
   document.getElementById('btnUploadAran').disabled = !canWrite;
+  document.getElementById('btnCompactDir').disabled = !canWrite;
   renderWarmStatus(st.warm);
+  renderCompactStatus(st.compact);
 
   const c = st.cache || {};
   const cfg = st.config || {};
@@ -1768,6 +1782,127 @@ async function cancelWarm(){
 function dismissWarmBanner(){
   dismissedWarmId = lastWarmId || (st && st.warm && st.warm.id) || '';
   const b = document.getElementById('warmBanner');
+  if(b) b.classList.add('hidden');
+}
+
+function ensureCompactPolling(){
+  if(compactPollTimer) return;
+  compactPollTimer = setInterval(async ()=>{
+    try{
+      const c = await api('/_api/compact');
+      renderCompactStatus(c);
+      if(!c || !c.running){
+        clearInterval(compactPollTimer);
+        compactPollTimer = null;
+        if(c && !c.dry_run && c.result && c.result.files_compacted > 0){
+          loadTree(curPath, true);
+        }
+        await pollStatus();
+      }
+    }catch(e){}
+  }, 800);
+}
+
+function renderCompactStatus(c){
+  const banner = document.getElementById('compactBanner');
+  const textEl = document.getElementById('compactText');
+  const pill = document.getElementById('compactPill');
+  const cancelBtn = document.getElementById('btnCompactCancel');
+  const closeBtn = document.getElementById('btnCompactClose');
+  if(!banner || !c || (!c.running && !c.id)){
+    if(banner) banner.classList.add('hidden');
+    return;
+  }
+  if(c.id) lastCompactId = c.id;
+  if(!c.running && c.id && c.id === dismissedCompactId){
+    banner.classList.add('hidden');
+    return;
+  }
+  banner.classList.remove('hidden');
+  const p = c.progress || {};
+  const target = c.target || p.target || '/';
+  const scanned = p.files_scanned || 0;
+  const eligible = p.files_eligible || 0;
+  const compacted = p.files_compacted || 0;
+  const saved = p.blocks_saved || 0;
+  const savedBytes = p.bytes_saved_est || 0;
+  const phase = p.phase || (c.running ? 'compacting' : 'done');
+
+  if(c.running){
+    ensureCompactPolling();
+    cancelBtn.classList.remove('hidden');
+    cancelBtn.disabled = false;
+    closeBtn.classList.add('hidden');
+    pill.className = 'pill blue';
+    if(phase === 'scanning'){
+      pill.textContent = `扫描中 · ${scanned} 文件`;
+      textEl.textContent = `正在扫描待整理碎片：${target}（已发现 ${scanned} 文件）`;
+    } else {
+      pill.textContent = `已省 ${saved} 块`;
+      textEl.textContent = `正在整理 ${target}：待处理 ${eligible} 文件 · 已合并 ${compacted} · 已省 ${saved} 块 (${fmtBytes(savedBytes)})`;
+    }
+  } else {
+    if(compactPollTimer){
+      clearInterval(compactPollTimer);
+      compactPollTimer = null;
+    }
+    cancelBtn.classList.add('hidden');
+    closeBtn.classList.remove('hidden');
+    if(phase === 'cancelled'){
+      pill.className = 'pill warn';
+      pill.textContent = '已取消';
+      textEl.textContent = `碎片整理已取消 (${target})：已合并 ${compacted} 文件`;
+    } else if(phase === 'failed' || c.error){
+      pill.className = 'pill err';
+      pill.textContent = '部分失败';
+      textEl.textContent = `整理 ${target}：${c.error || p.last_error || '存在失败'}（已合并 ${compacted} · 省 ${saved} 块）`;
+    } else if(compacted === 0){
+      pill.className = 'pill ok';
+      pill.textContent = '无需整理';
+      textEl.textContent = `整理完成 ${target}：已扫描 ${scanned} 文件，当前无零碎可合并块`;
+    } else {
+      pill.className = 'pill ok';
+      pill.textContent = c.dry_run ? '预估结果' : '整理完成';
+      textEl.textContent = `${c.dry_run?'预估':'已'}整理 ${target}：合并 ${compacted}/${eligible} 文件（旧 ${p.old_blocks||0} 块 → 新 ${p.new_blocks||0} 块，节省 ${saved} 块 / ${fmtBytes(savedBytes)}）`;
+    }
+  }
+}
+
+async function startCompact(targetPath){
+  const p = targetPath || curPath || '/';
+  const vault = curVault || (st && st.vault) || 'default';
+  dismissedCompactId = '';
+  try{
+    const job = await api('/_api/compact', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({vault, path: p, recursive: true, strategy: 'hybrid'})
+    });
+    renderCompactStatus(job);
+    ensureCompactPolling();
+    toast('已启动碎片整理：' + p);
+  }catch(e){
+    toast('启动碎片整理失败: ' + e.message, true);
+  }
+}
+
+async function cancelCompact(){
+  const btn = document.getElementById('btnCompactCancel');
+  if(btn) btn.disabled = true;
+  try{
+    await api('/_api/compact/cancel', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const c = await api('/_api/compact');
+    renderCompactStatus(c);
+    toast('已请求取消碎片整理');
+  }catch(e){
+    toast('取消整理失败: ' + e.message, true);
+    if(btn) btn.disabled = false;
+  }
+}
+
+function dismissCompactBanner(){
+  dismissedCompactId = lastCompactId || (st && st.compact && st.compact.id) || '';
+  const b = document.getElementById('compactBanner');
   if(b) b.classList.add('hidden');
 }
 
