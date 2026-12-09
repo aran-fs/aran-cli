@@ -1,0 +1,45 @@
+{
+  "name": "aran-cli-slim",
+  "version": "0.6.1",
+  "license": "MIT",
+  "description": "Lightweight npx launcher for Aran MetaServer client (downloads platform binary on demand from GitHub Releases with SHA-256 verification)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "aran-cli-slim": "bin/aran-cli-slim.js",
+    "aran-cli": "bin/aran-cli-slim.js",
+    "aran-client": "bin/aran-cli-slim.js"
+  },
+  "files": [
+    "bin/",
+    "dist/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "aran",
+    "aran-cli",
+    "aran-cli-slim",
+    "aran-client",
+    "metaserver",
+    "webdav",
+    "winfsp",
+    "smb",
+    "nfs",
+    "p2p"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aran-fs/aran-cli.git",
+    "directory": "npm/aran-cli-slim"
+  }
+}

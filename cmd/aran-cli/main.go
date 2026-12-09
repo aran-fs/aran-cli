@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -21,10 +22,11 @@ import (
 	"golang.org/x/term"
 
 	arancache "github.com/aran-fs/aran-core/cache"
+	"github.com/aran-fs/aran-core/protocol"
 	"github.com/aran-fs/aran-cli/internal/client"
 )
 
-const version = "0.6.1"
+var version = "0.6.1"
 
 func main() {
 	// Launching with no arguments (e.g. double-clicking aran-client-gui.exe) starts resident system tray mode.
@@ -63,6 +65,14 @@ func main() {
 		err = cmdWinFsp(args)
 	case "cache":
 		err = cmdCache(args)
+	case "fetch":
+		err = cmdFetch(args)
+	case "ls", "list":
+		err = cmdLS(args)
+	case "upload", "put":
+		err = cmdUpload(args)
+	case "download", "get", "dl":
+		err = cmdDownload(args)
 	case "version", "-v", "--version":
 		fmt.Printf("aran-client %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 		return
@@ -97,6 +107,10 @@ func printUsage() {
   aran-client unmount [--mount ...]
   aran-client winfsp  status | install [--yes]
   aran-client cache   stats | clear
+  aran-client fetch   <manifest-url-or-file> [--cdn https://cdn.ivjn.us] [-o <output>] [--key ...] [--password ...] [--raw]
+  aran-client ls      [remote-path] [--vault ...] [--json]
+  aran-client upload  <local-file> [remote-path] [--vault ...] [--method AES|SM4|NONE] [--block-size 1MB] [--key ...] [--password ...] [--raw]
+  aran-client download <remote-path> [local-file] [--vault ...] [--key ...] [--password ...] [--raw]
 `, version)
 }
 
@@ -868,4 +882,200 @@ func cmdCache(args []string) error {
 	default:
 		return fmt.Errorf("未知 cache 子命令: %s", args[0])
 	}
+}
+
+func cmdFetch(args []string) error {
+	fs := flag.NewFlagSet("fetch", flag.ExitOnError)
+	cdn := fs.String("cdn", client.DefaultCDNEndpoint, "CDN 块源地址（默认 https://cdn.ivjn.us）")
+	blockServer := fs.String("blockserver", "", "可选 BlockServer 地址（替代/优先于 CDN）")
+	publicMeta := fs.Bool("public-meta", false, "BlockServer 使用公开 /meta/<hash> 路径")
+	apiKey := fs.String("api-key", "", "可选 BlockServer API Key")
+	outPath := fs.String("o", "", "本地输出路径（留空自动去掉 .Aran 后缀）")
+	outLong := fs.String("output", "", "本地输出路径（同 -o）")
+	key := fs.String("key", "", "可选解密密钥")
+	password := fs.String("password", "", "可选 key_wrap 解密口令")
+	raw := fs.Bool("raw", false, "仅下载原始 .Aran 清单，不解密")
+	prefetch := fs.Int("prefetch", 4, "顺序预读块数量")
+	cacheDir := fs.String("cache-dir", "", "本地块缓存目录（传 - 禁用磁盘缓存）")
+	quiet := fs.Bool("quiet", false, "静默输出进度")
+	_ = fs.Parse(args)
+
+	if fs.NArg() < 1 {
+		return errors.New("用法: aran-cli fetch <manifest-url-or-file> [--cdn https://cdn.ivjn.us] [-o <output>]")
+	}
+	targetOut := *outPath
+	if targetOut == "" {
+		targetOut = *outLong
+	}
+	var prog io.Writer = os.Stderr
+	if *quiet {
+		prog = nil
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	res, err := client.FetchFromCDN(ctx, client.FetchOptions{
+		Source:      fs.Arg(0),
+		OutputPath:  targetOut,
+		CDNEndpoint: *cdn,
+		BlockServer: *blockServer,
+		PublicMeta:  *publicMeta,
+		APIKey:      *apiKey,
+		Key:         *key,
+		Password:    *password,
+		Raw:         *raw,
+		Prefetch:    *prefetch,
+		CacheDir:    *cacheDir,
+		Progress:    prog,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("已保存: %s (%.2f MB, %d 块, %s, 耗时 %s)\n",
+		res.OutputPath, float64(res.Bytes)/(1024*1024), res.Blocks, res.Method, res.Duration.Round(time.Millisecond))
+	return nil
+}
+
+func cmdLS(args []string) error {
+	fs := flag.NewFlagSet("ls", flag.ExitOnError)
+	profilePath := fs.String("profile", "", "配置文件路径")
+	vault := fs.String("vault", "", "仓库名（默认配置仓库）")
+	asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+	_ = fs.Parse(args)
+
+	remotePath := "/"
+	if fs.NArg() >= 1 {
+		remotePath = fs.Arg(0)
+	}
+	prof, err := client.LoadProfile(*profilePath)
+	if err != nil {
+		return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	usedVault, entries, err := client.ListVaultPath(ctx, prof, *vault, remotePath)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(entries)
+	}
+	fmt.Printf("[%s] %s (%d 项)\n", usedVault, remotePath, len(entries))
+	for _, e := range entries {
+		kind := "FILE"
+		sizeStr := fmt.Sprintf("%10d B", e.SizeBytes)
+		if e.IsDir {
+			kind = "DIR "
+			sizeStr = "         -"
+		}
+		fmt.Printf("  %s  %s  %s  %s\n", kind, sizeStr, e.UpdatedAt.Local().Format("2006-01-02 15:04"), e.Path)
+	}
+	return nil
+}
+
+func cmdUpload(args []string) error {
+	fs := flag.NewFlagSet("upload", flag.ExitOnError)
+	profilePath := fs.String("profile", "", "配置文件路径")
+	vault := fs.String("vault", "", "仓库名（默认配置仓库）")
+	method := fs.String("method", "", "加密算法 (AES|SM4|BLOWFISH|NONE，留空用仓库默认)")
+	blockSizeStr := fs.String("block-size", "", "分块大小（如 1MB / 4MB，留空用仓库默认）")
+	key := fs.String("key", "", "可选加密密钥")
+	password := fs.String("password", "", "可选 key_wrap 保护口令")
+	raw := fs.Bool("raw", false, "直接上传已有 .Aran 清单文件（不重新加密）")
+	_ = fs.Parse(args)
+
+	if fs.NArg() < 1 {
+		return errors.New("用法: aran-cli upload <local-file> [remote-path] [--vault ...]")
+	}
+	localFile := fs.Arg(0)
+	remotePath := ""
+	if fs.NArg() >= 2 {
+		remotePath = fs.Arg(1)
+	}
+	var blockSize int
+	if strings.TrimSpace(*blockSizeStr) != "" {
+		n, err := protocol.ParseByteSize(*blockSizeStr)
+		if err != nil {
+			return err
+		}
+		blockSize = int(n)
+	}
+
+	prof, err := client.LoadProfile(*profilePath)
+	if err != nil {
+		return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	res, err := client.UploadFile(ctx, prof, client.UploadOptions{
+		Vault:      *vault,
+		LocalPath:  localFile,
+		RemotePath: remotePath,
+		Method:     *method,
+		BlockSize:  blockSize,
+		Key:        *key,
+		Password:   *password,
+		Raw:        *raw,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("上传完成: [%s] %s (%.2f MB, %d 块, %s, 耗时 %s)\n",
+		res.Vault, res.RemotePath, float64(res.SizeBytes)/(1024*1024), res.Blocks, res.Method, res.Duration.Round(time.Millisecond))
+	return nil
+}
+
+func cmdDownload(args []string) error {
+	fs := flag.NewFlagSet("download", flag.ExitOnError)
+	profilePath := fs.String("profile", "", "配置文件路径")
+	vault := fs.String("vault", "", "仓库名（默认配置仓库）")
+	outPath := fs.String("o", "", "本地输出路径（也可作为第 2 个位置参数传入）")
+	key := fs.String("key", "", "可选解密密钥")
+	password := fs.String("password", "", "可选 key_wrap 解密口令")
+	raw := fs.Bool("raw", false, "仅下载原始 .Aran 清单，不解密")
+	prefetch := fs.Int("prefetch", 4, "顺序预读块数量")
+	quiet := fs.Bool("quiet", false, "静默输出进度")
+	_ = fs.Parse(args)
+
+	if fs.NArg() < 1 {
+		return errors.New("用法: aran-cli download <remote-path> [local-file] [--vault ...]")
+	}
+	remotePath := fs.Arg(0)
+	targetOut := *outPath
+	if targetOut == "" && fs.NArg() >= 2 {
+		targetOut = fs.Arg(1)
+	}
+	var prog io.Writer = os.Stderr
+	if *quiet {
+		prog = nil
+	}
+
+	prof, err := client.LoadProfile(*profilePath)
+	if err != nil {
+		return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", err)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	res, err := client.DownloadFile(ctx, prof, client.DownloadOptions{
+		Vault:      *vault,
+		RemotePath: remotePath,
+		OutputPath: targetOut,
+		Key:        *key,
+		Password:   *password,
+		Raw:        *raw,
+		Prefetch:   *prefetch,
+		Progress:   prog,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("下载完成: %s (%.2f MB, %d 块, %s, 耗时 %s)\n",
+		res.OutputPath, float64(res.Bytes)/(1024*1024), res.Blocks, res.Method, res.Duration.Round(time.Millisecond))
+	return nil
 }

@@ -4,16 +4,37 @@ Cross-platform CLI & local cache client for **Aran MetaServer** (`aran-client`),
 
 ## Quick Start (`npx`)
 
+### 1. Download & decrypt from `cdn.ivjn.us` (no login required)
+
+```bash
+# Decrypt a local .Aran manifest using blocks from https://cdn.ivjn.us
+npx aran-cli fetch ./video.mp4.Aran --cdn https://cdn.ivjn.us -o ./video.mp4
+
+# Or download directly from a remote .Aran manifest URL
+npx aran-cli fetch https://cdn.ivjn.us/path/to/demo.mp4.Aran --cdn https://cdn.ivjn.us -o ./demo.mp4
+```
+
+### 2. Login, upload & download files on MetaServer
+
+```bash
+# Login and sync cloud config from MetaServer
+npx aran-cli login --server https://meta.ivjn.us --email you@example.com
+
+# List files
+npx aran-cli ls /
+
+# Upload a local file (encrypts + deduplicates blocks + saves .Aran manifest)
+npx aran-cli upload ./demo.mp4 /videos/demo.mp4
+
+# Download & decrypt a remote file
+npx aran-cli download /videos/demo.mp4 ./demo.mp4
+```
+
+### 3. System tray, local WebDAV & drive mount
+
 ```bash
 # Start system tray + local Web UI (default when no args are given)
 npx aran-cli
-
-# Show version / help
-npx aran-cli --version
-npx aran-cli help
-
-# Login and sync cloud config from MetaServer
-npx aran-cli login --server https://meta.ivjn.us --email you@example.com
 
 # Start local cached WebDAV / SMB2 / NFSv3 + Web UI
 npx aran-cli serve

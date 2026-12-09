@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import moduleApi from "node:module";
@@ -8,6 +9,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
 const mainPkgDir = path.join(repoRoot, "npm", "aran-cli");
+const slimPkgDir = path.join(repoRoot, "npm", "aran-cli-slim");
 const binariesDir = path.join(mainPkgDir, "binaries");
 
 export const TARGETS = [
@@ -25,6 +27,7 @@ function parseArgs(argv) {
     onlyCurrent: false,
     skipGo: false,
     prebuiltDir: "",
+    checksumsOut: "",
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -36,6 +39,8 @@ function parseArgs(argv) {
       opts.version = argv[++i].replace(/^v/, "");
     } else if (a === "--prebuilt-dir" && argv[i + 1]) {
       opts.prebuiltDir = path.resolve(argv[++i]);
+    } else if (a === "--checksums-out" && argv[i + 1]) {
+      opts.checksumsOut = path.resolve(argv[++i]);
     }
   }
   return opts;
@@ -43,23 +48,23 @@ function parseArgs(argv) {
 
 function readGoVersion() {
   const mainGo = fs.readFileSync(path.join(repoRoot, "cmd", "aran-cli", "main.go"), "utf8");
-  const match = mainGo.match(/const\s+version\s*=\s*"([^"]+)"/);
+  const match = mainGo.match(/(?:const|var)\s+version\s*=\s*"([^"]+)"/);
   if (!match) {
     throw new Error("Could not find `const version = \"...\"` in cmd/aran-cli/main.go");
   }
   return match[1];
 }
 
-function compileTypeScriptLauncher() {
-  const srcDir = path.join(mainPkgDir, "src");
-  const distDir = path.join(mainPkgDir, "dist");
-  const binDir = path.join(mainPkgDir, "bin");
+function compilePackageLauncher(pkgDir, binFileName) {
+  const srcDir = path.join(pkgDir, "src");
+  const distDir = path.join(pkgDir, "dist");
+  const binDir = path.join(pkgDir, "bin");
   fs.mkdirSync(distDir, { recursive: true });
   fs.mkdirSync(binDir, { recursive: true });
 
   let usedTsc = false;
   try {
-    execFileSync(process.platform === "win32" ? "tsc.cmd" : "tsc", ["-p", path.join(mainPkgDir, "tsconfig.json")], {
+    execFileSync(process.platform === "win32" ? "tsc.cmd" : "tsc", ["-p", path.join(pkgDir, "tsconfig.json")], {
       stdio: "inherit",
     });
     usedTsc = true;
@@ -81,21 +86,21 @@ function compileTypeScriptLauncher() {
     }
   }
 
-  const binEntry = path.join(binDir, "aran-cli.js");
+  const binEntry = path.join(binDir, binFileName);
   fs.writeFileSync(binEntry, "#!/usr/bin/env node\nimport \"../dist/cli.js\";\n", "utf8");
   if (process.platform !== "win32") {
     fs.chmodSync(binEntry, 0o755);
   }
-  console.log(`[build] Compiled TypeScript launcher (${usedTsc ? "tsc" : "node stripTypeScriptTypes"})`);
+  console.log(`[build] Compiled ${path.basename(pkgDir)} TS launcher (${usedTsc ? "tsc" : "node stripTypeScriptTypes"})`);
 }
 
-function syncPackageJson(version) {
-  const pkgPath = path.join(mainPkgDir, "package.json");
+function syncPackageJson(pkgDir, version) {
+  const pkgPath = path.join(pkgDir, "package.json");
   const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
   pkg.version = version;
   delete pkg.optionalDependencies;
   fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + "\n", "utf8");
-  console.log(`[build] Synced npm/aran-cli/package.json -> v${version}`);
+  console.log(`[build] Synced ${path.relative(repoRoot, pkgPath)} -> v${version}`);
 }
 
 function buildTarget(target, opts) {
@@ -129,12 +134,29 @@ function buildTarget(target, opts) {
   }
 }
 
+function writeChecksums(targets, outPath) {
+  const lines = [];
+  for (const target of targets) {
+    const binPath = path.join(binariesDir, target.fileName);
+    if (!fs.existsSync(binPath)) continue;
+    const hash = crypto.createHash("sha256").update(fs.readFileSync(binPath)).digest("hex");
+    lines.push(`${hash}  ${target.fileName}`);
+  }
+  if (lines.length > 0) {
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, lines.join("\n") + "\n", "utf8");
+    console.log(`[build] Wrote ${lines.length} SHA-256 checksum(s) -> ${path.relative(repoRoot, outPath)}`);
+  }
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   const version = opts.version || readGoVersion();
 
-  compileTypeScriptLauncher();
-  syncPackageJson(version);
+  compilePackageLauncher(mainPkgDir, "aran-cli.js");
+  compilePackageLauncher(slimPkgDir, "aran-cli-slim.js");
+  syncPackageJson(mainPkgDir, version);
+  syncPackageJson(slimPkgDir, version);
 
   if (!opts.skipGo && !opts.onlyCurrent) {
     fs.rmSync(binariesDir, { recursive: true, force: true });
@@ -152,7 +174,11 @@ function main() {
     buildTarget(target, opts);
   }
 
-  console.log(`[build] Done (v${version}, ${selected.length} bundled binary/binaries ready in npm/aran-cli/binaries).`);
+  if (opts.checksumsOut) {
+    writeChecksums(selected, opts.checksumsOut);
+  }
+
+  console.log(`[build] Done (v${version}, ${selected.length} bundled binary/binaries + slim launcher ready).`);
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

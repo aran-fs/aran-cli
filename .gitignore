@@ -11,6 +11,8 @@ coverage.html
 /npm/aran-cli/binaries/
 /npm/aran-cli/bin/
 /npm/aran-cli/dist/*.js
+/npm/aran-cli-slim/bin/
+/npm/aran-cli-slim/dist/*.js
 *.tgz
 node_modules/
 

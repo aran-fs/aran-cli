@@ -7,6 +7,7 @@ import { TARGETS } from "./build.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const mainPkgDir = path.resolve(__dirname, "..", "aran-cli");
+const slimPkgDir = path.resolve(__dirname, "..", "aran-cli-slim");
 const binariesDir = path.join(mainPkgDir, "binaries");
 
 function parseArgs(argv) {
@@ -16,6 +17,7 @@ function parseArgs(argv) {
     otp: "",
     registry: "https://registry.npmjs.org/",
     provenance: false,
+    only: "all", // all | fat | slim
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -29,22 +31,15 @@ function parseArgs(argv) {
       opts.otp = argv[++i];
     } else if (a === "--registry" && argv[i + 1]) {
       opts.registry = argv[++i];
+    } else if (a === "--only" && argv[i + 1]) {
+      opts.only = argv[++i];
     }
   }
   return opts;
 }
 
-function main() {
-  const opts = parseArgs(process.argv.slice(2));
-  const pkg = JSON.parse(fs.readFileSync(path.join(mainPkgDir, "package.json"), "utf8"));
-
-  for (const t of TARGETS) {
-    const binPath = path.join(binariesDir, t.fileName);
-    if (!fs.existsSync(binPath)) {
-      throw new Error(`Missing bundled binary ${t.fileName} in ${binariesDir}. Run: node npm/scripts/build.mjs`);
-    }
-  }
-
+function publishOne(pkgDir, opts) {
+  const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"));
   const args = ["publish", "--access", "public", "--registry", opts.registry];
   if (opts.dryRun) args.push("--dry-run");
   if (opts.tag) args.push("--tag", opts.tag);
@@ -53,8 +48,30 @@ function main() {
 
   console.log(`\n[publish] ${pkg.name}@${pkg.version} (${opts.dryRun ? "dry-run" : opts.registry})`);
   const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
-  execFileSync(npmCmd, args, { cwd: mainPkgDir, stdio: "inherit", shell: process.platform === "win32" });
-  console.log(`\n[publish] Completed (${opts.dryRun ? "dry-run" : "live"}) for ${pkg.name}@${pkg.version}.`);
+  execFileSync(npmCmd, args, { cwd: pkgDir, stdio: "inherit", shell: process.platform === "win32" });
+}
+
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+
+  if (opts.only === "all" || opts.only === "fat") {
+    for (const t of TARGETS) {
+      const binPath = path.join(binariesDir, t.fileName);
+      if (!fs.existsSync(binPath)) {
+        throw new Error(`Missing bundled binary ${t.fileName} in ${binariesDir}. Run: node npm/scripts/build.mjs`);
+      }
+    }
+    publishOne(mainPkgDir, opts);
+  }
+
+  if (opts.only === "all" || opts.only === "slim") {
+    if (!fs.existsSync(path.join(slimPkgDir, "dist", "cli.js"))) {
+      throw new Error("Missing built aran-cli-slim launcher. Run: node npm/scripts/build.mjs");
+    }
+    publishOne(slimPkgDir, opts);
+  }
+
+  console.log(`\n[publish] Completed (${opts.dryRun ? "dry-run" : "live"}, scope=${opts.only}).`);
 }
 
 main();
