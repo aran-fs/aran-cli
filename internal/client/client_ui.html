@@ -675,13 +675,13 @@ async function loadTree(p, refresh=false){
     tbody.innerHTML = res.entries.map(e=>{
       if(e.is_dir){
         return `<tr>
-          <td><a href="javascript:void(0)" onclick="loadTree('${esc(e.path)}')">📁 <strong>${esc(e.name)}</strong></a></td>
+          <td><a href="javascript:void(0)" data-action="open" data-path="${esc(e.path)}">📁 <strong>${esc(e.name)}</strong></a></td>
           <td><span class="pill">目录</span></td>
           <td class="muted">-</td>
           <td class="muted">${fmtTime(e.updated_at)}</td>
           <td style="text-align:right">
-            <button class="sec sm" onclick="promptMove('${esc(e.path)}')">移动</button>
-            <button class="danger sm" onclick="delNode('${esc(e.path)}')">删除</button>
+            <button class="sec sm" data-action="move" data-path="${esc(e.path)}">移动</button>
+            <button class="danger sm" data-action="del" data-path="${esc(e.path)}">删除</button>
           </td>
         </tr>`;
       }
@@ -693,11 +693,11 @@ async function loadTree(p, refresh=false){
         <td>${fmtBytes(e.size_bytes)}</td>
         <td class="muted">${fmtTime(e.updated_at)}</td>
         <td style="text-align:right;white-space:nowrap">
-          <button class="sm" onclick="previewLocal('${esc(encPath)}','${esc(e.name)}','${esc(e.content_type||'')}')">本地解密预览</button>
+          <button class="sm" data-action="preview" data-enc="${esc(encPath)}" data-name="${esc(e.name)}" data-ct="${esc(e.content_type||'')}">本地解密预览</button>
           <a class="pill ok" style="padding:4px 9px" href="${encPath}" download="${esc(e.name)}">解密下载</a>
           <a class="pill" style="padding:4px 9px" href="${rawUrl}" download="${esc(e.name)}.Aran">.Aran</a>
-          <button class="sec sm" onclick="promptMove('${esc(e.path)}')">移动</button>
-          <button class="danger sm" onclick="delNode('${esc(e.path)}')">删除</button>
+          <button class="sec sm" data-action="move" data-path="${esc(e.path)}">移动</button>
+          <button class="danger sm" data-action="del" data-path="${esc(e.path)}">删除</button>
         </td>
       </tr>`;
     }).join('');
@@ -708,21 +708,35 @@ async function loadTree(p, refresh=false){
 
 function renderCrumb(){
   const parts = curPath.split('/').filter(Boolean);
-  let html = `<a href="javascript:void(0)" onclick="loadTree('/')">/</a>`;
+  let html = `<a href="javascript:void(0)" data-action="open" data-path="/">/</a>`;
   let acc = '';
   for(const part of parts){
     acc += '/' + part;
-    html += ` <span class="muted">/</span> <a href="javascript:void(0)" onclick="loadTree('${esc(acc)}')">${esc(part)}</a>`;
+    html += ` <span class="muted">/</span> <a href="javascript:void(0)" data-action="open" data-path="${esc(acc)}">${esc(part)}</a>`;
   }
   document.getElementById('crumb').innerHTML = html;
 }
+
+document.getElementById('fileRows').addEventListener('click', (ev)=>{
+  const el = ev.target.closest('[data-action]');
+  if(!el) return;
+  const act = el.dataset.action;
+  if(act==='open') loadTree(el.dataset.path);
+  else if(act==='move') promptMove(el.dataset.path);
+  else if(act==='del') delNode(el.dataset.path);
+  else if(act==='preview') previewLocal(el.dataset.enc, el.dataset.name, el.dataset.ct);
+});
+document.getElementById('crumb').addEventListener('click', (ev)=>{
+  const el = ev.target.closest('[data-action="open"]');
+  if(el) loadTree(el.dataset.path);
+});
 
 function previewLocal(encPath, name, ct){
   let body = '';
   if(ct.startsWith('video/')) body = `<video controls autoplay style="width:100%;max-height:60vh;border-radius:10px;background:#000" src="${encPath}"></video>`;
   else if(ct.startsWith('audio/')) body = `<audio controls autoplay style="width:100%" src="${encPath}"></audio>`;
   else if(ct.startsWith('image/')) body = `<img style="max-width:100%;max-height:65vh;border-radius:10px" src="${encPath}" />`;
-  else if(ct.startsWith('text/') || ct.includes('json')) body = `<iframe style="width:100%;height:55vh;border:1px solid var(--line);border-radius:8px;background:#0b1020" src="${encPath}"></iframe>`;
+  else if(ct.startsWith('text/') || ct.includes('json')) body = `<iframe sandbox="" style="width:100%;height:55vh;border:1px solid var(--line);border-radius:8px;background:#0b1020" src="${encPath}"></iframe>`;
   else body = `<p class="muted">此文件类型 (<code>${esc(ct)}</code>) 建议点击下方按钮下载查看。</p>`;
   openModal(`
     <div class="row" style="justify-content:space-between;margin-bottom:10px">

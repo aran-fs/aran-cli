@@ -717,9 +717,13 @@ func (f *localWebDAVFS) OpenFile(ctx context.Context, name string, flag int, _ o
 		if err != nil {
 			return nil, err
 		}
+		f.srv.mu.RLock()
+		capturedVault := f.srv.vaultSlug
+		f.srv.mu.RUnlock()
 		return &localWriteFile{
 			fs:      f,
 			ctx:     ctx,
+			vault:   capturedVault,
 			logical: logical,
 			tmp:     tmp,
 		}, nil
@@ -1019,6 +1023,7 @@ func (f *localDecryptedReadFile) Stat() (os.FileInfo, error)         { return f.
 type localWriteFile struct {
 	fs      *localWebDAVFS
 	ctx     context.Context
+	vault   string
 	logical string
 	tmp     *os.File
 	written int64
@@ -1037,18 +1042,35 @@ func (f *localWriteFile) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (f *localWriteFile) Close() error {
-	if f.closed {
+func (f *localWriteFile) targetVault() string {
+	if f.vault != "" {
+		return f.vault
+	}
+	f.fs.srv.mu.RLock()
+	defer f.fs.srv.mu.RUnlock()
+	return f.fs.srv.vaultSlug
+}
+
+func (f *localWriteFile) vaultInfoFor(vault string) *VaultInfo {
+	f.fs.srv.mu.RLock()
+	defer f.fs.srv.mu.RUnlock()
+	if f.fs.srv.bundle == nil {
 		return nil
 	}
-	f.closed = true
-	tmpPath := f.tmp.Name()
-	defer os.Remove(tmpPath)
-	defer f.tmp.Close()
+	for i := range f.fs.srv.bundle.Vaults {
+		if f.fs.srv.bundle.Vaults[i].Slug == vault {
+			v := f.fs.srv.bundle.Vaults[i]
+			return &v
+		}
+	}
+	return nil
+}
 
+func (f *localWriteFile) commit() error {
 	if _, err := f.tmp.Seek(0, io.SeekStart); err != nil {
 		return err
 	}
+	vault := f.targetVault()
 
 	if f.fs.rawMode {
 		raw, err := io.ReadAll(f.tmp)
@@ -1058,7 +1080,7 @@ func (f *localWriteFile) Close() error {
 		if _, err := aran.ParseManifest(raw); err != nil {
 			return fmt.Errorf("invalid .Aran manifest: %w", err)
 		}
-		if _, err := f.fs.srv.api.PutManifest(f.ctx, f.fs.srv.vaultSlug, f.logical, raw); err != nil {
+		if _, err := f.fs.srv.api.PutManifest(f.ctx, vault, f.logical, raw); err != nil {
 			return err
 		}
 		f.fs.srv.InvalidateTreeCache()
@@ -1069,7 +1091,7 @@ func (f *localWriteFile) Close() error {
 	method := "AES"
 	blockSize := aran.DefaultBlockSize
 	var key []byte
-	if vi := f.fs.srv.currentVaultInfo(); vi != nil {
+	if vi := f.vaultInfoFor(vault); vi != nil {
 		if vi.DefaultMethod != "" {
 			method = vi.DefaultMethod
 		}
@@ -1088,9 +1110,20 @@ func (f *localWriteFile) Close() error {
 	if err != nil {
 		return err
 	}
-	if _, err := f.fs.srv.api.PutManifest(f.ctx, f.fs.srv.vaultSlug, f.logical, rawManifest); err != nil {
+	if _, err := f.fs.srv.api.PutManifest(f.ctx, vault, f.logical, rawManifest); err != nil {
 		return err
 	}
 	f.fs.srv.InvalidateTreeCache()
 	return nil
+}
+
+func (f *localWriteFile) Close() error {
+	if f.closed {
+		return nil
+	}
+	f.closed = true
+	tmpPath := f.tmp.Name()
+	defer os.Remove(tmpPath)
+	defer f.tmp.Close()
+	return f.commit()
 }

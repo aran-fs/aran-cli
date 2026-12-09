@@ -403,10 +403,15 @@ func (w *winfspAranFS) OpenFile(name string, flag int, perm os.FileMode) (gofs.F
 				}
 			}
 		}
+		w.srv.mu.RLock()
+		capturedVault := w.srv.vaultSlug
+		w.srv.mu.RUnlock()
 		return &winfspWriteFile{
 			dav:     w.dav,
+			vault:   capturedVault,
 			logical: logical,
 			tmp:     tmp,
+			dirty:   flag&(os.O_CREATE|os.O_TRUNC) != 0,
 		}, nil
 	}
 
@@ -573,22 +578,81 @@ func (f *winfspReadFile) Truncate(int64) error               { return os.ErrPerm
 type winfspWriteFile struct {
 	mu      sync.Mutex
 	dav     *localWebDAVFS
+	vault   string
 	logical string
 	tmp     *os.File
+	dirty   bool
 	closed  bool
 }
 
-func (f *winfspWriteFile) Read(p []byte) (int, error)              { return f.tmp.Read(p) }
-func (f *winfspWriteFile) ReadAt(p []byte, off int64) (int, error) { return f.tmp.ReadAt(p, off) }
-func (f *winfspWriteFile) Write(p []byte) (int, error)             { return f.tmp.Write(p) }
-func (f *winfspWriteFile) WriteAt(p []byte, off int64) (int, error) {
-	return f.tmp.WriteAt(p, off)
+func (f *winfspWriteFile) Read(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tmp.Read(p)
 }
-func (f *winfspWriteFile) Seek(off int64, whence int) (int64, error) { return f.tmp.Seek(off, whence) }
-func (f *winfspWriteFile) Readdir(int) ([]os.FileInfo, error)        { return nil, os.ErrInvalid }
-func (f *winfspWriteFile) Sync() error                               { return f.tmp.Sync() }
-func (f *winfspWriteFile) Truncate(size int64) error                 { return f.tmp.Truncate(size) }
+func (f *winfspWriteFile) ReadAt(p []byte, off int64) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tmp.ReadAt(p, off)
+}
+func (f *winfspWriteFile) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, err := f.tmp.Write(p)
+	if n > 0 {
+		f.dirty = true
+	}
+	return n, err
+}
+func (f *winfspWriteFile) WriteAt(p []byte, off int64) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n, err := f.tmp.WriteAt(p, off)
+	if n > 0 {
+		f.dirty = true
+	}
+	return n, err
+}
+func (f *winfspWriteFile) Seek(off int64, whence int) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.tmp.Seek(off, whence)
+}
+func (f *winfspWriteFile) Readdir(int) ([]os.FileInfo, error) { return nil, os.ErrInvalid }
+func (f *winfspWriteFile) Sync() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.tmp.Sync(); err != nil {
+		return err
+	}
+	if !f.dirty || f.closed {
+		return nil
+	}
+	lw := &localWriteFile{
+		fs:      f.dav,
+		ctx:     context.Background(),
+		vault:   f.vault,
+		logical: f.logical,
+		tmp:     f.tmp,
+	}
+	if err := lw.commit(); err != nil {
+		return err
+	}
+	f.dirty = false
+	return nil
+}
+func (f *winfspWriteFile) Truncate(size int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.tmp.Truncate(size); err != nil {
+		return err
+	}
+	f.dirty = true
+	return nil
+}
 func (f *winfspWriteFile) Stat() (os.FileInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	st, err := f.tmp.Stat()
 	if err != nil {
 		return nil, err
@@ -607,13 +671,26 @@ func (f *winfspWriteFile) Close() error {
 		return nil
 	}
 	f.closed = true
+	dirty := f.dirty
+	f.dirty = false
 	f.mu.Unlock()
 
+	if !dirty {
+		tmpPath := f.tmp.Name()
+		err := f.tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
 	lw := &localWriteFile{
 		fs:      f.dav,
 		ctx:     context.Background(),
+		vault:   f.vault,
 		logical: f.logical,
 		tmp:     f.tmp,
 	}
-	return lw.Close()
+	err := lw.Close()
+	if err != nil {
+		log.Printf("[winfsp] remote commit failed for %s: %v", f.logical, err)
+	}
+	return err
 }

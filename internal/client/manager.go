@@ -161,8 +161,14 @@ func (m *Manager) MountLocal(mountPoint, driver, mode string, readOnly bool) (*M
 	}
 	davURL := "http://" + localConnectAddr(bound) + "/"
 	mode = strings.ToLower(strings.TrimSpace(mode))
+	ls.mu.RLock()
+	srvMode := ls.mode
+	ls.mu.RUnlock()
 	if mode == "raw" {
-		davURL = "http://" + localConnectAddr(bound) + "/raw/"
+		// In raw-only server mode, raw manifests are served directly at "/"; in both mode, at "/raw/".
+		if srvMode != "raw" {
+			davURL = "http://" + localConnectAddr(bound) + "/raw/"
+		}
 	} else {
 		mode = "decrypted"
 	}
@@ -190,8 +196,11 @@ func (m *Manager) MountLocal(mountPoint, driver, mode string, readOnly bool) (*M
 	m.mu.Unlock()
 
 	if h.WaitCh != nil {
+		origCh := h.WaitCh
+		forwardCh := make(chan error, 1)
+		h.WaitCh = forwardCh
 		go func(handle *MountHandle) {
-			err := <-handle.WaitCh
+			err := <-origCh
 			m.mu.Lock()
 			if m.mountHandle == handle {
 				m.mountHandle = nil
@@ -200,6 +209,8 @@ func (m *Manager) MountLocal(mountPoint, driver, mode string, readOnly bool) (*M
 				}
 			}
 			m.mu.Unlock()
+			forwardCh <- err
+			close(forwardCh)
 		}(h)
 	}
 	return h, nil

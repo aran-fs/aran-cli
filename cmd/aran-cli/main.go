@@ -26,7 +26,7 @@ import (
 	"github.com/aran-fs/aran-cli/internal/client"
 )
 
-var version = "0.6.1"
+var version = "0.6.2"
 
 func main() {
 	// Launching with no arguments (e.g. double-clicking aran-client-gui.exe) starts resident system tray mode.
@@ -158,6 +158,19 @@ func cmdTray(args []string) error {
 	})
 }
 
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	host = strings.Trim(strings.ToLower(strings.TrimSpace(host)), "[]")
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func startManagerHTTP(ctx context.Context, prof *client.Profile, profilePath, listen, vault, mode, cacheDir, cacheMem, cacheDisk, auth string) (*client.Manager, *http.Server, string, error) {
 	var authUser, authPass string
 	if auth != "" {
@@ -174,6 +187,9 @@ func startManagerHTTP(ctx context.Context, prof *client.Profile, profilePath, li
 	}
 	if addr == "" {
 		addr = "127.0.0.1:18080"
+	}
+	if !isLoopbackListenAddr(addr) && authUser == "" && authPass == "" {
+		return nil, nil, "", fmt.Errorf("拒绝无认证监听非回环地址 %q：请传 --auth user:pass 或绑定 127.0.0.1", addr)
 	}
 
 	ln, err := net.Listen("tcp", addr)
@@ -719,11 +735,15 @@ func cmdMount(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	mode := "both"
-	if *rawMode {
-		mode = "raw"
+	mountListen := strings.TrimSpace(*listen)
+	if mountListen == "" {
+		if prof.Bundle != nil && prof.Bundle.Config != nil && isLoopbackListenAddr(prof.Bundle.Config.WebDAVListen) {
+			mountListen = prof.Bundle.Config.WebDAVListen
+		} else {
+			mountListen = "127.0.0.1:18080"
+		}
 	}
-	mgr, httpSrv, boundAddr, err := startManagerHTTP(ctx, prof, *profilePath, *listen, *vault, mode, *cacheDir, *cacheMem, *cacheDisk, "")
+	mgr, httpSrv, boundAddr, err := startManagerHTTP(ctx, prof, *profilePath, mountListen, *vault, "both", *cacheDir, *cacheMem, *cacheDisk, "")
 	if err != nil {
 		return err
 	}

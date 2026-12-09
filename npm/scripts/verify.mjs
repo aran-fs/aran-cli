@@ -16,28 +16,39 @@ const mainPkgDir = path.resolve(__dirname, "..", "aran-cli");
 const slimPkgDir = path.resolve(__dirname, "..", "aran-cli-slim");
 const binariesDir = path.join(mainPkgDir, "binaries");
 
-function runCmd(cmd, args, opts = {}) {
-  const isWin = process.platform === "win32";
-  return execFileSync(cmd, args, {
+function resolveNpmTool(tool) {
+  if (process.platform !== "win32") {
+    return { cmd: tool, prefix: [] };
+  }
+  const nodeDir = path.dirname(process.execPath);
+  const script = path.join(nodeDir, "node_modules", "npm", "bin", `${tool}-cli.js`);
+  if (fs.existsSync(script)) {
+    return { cmd: process.execPath, prefix: [script] };
+  }
+  return { cmd: `${tool}.cmd`, prefix: [] };
+}
+
+function runNpmTool(tool, args, opts = {}) {
+  const { cmd, prefix } = resolveNpmTool(tool);
+  return execFileSync(cmd, [...prefix, ...args], {
     encoding: "utf8",
-    shell: isWin && /\.(cmd|bat)$/i.test(cmd),
+    shell: process.platform === "win32" && /\.cmd$/i.test(cmd),
     ...opts,
   });
 }
 
-async function runCmdAsync(cmd, args, opts = {}) {
-  const isWin = process.platform === "win32";
-  const { stdout } = await execFileAsync(cmd, args, {
+async function runNpmToolAsync(tool, args, opts = {}) {
+  const { cmd, prefix } = resolveNpmTool(tool);
+  const { stdout } = await execFileAsync(cmd, [...prefix, ...args], {
     encoding: "utf8",
-    shell: isWin && /\.(cmd|bat)$/i.test(cmd),
+    shell: process.platform === "win32" && /\.cmd$/i.test(cmd),
     ...opts,
   });
   return stdout;
 }
 
 function packToDir(pkgDir, destDir) {
-  const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
-  const out = runCmd(npmCmd, ["pack", "--pack-destination", destDir], { cwd: pkgDir });
+  const out = runNpmTool("npm", ["pack", "--pack-destination", destDir], { cwd: pkgDir });
   const tgzName = out.trim().split(/\r?\n/).pop().trim();
   return path.join(destDir, tgzName);
 }
@@ -97,9 +108,6 @@ async function main() {
   const mockSrv = await startMockReleaseServer(builtBin, target.fileName);
 
   try {
-    const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
-    const npxCmd = process.platform === "win32" ? "npx.cmd" : "npx";
-
     // 1. Verify self-contained fat package (aran-cli)
     const fatTgz = packToDir(mainPkgDir, packDir);
     console.log(`[verify] Packed fat package: ${path.basename(fatTgz)}`);
@@ -108,14 +116,14 @@ async function main() {
       JSON.stringify({ name: "aran-cli-fat-smoke", private: true, type: "module" }, null, 2),
       "utf8",
     );
-    runCmd(npmCmd, ["install", "--no-audit", "--no-fund", "--offline", fatTgz], { cwd: fatDir, stdio: "inherit" });
+    runNpmTool("npm", ["install", "--no-audit", "--no-fund", "--offline", fatTgz], { cwd: fatDir, stdio: "inherit" });
 
-    const verOut = runCmd(npxCmd, ["--no-install", "aran-cli", "--version"], { cwd: fatDir }).trim();
+    const verOut = runNpmTool("npx", ["--no-install", "aran-cli", "--version"], { cwd: fatDir }).trim();
     console.log(`[verify] npx aran-cli --version => ${verOut}`);
     if (!verOut.includes("aran-client")) {
       throw new Error(`Unexpected fat --version output: ${verOut}`);
     }
-    const aliasOut = runCmd(npxCmd, ["--no-install", "aran-client", "--version"], { cwd: fatDir }).trim();
+    const aliasOut = runNpmTool("npx", ["--no-install", "aran-client", "--version"], { cwd: fatDir }).trim();
     if (aliasOut !== verOut) {
       throw new Error(`Fat alias mismatch: ${aliasOut} != ${verOut}`);
     }
@@ -128,14 +136,14 @@ async function main() {
       JSON.stringify({ name: "aran-cli-slim-smoke", private: true, type: "module" }, null, 2),
       "utf8",
     );
-    runCmd(npmCmd, ["install", "--no-audit", "--no-fund", "--offline", slimTgz], { cwd: slimDir, stdio: "inherit" });
+    runNpmTool("npm", ["install", "--no-audit", "--no-fund", "--offline", slimTgz], { cwd: slimDir, stdio: "inherit" });
 
     const slimEnv = {
       ...process.env,
       ARAN_DOWNLOAD_BASE_URL: mockSrv.baseUrl,
       ARAN_CACHE_DIR: slimCacheDir,
     };
-    const slimOut1 = (await runCmdAsync(npxCmd, ["--no-install", "aran-cli-slim", "--version"], {
+    const slimOut1 = (await runNpmToolAsync("npx", ["--no-install", "aran-cli-slim", "--version"], {
       cwd: slimDir,
       env: slimEnv,
     })).trim();
@@ -144,7 +152,7 @@ async function main() {
       throw new Error(`Slim output mismatch: ${slimOut1} != ${verOut}`);
     }
 
-    const slimOut2 = (await runCmdAsync(npxCmd, ["--no-install", "aran-cli-slim", "--version"], {
+    const slimOut2 = (await runNpmToolAsync("npx", ["--no-install", "aran-cli-slim", "--version"], {
       cwd: slimDir,
       env: slimEnv,
     })).trim();
