@@ -45,6 +45,11 @@ type Manager struct {
 	mountHandle *MountHandle
 	mountMode   string
 	mountErr    string
+
+	warmMu     sync.RWMutex
+	warmActive bool
+	warmCancel context.CancelFunc
+	warmState  *WarmJobStatus
 }
 
 func NewManager(opts LocalServerOptions, boundAddr string) *Manager {
@@ -109,6 +114,7 @@ func (m *Manager) Shutdown() {
 	m.mountHandle = nil
 	ls := m.localSrv
 	m.mu.Unlock()
+	m.cancelWarmJob(false)
 	if mh != nil {
 		_ = mh.Unmount()
 	}
@@ -489,6 +495,12 @@ func (m *Manager) handleAPI(w http.ResponseWriter, r *http.Request) {
 		m.apiMove(w, r)
 	case sub == "/node" && r.Method == http.MethodDelete:
 		m.apiDelete(w, r)
+	case sub == "/warm" && r.Method == http.MethodGet:
+		m.apiWarmStatus(w, r)
+	case sub == "/warm" && r.Method == http.MethodPost:
+		m.apiWarmStart(w, r)
+	case sub == "/warm/cancel" && r.Method == http.MethodPost:
+		m.apiWarmCancel(w, r)
 	default:
 		writeLocalError(w, http.StatusNotFound, "unknown local api route")
 	}
@@ -627,6 +639,7 @@ func (m *Manager) apiStatus(w http.ResponseWriter, r *http.Request) {
 		"nfs":              ls.NFSStatus(),
 		"winfsp":           DetectWinFsp(),
 		"mount":            mountInfo,
+		"warm":             m.WarmStatus(),
 	})
 }
 
@@ -722,6 +735,7 @@ func (m *Manager) apiLogin(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.syncCancel = cancel
 	m.mu.Unlock()
+	m.cancelWarmJob(false)
 	if prevLS != nil {
 		prevLS.Close()
 	}
@@ -731,6 +745,7 @@ func (m *Manager) apiLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) apiLogout(w http.ResponseWriter, _ *http.Request) {
+	m.cancelWarmJob(true)
 	m.Shutdown()
 	m.mu.Lock()
 	m.localSrv = nil
@@ -1214,6 +1229,204 @@ func (m *Manager) apiDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	ls.InvalidateTreeCache()
 	writeLocalJSON(w, http.StatusOK, map[string]any{"deleted": p})
+}
+
+// WarmStatus returns a snapshot of the current or most recent background warm-up job (or nil if none).
+func (m *Manager) WarmStatus() *WarmJobStatus {
+	m.warmMu.RLock()
+	defer m.warmMu.RUnlock()
+	if m.warmState == nil {
+		return nil
+	}
+	cp := *m.warmState
+	if m.warmState.FinishedAt != nil {
+		f := *m.warmState.FinishedAt
+		cp.FinishedAt = &f
+	}
+	if m.warmState.Result != nil {
+		rCopy := *m.warmState.Result
+		if len(m.warmState.Result.Errors) > 0 {
+			rCopy.Errors = append([]string(nil), m.warmState.Result.Errors...)
+		}
+		cp.Result = &rCopy
+	}
+	return &cp
+}
+
+func (m *Manager) cancelWarmJob(clearState bool) bool {
+	m.warmMu.Lock()
+	wasActive := m.warmActive
+	cancel := m.warmCancel
+	m.warmCancel = nil
+	if clearState {
+		m.warmActive = false
+		m.warmState = nil
+	}
+	m.warmMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return wasActive
+}
+
+func (m *Manager) apiWarmStatus(w http.ResponseWriter, _ *http.Request) {
+	st := m.WarmStatus()
+	if st == nil {
+		writeLocalJSON(w, http.StatusOK, WarmJobStatus{Running: false})
+		return
+	}
+	writeLocalJSON(w, http.StatusOK, st)
+}
+
+func (m *Manager) apiWarmStart(w http.ResponseWriter, r *http.Request) {
+	ls := m.LocalServer()
+	if ls == nil {
+		writeLocalError(w, http.StatusUnauthorized, "not logged in")
+		return
+	}
+
+	var req struct {
+		Vault       string `json:"vault"`
+		Path        string `json:"path"`
+		Recursive   *bool  `json:"recursive"`
+		Mode        string `json:"mode"`
+		Concurrency int    `json:"concurrency"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeLocalError(w, http.StatusBadRequest, "invalid JSON request body: "+err.Error())
+		return
+	}
+	mode, err := NormalizeWarmMode(req.Mode)
+	if err != nil {
+		writeLocalError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	normPath, err := protocol.NormalizePath(req.Path)
+	if err != nil {
+		writeLocalError(w, http.StatusBadRequest, "invalid path: "+err.Error())
+		return
+	}
+	vault := strings.TrimSpace(req.Vault)
+	if vault == "" {
+		ls.mu.RLock()
+		vault = ls.vaultSlug
+		ls.mu.RUnlock()
+	}
+	recursive := true
+	if req.Recursive != nil {
+		recursive = *req.Recursive
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	now := time.Now()
+	jobID := fmt.Sprintf("warm-%d", now.UnixNano())
+
+	m.warmMu.Lock()
+	if m.warmActive {
+		m.warmMu.Unlock()
+		cancel()
+		writeLocalError(w, http.StatusConflict, "已有预热任务正在运行，请等待完成或先取消")
+		return
+	}
+	m.warmActive = true
+	m.warmCancel = cancel
+	m.warmState = &WarmJobStatus{
+		ID:        jobID,
+		Running:   true,
+		Vault:     vault,
+		Target:    normPath,
+		Mode:      mode,
+		Recursive: recursive,
+		StartedAt: now,
+		Progress: WarmProgress{
+			Phase:  "scanning",
+			Target: normPath,
+			Vault:  vault,
+			Mode:   mode,
+		},
+	}
+	initial := *m.warmState
+	m.warmMu.Unlock()
+
+	go func() {
+		defer cancel()
+		res, warmErr := WarmVaultWithServer(ctx, ls, WarmVaultOptions{
+			Vault:       vault,
+			Path:        normPath,
+			Recursive:   recursive,
+			Mode:        mode,
+			Concurrency: req.Concurrency,
+			OnProgress: func(p WarmProgress) {
+				m.warmMu.Lock()
+				if m.warmState != nil && m.warmState.ID == jobID {
+					m.warmState.Progress = p
+				}
+				m.warmMu.Unlock()
+			},
+		})
+
+		fin := time.Now()
+		m.warmMu.Lock()
+		defer m.warmMu.Unlock()
+		m.warmActive = false
+		m.warmCancel = nil
+		if m.warmState == nil || m.warmState.ID != jobID {
+			return
+		}
+		m.warmState.Running = false
+		m.warmState.FinishedAt = &fin
+		m.warmState.Result = res
+		if res != nil {
+			m.warmState.Target = res.Target
+			m.warmState.Progress = WarmProgress{
+				Phase:         "done",
+				Target:        res.Target,
+				Vault:         res.Vault,
+				Mode:          res.Mode,
+				DirsScanned:   res.DirsScanned,
+				FilesTotal:    res.FilesTotal,
+				FilesFailed:   res.FilesFailed,
+				BlocksTotal:   res.UniqueBlocks,
+				BlocksDone:    res.BlocksCached + res.BlocksFetched + res.BlocksFailed,
+				BlocksCached:  res.BlocksCached,
+				BlocksFetched: res.BlocksFetched,
+				BlocksHeaded:  res.BlocksHeaded,
+				BlocksFailed:  res.BlocksFailed,
+				BytesCached:   res.BytesCached,
+				BytesFetched:  res.BytesFetched,
+				ElapsedMs:     res.DurationMs,
+			}
+			if res.Mode == WarmModeCDN {
+				m.warmState.Progress.BlocksDone = res.BlocksHeaded + res.BlocksFailed
+			}
+			if m.warmState.Progress.BlocksDone > res.UniqueBlocks {
+				m.warmState.Progress.BlocksDone = res.UniqueBlocks
+			}
+		}
+		if warmErr != nil {
+			m.warmState.Error = warmErr.Error()
+			m.warmState.Progress.LastError = warmErr.Error()
+			if errors.Is(warmErr, context.Canceled) {
+				m.warmState.Progress.Phase = "cancelled"
+			} else {
+				m.warmState.Progress.Phase = "failed"
+			}
+		} else if res != nil && (res.BlocksFailed > 0 || res.FilesFailed > 0) {
+			msg := fmt.Sprintf("预热完成但有部分失败（%d 个文件错误，%d 个块失败）", res.FilesFailed, res.BlocksFailed)
+			m.warmState.Error = msg
+			m.warmState.Progress.LastError = msg
+			m.warmState.Progress.Phase = "failed"
+		} else {
+			m.warmState.Progress.Phase = "done"
+		}
+	}()
+
+	writeLocalJSON(w, http.StatusAccepted, initial)
+}
+
+func (m *Manager) apiWarmCancel(w http.ResponseWriter, _ *http.Request) {
+	cancelled := m.cancelWarmJob(false)
+	writeLocalJSON(w, http.StatusOK, map[string]any{"ok": true, "cancelled": cancelled})
 }
 
 func writeLocalJSON(w http.ResponseWriter, code int, v any) {

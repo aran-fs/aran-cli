@@ -69,6 +69,10 @@ npx aran-cli upload ./demo.mp4 /videos/demo.mp4 --method AES-GCM-DET
 # 4) Download & decrypt a file from your vault (local cache -> P2P -> CDN/BlockServer -> proxy)
 npx aran-cli download /videos/demo.mp4 ./demo-downloaded.mp4 --kem-private-key-file ./kem.priv
 
+# 5) Pre-warm a single file or entire directory into local cache (and optionally CDN edge)
+npx aran-cli warm /videos/series/
+npx aran-cli warm /videos/demo.mp4 --mode both --concurrency 8
+
 # Export/import raw .Aran manifest only:
 npx aran-cli download /videos/demo.mp4 ./demo.mp4.Aran --raw
 ```

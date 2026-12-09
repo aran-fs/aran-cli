@@ -524,3 +524,75 @@ func (f *CachingBlockFetcher) UploadBlock(ctx context.Context, ciphertext []byte
 	}
 	return "", fmt.Errorf("no writable block source available")
 }
+
+// WarmBlockHead issues an HTTP HEAD request against direct CDN/BlockServer sources to warm edge caches without downloading the ciphertext body into local disk cache.
+func (f *CachingBlockFetcher) WarmBlockHead(ctx context.Context, hash string) error {
+	if err := aran.ValidateHash(hash); err != nil {
+		return err
+	}
+	hash = strings.ToUpper(hash)
+
+	f.mu.RLock()
+	if f.closed {
+		f.mu.RUnlock()
+		return fmt.Errorf("block fetcher is closed")
+	}
+	sources := append([]BlockSourceInfo(nil), f.sources...)
+	f.mu.RUnlock()
+
+	var attempted int
+	var lastErr error
+	for _, src := range sources {
+		base := strings.TrimRight(strings.TrimSpace(src.Endpoint), "/")
+		if base == "" {
+			continue
+		}
+		var u string
+		switch src.Kind {
+		case protocol.BlockSourceBlockServer:
+			if src.UsePublicMeta {
+				u = base + "/meta/" + hash
+			} else {
+				u = base + "/v1/blocks/" + hash
+			}
+		case protocol.BlockSourceCDN:
+			u = base + "/" + hash
+		default:
+			continue
+		}
+		attempted++
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
+		if err != nil {
+			lastErr = fmt.Errorf("head %s: %w", src.Name, err)
+			continue
+		}
+		if src.APIKey != "" {
+			req.Header.Set("Authorization", "Bearer "+src.APIKey)
+		}
+		for k, v := range src.ExtraHeaders {
+			req.Header.Set(k, v)
+		}
+		resp, err := f.httpClient.Do(req)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			lastErr = fmt.Errorf("head %s: %w", src.Name, err)
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			return nil
+		}
+		lastErr = fmt.Errorf("head %s: HTTP %d", src.Name, resp.StatusCode)
+	}
+	if attempted == 0 {
+		return fmt.Errorf("no direct CDN/BlockServer source configured for HEAD warm-up")
+	}
+	if lastErr != nil {
+		return fmt.Errorf("head warm block %s failed: %w", hash, lastErr)
+	}
+	return fmt.Errorf("head warm block %s failed", hash)
+}
+

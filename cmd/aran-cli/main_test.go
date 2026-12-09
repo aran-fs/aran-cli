@@ -3,14 +3,17 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/aran-fs/aran-cli/internal/client"
@@ -252,3 +255,108 @@ func TestStartManagerHTTPNoAuthOptIn(t *testing.T) {
 		t.Fatalf("expected 200 for /_ui/ with LAN Host header, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestCmdWarmLocalAndCDNModes(t *testing.T) {
+	if err := cmdWarm([]string{"--help"}); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("expected flag.ErrHelp for --help, got %v", err)
+	}
+	if err := cmdWarm([]string{"--mode", "invalid-mode", "/tmp"}); err == nil || !strings.Contains(err.Error(), "unsupported warm mode") {
+		t.Fatalf("expected invalid --mode error, got %v", err)
+	}
+
+	tmp := t.TempDir()
+	inPath := filepath.Join(tmp, "sample.bin")
+	if err := os.WriteFile(inPath, bytes.Repeat([]byte("cli-warm-test-"), 100), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifestDir := filepath.Join(tmp, "manifests")
+	poolDir := filepath.Join(tmp, "pool")
+	if err := os.MkdirAll(manifestDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	aranPath := filepath.Join(manifestDir, "sample.bin.Aran")
+	if _, err := client.EncryptLocalFile(context.Background(), client.LocalEncryptOptions{
+		InputPath:  inPath,
+		OutputPath: aranPath,
+		PoolDir:    poolDir,
+		Method:     "AES-GCM-DET",
+		BlockSize:  512,
+		Password:   "cli-warm-pw",
+	}); err != nil {
+		t.Fatalf("EncryptLocalFile: %v", err)
+	}
+
+	var getHits, headHits atomic.Int64
+	cdnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := strings.ToUpper(strings.TrimPrefix(r.URL.Path, "/"))
+		blk, err := os.ReadFile(filepath.Join(poolDir, h))
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Method == http.MethodHead {
+			headHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		if r.Method == http.MethodGet {
+			getHits.Add(1)
+			_, _ = w.Write(blk)
+			return
+		}
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	}))
+	defer cdnSrv.Close()
+
+	runWithCapturedStdout := func(fn func() error) ([]byte, error) {
+		old := os.Stdout
+		rPipe, wPipe, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdout = wPipe
+		outCh := make(chan []byte, 1)
+		go func() {
+			b, _ := io.ReadAll(rPipe)
+			outCh <- b
+		}()
+		runErr := fn()
+		_ = wPipe.Close()
+		os.Stdout = old
+		return <-outCh, runErr
+	}
+
+	// 1. Local warm mode with --json
+	cacheDir := filepath.Join(tmp, "cli-cache")
+	outJSON, err := runWithCapturedStdout(func() error {
+		return cmdWarm([]string{"--mode", "local", "--cdn", cdnSrv.URL, "--cache-dir", cacheDir, "--json", manifestDir})
+	})
+	if err != nil {
+		t.Fatalf("cmdWarm local mode failed: %v", err)
+	}
+	var localRes client.WarmResult
+	if err := json.Unmarshal(outJSON, &localRes); err != nil {
+		t.Fatalf("decode JSON output: %v\nraw=%s", err, string(outJSON))
+	}
+	if localRes.FilesTotal != 1 || localRes.BlocksFetched == 0 || localRes.BlocksFailed != 0 || getHits.Load() == 0 {
+		t.Fatalf("unexpected local cmdWarm result: %+v gets=%d", localRes, getHits.Load())
+	}
+
+	// 2. CDN-only warm mode issues HEADs and zero GETs
+	getHits.Store(0)
+	headHits.Store(0)
+	outCDN, err := runWithCapturedStdout(func() error {
+		return cmdWarm([]string{"--mode", "cdn", "--cdn", cdnSrv.URL, "--cache-dir", "-", "--json", manifestDir})
+	})
+	if err != nil {
+		t.Fatalf("cmdWarm cdn mode failed: %v", err)
+	}
+	var cdnRes client.WarmResult
+	if err := json.Unmarshal(outCDN, &cdnRes); err != nil {
+		t.Fatalf("decode CDN JSON output: %v\nraw=%s", err, string(outCDN))
+	}
+	if cdnRes.BlocksHeaded != localRes.UniqueBlocks || cdnRes.BlocksFetched != 0 || getHits.Load() != 0 || headHits.Load() != int64(localRes.UniqueBlocks) {
+		t.Fatalf("unexpected cdn cmdWarm result: %+v gets=%d heads=%d", cdnRes, getHits.Load(), headHits.Load())
+	}
+}
+

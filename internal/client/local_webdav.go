@@ -881,6 +881,31 @@ func (f *localWebDAVFS) OpenFile(ctx context.Context, name string, flag int, _ o
 	}, nil
 }
 
+func (s *LocalServer) cacheManifestBytes(vault string, node *TreeNode, manifestBytes []byte) {
+	if s == nil || node == nil || len(manifestBytes) == 0 {
+		return
+	}
+	mKey := vault + ":" + node.Path + "@" + node.ETag
+	s.dirCacheMu.Lock()
+	if s.manifestCache == nil {
+		s.manifestCache = make(map[string][]byte)
+	}
+	if _, exists := s.manifestCache[mKey]; !exists {
+		s.manifestOrder = append(s.manifestOrder, mKey)
+	}
+	s.manifestCache[mKey] = manifestBytes
+	for len(s.manifestOrder) > maxManifestCacheEntries {
+		oldest := s.manifestOrder[0]
+		s.manifestOrder = s.manifestOrder[1:]
+		delete(s.manifestCache, oldest)
+	}
+	s.dirCacheMu.Unlock()
+}
+
+func (s *LocalServer) WarmTarget(ctx context.Context, opts WarmVaultOptions) (*WarmResult, error) {
+	return WarmVaultWithServer(ctx, s, opts)
+}
+
 func (s *LocalServer) loadManifestForVault(ctx context.Context, vault string, node *TreeNode) ([]byte, error) {
 	if len(node.Manifest) > 0 {
 		return []byte(node.Manifest), nil
@@ -896,20 +921,7 @@ func (s *LocalServer) loadManifestForVault(ctx context.Context, vault string, no
 	if err != nil {
 		return nil, err
 	}
-	s.dirCacheMu.Lock()
-	if s.manifestCache == nil {
-		s.manifestCache = make(map[string][]byte)
-	}
-	if _, exists := s.manifestCache[mKey]; !exists {
-		s.manifestOrder = append(s.manifestOrder, mKey)
-	}
-	s.manifestCache[mKey] = manifestBytes
-	for len(s.manifestOrder) > maxManifestCacheEntries {
-		oldest := s.manifestOrder[0]
-		s.manifestOrder = s.manifestOrder[1:]
-		delete(s.manifestCache, oldest)
-	}
-	s.dirCacheMu.Unlock()
+	s.cacheManifestBytes(vault, node, manifestBytes)
 	return manifestBytes, nil
 }
 

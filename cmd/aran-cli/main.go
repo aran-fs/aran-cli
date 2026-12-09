@@ -83,6 +83,8 @@ func main() {
 		err = cmdInspect(args)
 	case "verify":
 		err = cmdVerify(args)
+	case "warm", "warmup", "preheat":
+		err = cmdWarm(args)
 	case "version", "-v", "--version":
 		fmt.Printf("aran-client %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 		return
@@ -124,6 +126,7 @@ func printUsage() {
   aran-client ls      [remote-path] [--vault ...] [--json]
   aran-client upload  <local-file> [remote-path] [--vault ...] [--method AES|AES-GCM|AES-GCM-DET|SM4|NONE] [--block-size 1MB] [--key ...] [--password ...|--password-file ...] [--kem-public-key ...|--kem-public-key-file ...] [--kem ml-kem-768|ml-kem-1024] [--raw]
   aran-client download <remote-path> [local-file] [--vault ...] [--key ...] [--password ...|--password-file ...] [--kem-private-key ...|--kem-private-key-file ...] [--raw]
+  aran-client warm    <remote-path|local-file-or-dir|url|aran://> [--vault ...] [--recursive=true] [--mode local|cdn|both] [--concurrency 4] [--cdn ...] [--cache-disk 4GB|80%%] [--json]
   aran-client keygen  [--kem ml-kem-768|ml-kem-1024] [--out-pub <pub.b64>] [--out-priv <priv.b64>] [--json]
   aran-client encrypt <local-file> [-o <out.Aran>] [--pool <meta-dir>] [--method AES-GCM-DET|AES-GCM|AES|SM4|NONE] [--block-size 4MB] [--key ...|--embed-key] [--password ...|--password-file ...] [--kem-public-key ...|--kem-public-key-file ...] [--kem ml-kem-768|ml-kem-1024]
   aran-client inspect <manifest-file-or-url> [--json]
@@ -1551,3 +1554,146 @@ func cmdVerify(args []string) error {
 		res.ManifestPath, res.VerifiedBlocks, res.UniqueBlocks, res.TotalBlocks)
 	return nil
 }
+
+func cmdWarm(args []string) error {
+	fs := flag.NewFlagSet("warm", flag.ContinueOnError)
+	profilePath := fs.String("profile", "", "配置文件路径")
+	vault := fs.String("vault", "", "仓库名（默认配置仓库）")
+	recursive := fs.Bool("recursive", true, "目录是否递归包含子目录")
+	mode := fs.String("mode", client.WarmModeLocal, "预热模式 (local=本地缓存 | cdn=仅边缘HEAD | both=两者)")
+	concurrency := fs.Int("concurrency", 4, "并发预热块工作协程数 (1-16)")
+	cdn := fs.String("cdn", "", "可选 CDN 基址（离线/URL 模式默认 https://cdn.ivjn.us）")
+	blockServer := fs.String("blockserver", "", "可选 BlockServer 地址")
+	publicMeta := fs.Bool("public-meta", false, "BlockServer 使用公开 /meta/<hash> 路径")
+	apiKey := fs.String("api-key", "", "可选 BlockServer API Key")
+	cacheDir := fs.String("cache-dir", "", "本地缓存目录（传 - 禁用磁盘缓存）")
+	cacheDisk := fs.String("cache-disk", "", "本地磁盘缓存上限（如 4GB 或 80%）")
+	cacheMem := fs.String("cache-mem", "", "本地内存缓存上限（如 128MB）")
+	quiet := fs.Bool("quiet", false, "静默输出进度")
+	asJSON := fs.Bool("json", false, "以 JSON 格式输出结果")
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
+
+	normMode, err := client.NormalizeWarmMode(*mode)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(*cacheMem) != "" {
+		if _, err := protocol.ParseByteSize(*cacheMem); err != nil {
+			return fmt.Errorf("无效的 --cache-mem %q: %w", *cacheMem, err)
+		}
+	}
+	if strings.TrimSpace(*cacheDisk) != "" {
+		if _, _, err := protocol.ParseDiskCacheLimit(*cacheDisk); err != nil {
+			return fmt.Errorf("无效的 --cache-disk %q: %w", *cacheDisk, err)
+		}
+	}
+
+	var vaultSet, cdnSet, bsSet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "vault":
+			vaultSet = true
+		case "cdn":
+			cdnSet = true
+		case "blockserver":
+			bsSet = true
+		}
+	})
+
+	target := ""
+	if fs.NArg() >= 1 {
+		target = fs.Arg(0)
+	} else if vaultSet {
+		target = "/"
+	} else {
+		return errors.New("用法: aran-cli warm <remote-path|local-file-or-dir|url|aran://> [--vault ...] [--recursive=true] [--mode local|cdn|both]")
+	}
+
+	var prog io.Writer
+	if !*quiet && !*asJSON {
+		prog = os.Stderr
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	useStandalone := false
+	if !vaultSet {
+		if client.IsAranURL(target) || strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") || cdnSet || bsSet {
+			useStandalone = true
+		} else if target != "/" {
+			if fi, statErr := os.Stat(target); statErr == nil {
+				if !strings.HasPrefix(target, "/") || protocol.HasAranSuffix(target) {
+					useStandalone = true
+				} else if fi.IsDir() {
+					if _, pErr := client.LoadProfile(*profilePath); pErr != nil {
+						useStandalone = true
+					}
+				}
+			}
+		}
+	}
+
+	var res *client.WarmResult
+	if useStandalone {
+		res, err = client.WarmSource(ctx, client.WarmSourceOptions{
+			Source:      target,
+			Recursive:   *recursive,
+			Mode:        normMode,
+			CDNEndpoint: *cdn,
+			BlockServer: *blockServer,
+			PublicMeta:  *publicMeta,
+			APIKey:      *apiKey,
+			CacheDir:    *cacheDir,
+			CacheDisk:   *cacheDisk,
+			CacheMem:    *cacheMem,
+			Concurrency: *concurrency,
+			Progress:    prog,
+		})
+	} else {
+		prof, pErr := client.LoadProfile(*profilePath)
+		if pErr != nil {
+			return fmt.Errorf("未登录，请先执行 aran-cli login（若需离线预热外部 URL/目录请传 --cdn 或本地相对路径）: %w", pErr)
+		}
+		res, err = client.WarmVault(ctx, prof, client.WarmVaultOptions{
+			Vault:       *vault,
+			Path:        target,
+			Recursive:   *recursive,
+			Mode:        normMode,
+			Concurrency: *concurrency,
+			Progress:    prog,
+		})
+	}
+	if err != nil {
+		return err
+	}
+
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		if eErr := enc.Encode(res); eErr != nil {
+			return eErr
+		}
+	} else {
+		vaultLabel := ""
+		if res.Vault != "" {
+			vaultLabel = fmt.Sprintf(" [%s]", res.Vault)
+		}
+		fmt.Printf("预热完成%s: %s (模式 %s, 耗时 %s)\n",
+			vaultLabel, res.Target, res.Mode, res.Duration.Round(time.Millisecond))
+		fmt.Printf("  扫描: %d 目录 / %d 文件 (失败 %d) | 清单条目: %d (去重唯一块: %d)\n",
+			res.DirsScanned, res.FilesTotal, res.FilesFailed, res.TotalEntries, res.UniqueBlocks)
+		fmt.Printf("  块统计: 本地命中 %d (%.2f MB) | 新拉取 %d (%.2f MB) | HEAD %d | 失败 %d\n",
+			res.BlocksCached, float64(res.BytesCached)/(1024*1024),
+			res.BlocksFetched, float64(res.BytesFetched)/(1024*1024),
+			res.BlocksHeaded, res.BlocksFailed)
+	}
+
+	if res.BlocksFailed > 0 || res.FilesFailed > 0 {
+		return fmt.Errorf("预热部分失败: %d 个文件错误, %d 个块失败", res.FilesFailed, res.BlocksFailed)
+	}
+	return nil
+}
+

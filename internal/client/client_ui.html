@@ -714,6 +714,12 @@
             <select id="vaultSel" onchange="switchVault()" style="padding:6px 10px;border-radius:8px"></select>
             <input id="fileFilter" class="search-input" type="text" placeholder="筛选当前目录文件名…" oninput="renderEntries()" />
             <button class="sec sm" type="button" onclick="loadTree(curPath, true)">刷新</button>
+            <select id="warmModeSel" title="预热模式" style="padding:6px 8px;border-radius:8px">
+              <option value="local">预热：本地缓存</option>
+              <option value="cdn">预热：仅CDN</option>
+              <option value="both">预热：本地+CDN</option>
+            </select>
+            <button id="btnWarmDir" class="sec sm" type="button" onclick="startWarm(curPath, true)">预热当前目录</button>
           </div>
           <div class="row">
             <button class="sec sm" id="btnMkdir" type="button" onclick="promptMkdir()">+ 新建文件夹</button>
@@ -735,6 +741,14 @@
         <div id="uploadBanner" class="upload-banner hidden">
           <span id="uploadText">正在上传…</span>
           <span id="uploadCount" class="pill blue">0/0</span>
+        </div>
+        <div id="warmBanner" class="upload-banner hidden">
+          <span id="warmText">正在预热…</span>
+          <span class="row" style="gap:8px">
+            <span id="warmPill" class="pill blue">0</span>
+            <button id="btnWarmCancel" class="sec sm" type="button" onclick="cancelWarm()">取消</button>
+            <button id="btnWarmClose" class="sec sm hidden" type="button" onclick="dismissWarmBanner()">关闭</button>
+          </span>
         </div>
 
         <div class="crumb" id="crumb"></div>
@@ -990,6 +1004,9 @@ let cfgBaseVersion = 0;
 let cfgDirty = false;
 let localMountBusy = false;
 let lastModalTrigger = null;
+let warmPollTimer = null;
+let dismissedWarmId = '';
+let lastWarmId = '';
 
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function fmtBytes(n){n=Number(n||0);if(n<1024)return n+' B';const u=['KiB','MiB','GiB','TiB'];let i=-1;do{n/=1024;i++;}while(n>=1024&&i<u.length-1);return n.toFixed(n>=10?1:2)+' '+u[i];}
@@ -1204,6 +1221,7 @@ function renderStatus(){
   document.getElementById('btnMkdir').disabled = !canWrite;
   document.getElementById('btnUploadPlain').disabled = !canWrite;
   document.getElementById('btnUploadAran').disabled = !canWrite;
+  renderWarmStatus(st.warm);
 
   const c = st.cache || {};
   const cfg = st.config || {};
@@ -1444,6 +1462,7 @@ function renderEntries(){
         <td class="muted">-</td>
         <td class="muted">${fmtTime(e.updated_at)}</td>
         <td style="text-align:right;white-space:nowrap">
+          <button class="sec xs" type="button" data-action="warm" data-path="${esc(e.path)}" data-dir="1">预热</button>
           <button class="sec xs" type="button" data-action="move" data-path="${esc(e.path)}"${writeDis}>移动</button>
           <button class="danger xs" type="button" data-action="del" data-path="${esc(e.path)}"${writeDis}>删除</button>
         </td>
@@ -1460,6 +1479,7 @@ function renderEntries(){
         <button class="xs" type="button" data-action="preview" data-vault="${esc(vault)}" data-path="${esc(e.path)}" data-name="${esc(e.name)}" data-ct="${esc(e.content_type||'')}">预览</button>
         <a class="act-link ok" href="${esc(dlUrl)}" download="${esc(e.name)}">下载</a>
         <a class="act-link" href="${esc(rawUrl)}" download="${esc(e.name)}.Aran">.Aran</a>
+        <button class="sec xs" type="button" data-action="warm" data-path="${esc(e.path)}" data-dir="0">预热</button>
         <button class="sec xs" type="button" data-action="move" data-path="${esc(e.path)}"${writeDis}>移动</button>
         <button class="danger xs" type="button" data-action="del" data-path="${esc(e.path)}"${writeDis}>删除</button>
       </td>
@@ -1483,6 +1503,7 @@ document.getElementById('fileRows').addEventListener('click', (ev)=>{
   if(!el || el.disabled) return;
   const act = el.dataset.action;
   if(act==='open'){ document.getElementById('fileFilter').value=''; loadTree(el.dataset.path); }
+  else if(act==='warm') startWarm(el.dataset.path, el.dataset.dir === '1');
   else if(act==='move') promptMove(el.dataset.path);
   else if(act==='del') delNode(el.dataset.path);
   else if(act==='preview') previewLocal(el.dataset.vault, el.dataset.path, el.dataset.name, el.dataset.ct);
@@ -1631,6 +1652,124 @@ async function uploadBatch(files, rawMode){
 
 function uploadLocalPlain(files){ return uploadBatch(files, false); }
 function uploadLocalAran(files){ return uploadBatch(files, true); }
+
+function ensureWarmPolling(){
+  if(warmPollTimer) return;
+  warmPollTimer = setInterval(async ()=>{
+    try{
+      const w = await api('/_api/warm');
+      renderWarmStatus(w);
+      if(!w || !w.running){
+        clearInterval(warmPollTimer);
+        warmPollTimer = null;
+        await pollStatus();
+      }
+    }catch(e){}
+  }, 800);
+}
+
+function renderWarmStatus(w){
+  const banner = document.getElementById('warmBanner');
+  const textEl = document.getElementById('warmText');
+  const pill = document.getElementById('warmPill');
+  const cancelBtn = document.getElementById('btnWarmCancel');
+  const closeBtn = document.getElementById('btnWarmClose');
+  if(!banner || !w || (!w.running && !w.id)){
+    if(banner) banner.classList.add('hidden');
+    return;
+  }
+  if(w.id) lastWarmId = w.id;
+  if(!w.running && w.id && w.id === dismissedWarmId){
+    banner.classList.add('hidden');
+    return;
+  }
+  banner.classList.remove('hidden');
+  const p = w.progress || {};
+  const target = w.target || p.target || '/';
+  const total = p.blocks_total || 0;
+  const done = p.blocks_done || 0;
+  const cached = p.blocks_cached || 0;
+  const fetched = p.blocks_fetched || 0;
+  const headed = p.blocks_headed || 0;
+  const failed = p.blocks_failed || 0;
+  const filesTotal = p.files_total || 0;
+  const phase = p.phase || (w.running ? 'warming' : 'done');
+
+  if(w.running){
+    ensureWarmPolling();
+    cancelBtn.classList.remove('hidden');
+    cancelBtn.disabled = false;
+    closeBtn.classList.add('hidden');
+    if(phase === 'scanning'){
+      pill.className = 'pill blue';
+      pill.textContent = `扫描中 · ${filesTotal} 文件`;
+      textEl.textContent = `正在扫描预热目标：${target}${p.current_path ? ' (' + p.current_path + ')' : ''}`;
+    } else {
+      pill.className = 'pill blue';
+      pill.textContent = `${done} / ${total} 块`;
+      textEl.textContent = `正在预热 ${target}：${filesTotal} 文件 · 命中 ${cached} · 拉取 ${fetched} (${fmtBytes(p.bytes_fetched||0)})${headed ? ' · HEAD ' + headed : ''}${failed ? ' · 失败 ' + failed : ''}`;
+    }
+  } else {
+    if(warmPollTimer){
+      clearInterval(warmPollTimer);
+      warmPollTimer = null;
+    }
+    cancelBtn.classList.add('hidden');
+    closeBtn.classList.remove('hidden');
+    if(phase === 'cancelled'){
+      pill.className = 'pill warn';
+      pill.textContent = '已取消';
+      textEl.textContent = `预热已取消 (${target})：已完成 ${done}/${total} 块 (命中 ${cached} · 拉取 ${fetched})`;
+    } else if(phase === 'failed' || w.error){
+      pill.className = 'pill err';
+      pill.textContent = '部分失败';
+      textEl.textContent = `预热 ${target}：${w.error || p.last_error || '存在失败'}（命中 ${cached} · 拉取 ${fetched} · 失败 ${failed}）`;
+    } else {
+      pill.className = 'pill ok';
+      pill.textContent = '预热完成';
+      textEl.textContent = `预热完成 ${target}：${filesTotal} 文件 · ${total} 唯一块（命中 ${cached} · 拉取 ${fetched} / ${fmtBytes(p.bytes_fetched||0)}${headed ? ' · HEAD ' + headed : ''}）`;
+    }
+  }
+}
+
+async function startWarm(targetPath, isDir){
+  const p = targetPath || curPath || '/';
+  const vault = curVault || (st && st.vault) || 'default';
+  const mode = (document.getElementById('warmModeSel')?.value || 'local');
+  dismissedWarmId = '';
+  try{
+    const job = await api('/_api/warm', {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify({vault, path: p, recursive: true, mode})
+    });
+    renderWarmStatus(job);
+    ensureWarmPolling();
+    toast((isDir ? '已启动目录预热：' : '已启动文件预热：') + p);
+  }catch(e){
+    toast('启动预热失败: ' + e.message, true);
+  }
+}
+
+async function cancelWarm(){
+  const btn = document.getElementById('btnWarmCancel');
+  if(btn) btn.disabled = true;
+  try{
+    await api('/_api/warm/cancel', {method:'POST', headers:{'Content-Type':'application/json'}, body:'{}'});
+    const w = await api('/_api/warm');
+    renderWarmStatus(w);
+    toast('已请求取消预热');
+  }catch(e){
+    toast('取消预热失败: ' + e.message, true);
+    if(btn) btn.disabled = false;
+  }
+}
+
+function dismissWarmBanner(){
+  dismissedWarmId = lastWarmId || (st && st.warm && st.warm.id) || '';
+  const b = document.getElementById('warmBanner');
+  if(b) b.classList.add('hidden');
+}
 
 async function promptMove(src){
   const dst = prompt('输入新路径：', src);

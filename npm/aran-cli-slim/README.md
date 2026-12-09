@@ -27,6 +27,7 @@ npx aran-cli-slim login --server https://meta.ivjn.us --email you@example.com
 npx aran-cli-slim ls /
 npx aran-cli-slim upload ./demo.mp4 /videos/demo.mp4 --method AES-GCM-DET
 npx aran-cli-slim download /videos/demo.mp4 ./demo.mp4
+npx aran-cli-slim warm /videos/
 ```
 
 ### 3. Tray, local WebDAV & mount

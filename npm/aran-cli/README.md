@@ -34,6 +34,9 @@ npx aran-cli upload ./demo.mp4 /videos/demo.mp4 --method AES-GCM-DET
 
 # Download & decrypt a remote file
 npx aran-cli download /videos/demo.mp4 ./demo.mp4
+
+# Warm a file or folder recursively into local cache (or --mode cdn/both)
+npx aran-cli warm /videos/ --mode local
 ```
 
 ### 3. System tray, local WebDAV & drive mount
