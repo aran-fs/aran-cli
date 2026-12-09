@@ -4,9 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Aran — 加密块存储与全平台生态</title>
-  <meta name="description" content="Aran (.Aran) 加密块存储与全平台开源生态：端到端分块加密、去重存储、流式随机解密，提供桌面原生挂载、多协议本地网关、P2P 加速与 Go / Rust / Android 多语言 SDK。" />
+  <meta name="description" content="Aran (.Aran) 加密块存储与全平台开源生态：端到端分块加密（AES-GCM / ML-KEM 后量子封装）、去重存储、流式随机解密，提供桌面原生挂载、多协议本地网关、P2P 加速与 Go / Rust / Android / Python / JS 五语言 SDK。" />
   <meta property="og:title" content="Aran — Encrypted Block Storage & Cross-Platform Ecosystem" />
-  <meta property="og:description" content="Open-source .Aran encrypted block storage & cross-platform ecosystem: native drive mounts, WebDAV / SMB / NFS local gateway, P2P acceleration, and Go / Rust / Android SDKs." />
+  <meta property="og:description" content="Open-source .Aran encrypted block storage & cross-platform ecosystem: AES-GCM & ML-KEM post-quantum crypto, native drive mounts, WebDAV / SMB / NFS gateway, P2P acceleration, and Go / Rust / Android / Python / JS SDKs." />
   <meta property="og:url" content="https://aran.ivjn.us" />
   <meta property="og:type" content="website" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
@@ -516,11 +516,11 @@
       <div class="container">
         <div class="badge">
           <span class="dot"></span>
-          <span data-i18n="hero_badge">开源加密块存储 · Windows / macOS / Linux / Android</span>
+          <span data-i18n="hero_badge">开源加密块存储 · Go / Rust / Android / Python / JS 全栈生态</span>
         </div>
         <h1 data-i18n-html="hero_title">下一代 <span>.Aran 加密块存储</span> 与全平台生态</h1>
         <p class="hero-sub" data-i18n="hero_sub">
-          端到端分块加密、去重存储与流式随机解密。支持桌面端原生磁盘挂载、WebDAV / SMB / NFS 多协议本地网关、P2P 协同加速，并提供 Go / Rust / Android 全栈开源 SDK。
+          端到端分块加密（支持 AES-GCM 与后量子 ML-KEM 密钥封装）、去重存储与流式随机解密。支持桌面端原生磁盘挂载、WebDAV / SMB / NFS 多协议本地网关、P2P 协同加速，并提供 Go / Rust / Android / Python / JS 五语言开源 SDK。
         </p>
         <div class="hero-cta">
           <a class="btn btn-primary" href="#quickstart" data-i18n="cta_start">立即开始</a>
@@ -548,16 +548,16 @@
             <div class="stat-label" data-i18n="stat_plat">桌面原生平台 (Win / macOS / Linux)</div>
           </div>
           <div class="stat">
-            <div class="stat-val">3</div>
-            <div class="stat-label" data-i18n="stat_sdk">核心语言 SDK (Go / Rust / Android)</div>
+            <div class="stat-val">5</div>
+            <div class="stat-label" data-i18n="stat_sdk">核心语言 SDK (Go / Rust / Android / Python / JS)</div>
           </div>
           <div class="stat">
             <div class="stat-val">4</div>
             <div class="stat-label" data-i18n="stat_proto">标准本地协议 (WinFsp / WebDAV / SMB / NFS)</div>
           </div>
           <div class="stat">
-            <div class="stat-val">5</div>
-            <div class="stat-label" data-i18n="stat_cipher">加密方案 (AES-256 / SM4 / Blowfish / RSA / GCM)</div>
+            <div class="stat-val">7</div>
+            <div class="stat-label" data-i18n="stat_cipher">加密与封装方案 (AES-GCM / ML-KEM / SM4 / AES)</div>
           </div>
         </div>
       </div>
@@ -575,8 +575,8 @@
             <div class="card-icon">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
             </div>
-            <h3 data-i18n="f1_t">.Aran 分块加密与去重</h3>
-            <p data-i18n="f1_d">支持 AES-256-CBC、国密 SM4、Blowfish、RSA 与口令密钥保护。内容寻址按块去重存储，大视频与归档文件支持任意位置秒开与流式解密。</p>
+            <h3 data-i18n="f1_t">.Aran 认证加密与后量子封装</h3>
+            <p data-i18n="f1_d">支持 AES-GCM、AES-GCM-DET（认证去重）、国密 SM4、AES-256-CBC 以及口令与 FIPS 203 ML-KEM-768/1024 后量子密钥封装，大视频与归档文件支持任意位置秒开与流式解密。</p>
           </div>
           <div class="card">
             <div class="card-icon">
@@ -630,7 +630,7 @@
             <button class="cmd-tab active" role="tab" aria-selected="true" data-qs="auth" type="button" data-i18n="qt_auth">1. 登录后上传与下载</button>
             <button class="cmd-tab" role="tab" aria-selected="false" data-qs="mount" type="button" data-i18n="qt_mount">2. 挂载磁盘 &amp; 托盘常驻</button>
             <button class="cmd-tab" role="tab" aria-selected="false" data-qs="fetch" type="button" data-i18n="qt_fetch">3. 离线清单直连解密</button>
-            <button class="cmd-tab" role="tab" aria-selected="false" data-qs="sdk" type="button" data-i18n="qt_sdk">4. 多语言 SDK (Go / Rust / Android)</button>
+            <button class="cmd-tab" role="tab" aria-selected="false" data-qs="sdk" type="button" data-i18n="qt_sdk">4. 五语言 SDK (Go / Rust / Android / Python / JS)</button>
           </div>
 
           <div class="qs-panel active" id="qs-auth">
@@ -693,15 +693,20 @@ npx aran-cli fetch --cdn https://your-block-cdn.example.com --password "your-pas
               <button class="btn btn-sm copy-abs" data-copy-target="code-sdk" type="button" data-i18n="copy">复制</button>
               <pre><code id="code-sdk"># Go SDK
 go get github.com/aran-fs/aran-core
-go run ./examples/cdn-download -manifest ./demo.mp4.Aran -cdn https://your-block-cdn.example.com -out ./demo.mp4
 
 # Rust SDK (Cargo.toml)
 aran-core = { git = "https://github.com/aran-fs/aran-core.git", tag = "v0.1.4" }
 
 # Android / Kotlin SDK (Gradle)
-implementation 'org.fos.aran:aran:0.1.3'</code></pre>
+implementation 'org.fos.aran:aran:0.1.3'
+
+# Python SDK
+pip install "git+https://github.com/aran-fs/aran-core.git#subdirectory=python-sdk"
+
+# JavaScript / TypeScript SDK (zero-dependency ESM/Browser/Node)
+git clone https://github.com/aran-fs/aran-core.git && cd aran-core/js-sdk && npm test</code></pre>
             </div>
-            <p class="qs-note" data-i18n-html="qs_sdk_note"><code>aran-core</code> 提供 Go 核心包、异步 Rust Crate（<code>rust-sdk/</code>）与原生 Android/Kotlin 库（<code>android-sdk/</code>），可直接嵌入桌面、移动端与服务端应用。</p>
+            <p class="qs-note" data-i18n-html="qs_sdk_note"><code>aran-core</code> 统一提供 Go、Rust、Android/Kotlin、Python 与 JS/TS 五套开源 SDK，全部对齐 <code>AES-GCM</code> / <code>AES-GCM-DET</code> 与 FIPS 203 <code>ML-KEM-768/1024</code> 标准测试向量。</p>
           </div>
         </div>
       </div>
@@ -732,7 +737,7 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
               <li data-i18n="a2_1">.Aran 清单解析与流式随机加解密引擎</li>
               <li data-i18n="a2_2">高命中率二级 LRU 块缓存与完整性校验</li>
               <li data-i18n="a2_3">P2P UDP 节点协同传输与限速做种</li>
-              <li data-i18n="a2_4">Go / Rust / Android 原生多端开源 SDK</li>
+              <li data-i18n="a2_4">Go / Rust / Android / Python / JS 五端开源 SDK</li>
             </ul>
           </div>
           <div class="arch-col">
@@ -759,18 +764,22 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
         <div class="grid-2">
           <div class="card">
             <h3>github.com/aran-fs/aran-core</h3>
-            <p data-i18n="r1_d">多语言公共核心库（Go / Rust / Android）：包含 .Aran 格式加解密引擎、二级块缓存、P2P UDP 协同传输与共享协议模型，供客户端、移动端与服务端应用复用。</p>
+            <p data-i18n="r1_d">五语言公共核心库（Go / Rust / Android / Python / JS）：统一实现 .Aran 分块认证加密、后量子 ML-KEM 密钥封装、二级块缓存与 P2P UDP 协同传输。</p>
             <div class="repo-meta">
-              <span class="pill">Go &gt;= 1.24</span>
-              <span class="pill">Rust Crate</span>
-              <span class="pill">Android / Kotlin</span>
+              <span class="pill">Go</span>
+              <span class="pill">Rust</span>
+              <span class="pill">Android</span>
+              <span class="pill">Python</span>
+              <span class="pill">JS / TS</span>
               <span class="pill pill-green">MIT</span>
             </div>
             <div style="display:flex;gap:10px;flex-wrap:wrap">
               <a class="btn btn-sm btn-primary" href="https://github.com/aran-fs/aran-core" target="_blank" rel="noopener">GitHub Repo</a>
-              <a class="btn btn-sm" href="https://pkg.go.dev/github.com/aran-fs/aran-core" target="_blank" rel="noopener">Go Docs</a>
-              <a class="btn btn-sm" href="https://github.com/aran-fs/aran-core/tree/main/rust-sdk" target="_blank" rel="noopener">Rust SDK</a>
-              <a class="btn btn-sm" href="https://github.com/aran-fs/aran-core/tree/main/android-sdk" target="_blank" rel="noopener">Android SDK</a>
+              <a class="btn btn-sm" href="https://pkg.go.dev/github.com/aran-fs/aran-core" target="_blank" rel="noopener">Go</a>
+              <a class="btn btn-sm" href="https://github.com/aran-fs/aran-core/tree/main/rust-sdk" target="_blank" rel="noopener">Rust</a>
+              <a class="btn btn-sm" href="https://github.com/aran-fs/aran-core/tree/main/android-sdk" target="_blank" rel="noopener">Android</a>
+              <a class="btn btn-sm" href="https://github.com/aran-fs/aran-core/tree/main/python-sdk" target="_blank" rel="noopener">Python</a>
+              <a class="btn btn-sm" href="https://github.com/aran-fs/aran-core/tree/main/js-sdk" target="_blank" rel="noopener">JS / TS</a>
             </div>
           </div>
           <div class="card">
@@ -813,9 +822,9 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
         nav_arch: "Architecture",
         nav_repos: "Open Source",
         nav_console: "Cloud Console",
-        hero_badge: "Open-Source Encrypted Block Storage · Windows / macOS / Linux / Android",
+        hero_badge: "Open-Source Encrypted Block Storage · Go / Rust / Android / Python / JS",
         hero_title: "Next-Gen <span>.Aran Encrypted Block Storage</span> &amp; Cross-Platform Ecosystem",
-        hero_sub: "End-to-end block encryption, deduplicated storage, and instant random-access streaming. Native desktop drive mounts, WebDAV / SMB / NFS local gateway, P2P acceleration, and Go / Rust / Android open-source SDKs.",
+        hero_sub: "End-to-end block encryption (AES-GCM & post-quantum ML-KEM key wrap), deduplicated storage, and instant random-access streaming. Native desktop drive mounts, WebDAV / SMB / NFS local gateway, P2P acceleration, and Go / Rust / Android / Python / JS SDKs.",
         cta_start: "Get Started",
         cta_meta: "Open Cloud Console",
         cta_dl: "Download Client",
@@ -826,13 +835,13 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
         copied: "Copied",
         copy_failed: "Failed",
         stat_plat: "Desktop Targets (Win / macOS / Linux)",
-        stat_sdk: "Core SDK Languages (Go / Rust / Android)",
+        stat_sdk: "Core SDK Languages (Go / Rust / Android / Python / JS)",
         stat_proto: "Local Protocols (WinFsp / WebDAV / SMB / NFS)",
-        stat_cipher: "Cipher Suites (AES-256 / SM4 / Blowfish / RSA / GCM)",
+        stat_cipher: "Ciphers & Key Wraps (AES-GCM / ML-KEM / SM4 / AES)",
         feat_title: "Built for Streaming Decryption & Cross-Device Access",
         feat_desc: "Fully open-source stack from multi-language block cryptography to ready-to-use desktop tray and CLI.",
-        f1_t: ".Aran Block Encryption & Dedup",
-        f1_d: "Supports AES-256-CBC, SM4, Blowfish, RSA, and passphrase key protection. Content-addressed block deduplication enables instant seeking on large videos and archives.",
+        f1_t: ".Aran AEAD & Post-Quantum Crypto",
+        f1_d: "Supports AES-GCM, AES-GCM-DET (authenticated dedup), SM4, AES-256-CBC, plus password and FIPS 203 ML-KEM-768/1024 post-quantum key wrapping with instant video seeking.",
         f2_t: "Native Cross-Platform Drive Mounts",
         f2_d: "Native WinFsp local drives on Windows without the 50 MB file cap, native Finder mounting & menu bar tray on macOS, and built-in NFSv3 & desktop mounts on Linux.",
         f3_t: "Two-Tier Cache + P2P Acceleration",
@@ -848,14 +857,14 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
         qt_auth: "1. Login, Upload & Download",
         qt_mount: "2. Drive Mount & System Tray",
         qt_fetch: "3. Direct Manifest Decrypt",
-        qt_sdk: "4. Multi-Language SDKs (Go / Rust / Android)",
+        qt_sdk: "4. 5-Language SDKs (Go / Rust / Android / Python / JS)",
         code_auth: "# 1. Log in and sync vault & block source config\nnpx aran-cli login --server https://meta.ivjn.us --email you@example.com\n\n# 2. List cloud directories and files\nnpx aran-cli ls /\n\n# 3. Encrypt, deduplicate, and upload a local file\nnpx aran-cli upload ./demo.mp4 /videos/demo.mp4\n\n# 4. Download & decrypt (uses local cache & P2P acceleration)\nnpx aran-cli download /videos/demo.mp4 ./demo-downloaded.mp4\n\n# Export raw .Aran manifest only\nnpx aran-cli download --raw /videos/demo.mp4 ./demo.mp4.Aran",
         code_mount: "# Option 1: Launch system tray + local Web UI and mount from the UI\nnpx aran-cli\n\n# Option 2: Standalone native WinFsp mount on Windows (no 50 MB limit)\nnpx aran-cli mount --driver winfsp --mount X:\n\n# Guided WinFsp driver installer on Windows\nnpx aran-cli winfsp install\n\n# Headless server / NAS: enable WebDAV + SMB2/3 + NFSv3 + P2P\nnpx aran-cli config set --smb true --nfs true --p2p true\nnpx aran-cli ui --no-open --listen 0.0.0.0:18080 --auth admin:strongpass",
         code_fetch: "# Option A: Decrypt using a local .Aran manifest from any block source\nnpx aran-cli fetch --cdn https://your-block-cdn.example.com -o ./demo.mp4 ./demo.mp4.Aran\n\n# Option B: Fetch directly from a remote manifest URL (or use 4.5 KB aran-cli-slim)\nnpx aran-cli-slim fetch --cdn https://your-block-cdn.example.com -o ./demo.mp4 https://your-block-cdn.example.com/demo.mp4.Aran\n\n# With passphrase-protected manifests:\nnpx aran-cli fetch --cdn https://your-block-cdn.example.com --password \"your-password\" -o ./secret.zip ./secret.zip.Aran",
         qs_auth_note: "Supports multi-vault (<code>--vault &lt;slug&gt;</code>), custom ciphers (<code>--method AES|SM4|NONE</code>), and chunk sizes (<code>--block-size 4MB</code>).",
         qs_mount_note: "If the tray app is already running, mount directly from the tray menu or local Web UI — or pass <code>--listen 127.0.0.1:18081</code> for a standalone mount. Binding non-loopback addresses requires <code>--auth user:pass</code>.",
         qs_fetch_note: "No account login needed. Compatible with any static HTTP block source or object storage, with local caching and atomic file writes.",
-        qs_sdk_note: "<code>aran-core</code> provides Go packages, an async Rust crate (<code>rust-sdk/</code>), and a native Android/Kotlin library (<code>android-sdk/</code>) for desktop, mobile, and server apps.",
+        qs_sdk_note: "<code>aran-core</code> provides Go, Rust, Android/Kotlin, Python, and JS/TS SDKs — all aligned on <code>AES-GCM</code> / <code>AES-GCM-DET</code> and FIPS 203 <code>ML-KEM-768/1024</code> canonical test vectors.",
         arch_title: "Clean, Layered Open-Source Architecture",
         arch_desc: "Metadata, encrypted blocks, and client decryption are decoupled so one encrypted dataset powers desktop drives, media gateways, mobile apps, and P2P.",
         a1_t: "Client & Local Mounts (aran-cli)",
@@ -867,7 +876,7 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
         a2_1: ".Aran manifest parsing & streaming random-access crypto",
         a2_2: "High-hit-rate two-tier LRU block cache & integrity verification",
         a2_3: "P2P UDP peer swarm acceleration & rate-limited seeding",
-        a2_4: "Native Go, Rust, and Android/Kotlin open-source SDKs",
+        a2_4: "Native Go, Rust, Android/Kotlin, Python, and JS/TS SDKs",
         a3_t: "Metadata & Elastic Block Storage",
         a3_1: "MetaServer: multi-tenant directory tree, permissions & share links",
         a3_2: "BlockServer: content-addressed deduplication & peer discovery",
@@ -875,7 +884,7 @@ implementation 'org.fos.aran:aran:0.1.3'</code></pre>
         a3_4: "Dual View: live decrypted access & raw .Aran manifest export",
         repo_title: "Aran-FS Open-Source Ecosystem",
         repo_desc: "All core libraries and clients are MIT licensed — transparent, self-hostable, and ready to integrate.",
-        r1_d: "Multi-language core libraries (Go / Rust / Android) providing .Aran cryptography, tiered block cache, P2P UDP swarm, and shared protocol models.",
+        r1_d: "Five-language core libraries (Go / Rust / Android / Python / JS) implementing .Aran AEAD encryption, FIPS 203 ML-KEM key wrap, tiered block caching, and UDP P2P swarming.",
         r2_d: "Cross-platform desktop & CLI client with native drive mounts, WebDAV / SMB2 / NFSv3 local gateway, system tray, and local Web console."
       }
     };
