@@ -1,0 +1,119 @@
+name: Release (GitHub + npm)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 0.6.0)"
+        required: true
+      publish_npm:
+        description: "Publish packages to npmjs.org (requires NPM_TOKEN secret)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build-binaries:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            goos: linux
+            goarch: amd64
+            cgo: "0"
+            out: aran-client-linux-amd64
+          - runner: ubuntu-latest
+            goos: linux
+            goarch: arm64
+            cgo: "0"
+            out: aran-client-linux-arm64
+          - runner: windows-latest
+            goos: windows
+            goarch: amd64
+            cgo: "0"
+            out: aran-client-windows-amd64.exe
+          - runner: windows-latest
+            goos: windows
+            goarch: arm64
+            cgo: "0"
+            out: aran-client-windows-arm64.exe
+          - runner: macos-14
+            goos: darwin
+            goarch: arm64
+            cgo: "1"
+            out: aran-client-darwin-arm64
+          - runner: macos-13
+            goos: darwin
+            goarch: amd64
+            cgo: "1"
+            out: aran-client-darwin-amd64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Build ${{ matrix.out }}
+        shell: bash
+        env:
+          CGO_ENABLED: ${{ matrix.cgo }}
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          mkdir -p dist-bin
+          go build -trimpath -ldflags="-s -w" -o "dist-bin/${{ matrix.out }}" ./cmd/aran-cli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bin-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist-bin/${{ matrix.out }}
+
+  release-and-publish:
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - name: Download all platform binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: prebuilt
+          merge-multiple: true
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.version }}" ]; then
+            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Assemble npm packages
+        run: node npm/scripts/build.mjs --version "${{ steps.ver.outputs.version }}" --prebuilt-dir prebuilt
+      - name: Verify npx smoke test on Linux
+        run: node npm/scripts/verify.mjs
+      - name: Publish to npm
+        if: ${{ github.event_name == 'push' || inputs.publish_npm }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        shell: bash
+        run: |
+          if [ -n "$NODE_AUTH_TOKEN" ]; then
+            node npm/scripts/publish.mjs --provenance
+          else
+            echo "NPM_TOKEN secret not configured; skipping npm publish."
+          fi
+      - name: Create GitHub Release
+        if: github.event_name == 'push'
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: prebuilt/*

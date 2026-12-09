@@ -1,0 +1,51 @@
+{
+  "name": "aran-cli",
+  "version": "0.6.0",
+  "license": "MIT",
+  "description": "Aran MetaServer cross-platform local cache client (WebDAV / WinFsp / SMB2 / NFSv3 / P2P / System Tray)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "aran-cli": "./bin/aran-cli.js",
+    "aran-client": "./bin/aran-cli.js"
+  },
+  "files": [
+    "bin/",
+    "dist/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "keywords": [
+    "aran",
+    "aran-cli",
+    "aran-client",
+    "metaserver",
+    "webdav",
+    "winfsp",
+    "smb",
+    "nfs",
+    "p2p"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aran-fs/aran-cli.git",
+    "directory": "npm/aran-cli"
+  },
+  "optionalDependencies": {
+    "aran-cli-darwin-arm64": "0.6.0",
+    "aran-cli-darwin-x64": "0.6.0",
+    "aran-cli-linux-arm64": "0.6.0",
+    "aran-cli-linux-x64": "0.6.0",
+    "aran-cli-win32-arm64": "0.6.0",
+    "aran-cli-win32-x64": "0.6.0"
+  }
+}

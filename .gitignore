@@ -1,0 +1,20 @@
+# Go build artifacts
+/bin/
+/out/
+*.exe
+*.test
+*.out
+coverage.html
+
+# npm staged platform packages & tarballs
+/npm/platforms/
+/npm/aran-cli/bin/
+/npm/aran-cli/dist/*.js
+*.tgz
+node_modules/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

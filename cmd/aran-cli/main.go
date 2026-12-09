@@ -1,0 +1,871 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+
+	"golang.org/x/term"
+
+	arancache "github.com/aran-fs/aran-core/cache"
+	"github.com/aran-fs/aran-cli/internal/client"
+)
+
+const version = "0.6.0"
+
+func main() {
+	// Launching with no arguments (e.g. double-clicking aran-client-gui.exe) starts resident system tray mode.
+	if len(os.Args) < 2 {
+		if err := cmdTray(nil); err != nil {
+			fmt.Fprintf(os.Stderr, "错误: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	cmd := os.Args[1]
+	args := os.Args[2:]
+
+	var err error
+	switch cmd {
+	case "tray":
+		err = cmdTray(args)
+	case "ui":
+		err = cmdUI(args)
+	case "login":
+		err = cmdLogin(args)
+	case "logout":
+		err = cmdLogout(args)
+	case "status":
+		err = cmdStatus(args)
+	case "config":
+		err = cmdConfig(args)
+	case "serve":
+		err = cmdServe(args)
+	case "mount":
+		err = cmdMount(args)
+	case "unmount", "umount":
+		err = cmdUnmount(args)
+	case "winfsp":
+		err = cmdWinFsp(args)
+	case "cache":
+		err = cmdCache(args)
+	case "version", "-v", "--version":
+		fmt.Printf("aran-client %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
+		return
+	case "help", "-h", "--help":
+		printUsage()
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "未知子命令: %s\n\n", cmd)
+		printUsage()
+		os.Exit(1)
+	}
+
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "错误: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func printUsage() {
+	fmt.Printf(`aran-client %s — Aran MetaServer 全平台本地缓存客户端（托盘常驻 + Web UI + 本地 WebDAV + 全端挂载）
+
+用法:
+  aran-client         (默认启动系统托盘常驻；未登录时自动打开 Web 登录页)
+  aran-client tray    [--listen 127.0.0.1:18080] [--auto-mount] [--mount ...] [--raw] [--open] [--no-open]
+  aran-client ui      [--listen 127.0.0.1:18080] [--no-open] [--auth user:pass]
+  aran-client login   --server https://meta.ivjn.us --email you@example.com [--password ...] [--token ms_live_xxx]
+  aran-client logout
+  aran-client status
+  aran-client config  show | pull | set [--vault ...] [--listen ...] [--mode both|decrypted|raw] [--mount ...] [--cache-mem 128MB] [--cache-disk 4GB] [--p2p true|false] [--smb true|false] [--smb-listen 127.0.0.1:14450] [--nfs true|false] [--nfs-listen 127.0.0.1:12049]
+  aran-client serve   [--listen 127.0.0.1:18080] [--vault ...] [--mode both|decrypted|raw] [--auth user:pass]
+  aran-client mount   [--mount Z:|~/Aran|~/aran] [--driver auto|winfsp|webclient|native|rclone|davfs2|gio] [--raw] [--print-only]
+  aran-client unmount [--mount ...]
+  aran-client winfsp  status | install [--yes]
+  aran-client cache   stats | clear
+`, version)
+}
+
+func cmdTray(args []string) error {
+	fs := flag.NewFlagSet("tray", flag.ExitOnError)
+	profilePath := fs.String("profile", "", "配置文件路径")
+	listen := fs.String("listen", "", "监听地址（默认 127.0.0.1:18080）")
+	autoMount := fs.Bool("auto-mount", false, "已登录时启动即自动挂载默认磁盘")
+	mountPt := fs.String("mount", "", "默认挂载点 (Windows: Z:, macOS: ~/Aran, Linux: ~/aran)")
+	rawMode := fs.Bool("raw", false, "托盘一键挂载默认使用纯 .Aran 视图")
+	openUI := fs.Bool("open", false, "启动时始终自动打开浏览器 Web 控制台")
+	noOpen := fs.Bool("no-open", false, "启动时不自动打开浏览器（即使未登录）")
+	cacheDir := fs.String("cache-dir", "", "本地磁盘缓存目录")
+	cacheMem := fs.String("cache-mem", "", "内存缓存上限")
+	cacheDisk := fs.String("cache-disk", "", "磁盘缓存上限")
+	auth := fs.String("auth", "", "可选本地 Basic Auth (user:pass)")
+	_ = fs.Parse(args)
+
+	prof, _ := client.LoadProfile(*profilePath)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	mgr, httpSrv, boundAddr, err := startManagerHTTP(ctx, prof, *profilePath, *listen, "", "", *cacheDir, *cacheMem, *cacheDisk, *auth)
+	if err != nil {
+		return err
+	}
+
+	uiURL := fmt.Sprintf("http://%s/_ui/", boundAddr)
+	log.Printf("[aran-client] 系统托盘常驻已启动 (%s/%s) | Web UI: %s | WebDAV: http://%s/",
+		runtime.GOOS, runtime.GOARCH, uiURL, boundAddr)
+
+	shouldOpen := *openUI || (!*noOpen && prof == nil)
+	return client.RunTray(ctx, mgr, client.TrayOptions{
+		UIURL:          uiURL,
+		AutoOpenUI:     shouldOpen,
+		AutoMount:      *autoMount,
+		AutoMountPoint: *mountPt,
+		AutoMountRaw:   *rawMode,
+		OnQuit: func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = httpSrv.Shutdown(shutCtx)
+		},
+	})
+}
+
+func startManagerHTTP(ctx context.Context, prof *client.Profile, profilePath, listen, vault, mode, cacheDir, cacheMem, cacheDisk, auth string) (*client.Manager, *http.Server, string, error) {
+	var authUser, authPass string
+	if auth != "" {
+		parts := strings.SplitN(auth, ":", 2)
+		if len(parts) != 2 {
+			return nil, nil, "", errors.New("--auth 格式应为 user:pass")
+		}
+		authUser, authPass = parts[0], parts[1]
+	}
+
+	addr := strings.TrimSpace(listen)
+	if addr == "" && prof != nil && prof.Bundle != nil && prof.Bundle.Config != nil {
+		addr = prof.Bundle.Config.WebDAVListen
+	}
+	if addr == "" {
+		addr = "127.0.0.1:18080"
+	}
+
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return nil, nil, "", fmt.Errorf("监听 %s 失败: %w", addr, err)
+	}
+	boundAddr := ln.Addr().String()
+
+	mgr := client.NewManager(client.LocalServerOptions{
+		ProfilePath: profilePath,
+		Profile:     prof,
+		Vault:       vault,
+		Mode:        mode,
+		CacheDir:    cacheDir,
+		CacheMem:    cacheMem,
+		CacheDisk:   cacheDisk,
+		BasicUser:   authUser,
+		BasicPass:   authPass,
+	}, boundAddr)
+	mgr.StartSync(ctx)
+
+	httpSrv := &http.Server{Handler: mgr.Handler()}
+	go func() {
+		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("[aran-client] HTTP 服务退出: %v", err)
+		}
+	}()
+	return mgr, httpSrv, boundAddr, nil
+}
+
+func cmdUI(args []string) error {
+	fs := flag.NewFlagSet("ui", flag.ExitOnError)
+	profilePath := fs.String("profile", "", "配置文件路径")
+	listen := fs.String("listen", "", "监听地址（默认 127.0.0.1:18080）")
+	noOpen := fs.Bool("no-open", false, "启动时不自动打开浏览器")
+	cacheDir := fs.String("cache-dir", "", "本地磁盘缓存目录")
+	cacheMem := fs.String("cache-mem", "", "内存缓存上限")
+	cacheDisk := fs.String("cache-disk", "", "磁盘缓存上限")
+	auth := fs.String("auth", "", "可选本地 Basic Auth (user:pass)")
+	_ = fs.Parse(args)
+
+	// Profile is optional in `ui` mode: user can log in directly in the browser!
+	prof, _ := client.LoadProfile(*profilePath)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	mgr, httpSrv, boundAddr, err := startManagerHTTP(ctx, prof, *profilePath, *listen, "", "", *cacheDir, *cacheMem, *cacheDisk, *auth)
+	if err != nil {
+		return err
+	}
+	defer mgr.Shutdown()
+
+	uiURL := fmt.Sprintf("http://%s/_ui/", boundAddr)
+	fmt.Printf("Aran Client Web 控制台已启动 (%s/%s)\n", runtime.GOOS, runtime.GOARCH)
+	fmt.Printf("  Web 控制台:     %s\n", uiURL)
+	fmt.Printf("  本地解密WebDAV: http://%s/\n", boundAddr)
+	fmt.Printf("  纯 .Aran WebDAV: http://%s/raw/\n", boundAddr)
+	if !*noOpen {
+		client.OpenBrowser(uiURL)
+	}
+	fmt.Println("按 Ctrl+C 停止服务并自动卸载挂载点。")
+
+	<-ctx.Done()
+	fmt.Println("\n正在关闭 Aran Client…")
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return httpSrv.Shutdown(shutCtx)
+}
+
+func cmdLogin(args []string) error {
+	fs := flag.NewFlagSet("login", flag.ExitOnError)
+	serverURL := fs.String("server", "https://meta.ivjn.us", "MetaServer URL")
+	email := fs.String("email", "", "用户邮箱")
+	password := fs.String("password", "", "用户密码（留空则交互式输入）")
+	token := fs.String("token", "", "直接使用 API Token (ms_live_xxx) 登录")
+	device := fs.String("device", "", "设备名称（默认主机名）")
+	profilePath := fs.String("profile", "", "配置文件路径")
+	_ = fs.Parse(args)
+
+	srv := strings.TrimRight(strings.TrimSpace(*serverURL), "/")
+	if srv == "" {
+		return errors.New("--server 不能为空")
+	}
+	dev := strings.TrimSpace(*device)
+	if dev == "" {
+		if h, err := os.Hostname(); err == nil && h != "" {
+			dev = fmt.Sprintf("%s-%s", h, runtime.GOOS)
+		} else {
+			dev = runtime.GOOS
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var prof *client.Profile
+	if strings.TrimSpace(*token) != "" {
+		api := client.NewAPIClient(srv, *token)
+		bundle, err := api.PullConfig(ctx, true)
+		if err != nil {
+			return fmt.Errorf("使用 Token 拉取配置失败: %w", err)
+		}
+		slug := ""
+		if bundle.Tenant != nil {
+			slug = bundle.Tenant.Slug
+		}
+		prof = &client.Profile{
+			ServerURL:  srv,
+			Token:      strings.TrimSpace(*token),
+			Email:      strings.TrimSpace(*email),
+			TenantSlug: slug,
+			Bundle:     bundle,
+		}
+	} else {
+		mail := strings.TrimSpace(*email)
+		if mail == "" {
+			fmt.Print("邮箱: ")
+			reader := bufio.NewReader(os.Stdin)
+			line, _ := reader.ReadString('\n')
+			mail = strings.TrimSpace(line)
+		}
+		if mail == "" {
+			return errors.New("请提供 --email 或 --token")
+		}
+		pw := *password
+		if pw == "" {
+			fmt.Print("密码: ")
+			if term.IsTerminal(int(os.Stdin.Fd())) {
+				b, err := term.ReadPassword(int(os.Stdin.Fd()))
+				fmt.Println()
+				if err != nil {
+					return err
+				}
+				pw = string(b)
+			} else {
+				reader := bufio.NewReader(os.Stdin)
+				line, _ := reader.ReadString('\n')
+				pw = strings.TrimSpace(line)
+			}
+		}
+		api := client.NewAPIClient(srv, "")
+		res, err := api.Login(ctx, mail, pw, dev)
+		if err != nil {
+			return fmt.Errorf("登录失败: %w", err)
+		}
+		slug := ""
+		if res.Bundle != nil && res.Bundle.Tenant != nil {
+			slug = res.Bundle.Tenant.Slug
+		}
+		prof = &client.Profile{
+			ServerURL:  srv,
+			Token:      res.Token,
+			Email:      mail,
+			TenantSlug: slug,
+			Bundle:     res.Bundle,
+		}
+	}
+
+	if err := client.SaveProfile(*profilePath, prof); err != nil {
+		return fmt.Errorf("保存本地配置失败: %w", err)
+	}
+	cfgVer := int64(1)
+	vaultCnt := 0
+	srcCnt := 0
+	if prof.Bundle != nil {
+		vaultCnt = len(prof.Bundle.Vaults)
+		srcCnt = len(prof.Bundle.BlockSources)
+		if prof.Bundle.Config != nil {
+			cfgVer = prof.Bundle.Config.Version
+		}
+	}
+	fmt.Printf("登录成功！\n")
+	fmt.Printf("  服务端: %s\n", prof.ServerURL)
+	fmt.Printf("  租户:   %s\n", prof.TenantSlug)
+	fmt.Printf("  配置版本: v%d (仓库: %d, 直连块源: %d)\n", cfgVer, vaultCnt, srcCnt)
+	fmt.Printf("  下一步: 运行 'aran-client ui' 打开本地 Web 界面，或 'aran-client mount' 一键挂载\n")
+	return nil
+}
+
+func cmdLogout(args []string) error {
+	fs := flag.NewFlagSet("logout", flag.ExitOnError)
+	profilePath := fs.String("profile", "", "配置文件路径")
+	_ = fs.Parse(args)
+	if err := client.DeleteProfile(*profilePath); err != nil {
+		return err
+	}
+	fmt.Println("已退出登录并清除本地凭证。")
+	return nil
+}
+
+func cmdStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	profilePath := fs.String("profile", "", "配置文件路径")
+	_ = fs.Parse(args)
+	prof, err := client.LoadProfile(*profilePath)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("服务端:   %s\n", prof.ServerURL)
+	fmt.Printf("账号:     %s (租户: %s)\n", prof.Email, prof.TenantSlug)
+	if prof.Bundle != nil && prof.Bundle.Config != nil {
+		c := prof.Bundle.Config
+		fmt.Printf("配置版本: v%d (同步于 %s)\n", c.Version, prof.UpdatedAt.Local().Format(time.RFC3339))
+		fmt.Printf("默认仓库: %s | WebDAV: http://%s/ (模式: %s)\n", c.DefaultVault, c.WebDAVListen, c.WebDAVMode)
+		fmt.Printf("缓存上限: 内存 %s / 磁盘 %s | 预读: %d | 直连块源: %v\n",
+			c.CacheMemBytes, c.CacheDiskBytes, c.PrefetchAhead, c.DirectBlockFetch)
+		fmt.Printf("P2P UDP:  启用=%v | 分组=%s | 竞速=%v | 做种=%v | Discovery=%s | 静态节点=%d\n",
+			c.P2PEnabled, c.P2PGroup, c.P2PRaceHTTP, c.P2PServeEnabled, c.P2PDiscovery, len(c.P2PPeers))
+		fmt.Printf("SMB2/3:   启用=%v | 监听=%s | 用户=%s | NFSv3: 启用=%v | 监听=%s\n",
+			c.SMBEnabled, c.SMBListen, c.SMBUser, c.NFSEnabled, c.NFSListen)
+	}
+	if wf := client.DetectWinFsp(); wf.Supported {
+		if wf.Installed {
+			fmt.Printf("WinFsp:   已安装 (%s)\n", wf.DLLPath)
+		} else {
+			fmt.Printf("WinFsp:   未安装（运行 'aran-client winfsp install' 可确认下载并安装）\n")
+		}
+	}
+	cacheBaseDir := client.DefaultCacheDir()
+	if prof.Bundle != nil && prof.Bundle.Config != nil && prof.Bundle.Config.CacheDir != "" {
+		cacheBaseDir = prof.Bundle.Config.CacheDir
+	}
+	cacheDir := client.ScopedCacheDirForProfile(cacheBaseDir, prof)
+	st := arancache.NewTieredCache(0, cacheDir, 1).Stats()
+	fmt.Printf("本地磁盘缓存目录: %s (当前占用 %.2f MiB)\n", cacheDir, float64(st.DiskBytes)/(1024*1024))
+	return nil
+}
+
+func cmdConfig(args []string) error {
+	if len(args) < 1 {
+		return errors.New("用法: aran-client config show | pull | set [flags]")
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "show":
+		fs := flag.NewFlagSet("config show", flag.ExitOnError)
+		profilePath := fs.String("profile", "", "配置文件路径")
+		_ = fs.Parse(rest)
+		prof, err := client.LoadProfile(*profilePath)
+		if err != nil {
+			return err
+		}
+		out := map[string]any{
+			"server_url":  prof.ServerURL,
+			"tenant_slug": prof.TenantSlug,
+			"email":       prof.Email,
+			"config":      nil,
+			"vaults":      []string{},
+			"sources":     []string{},
+		}
+		if prof.Bundle != nil {
+			if prof.Bundle.Config != nil {
+				cc := *prof.Bundle.Config
+				cc.HasP2PToken = cc.HasP2PToken || strings.TrimSpace(cc.P2PToken) != ""
+				cc.P2PToken = ""
+				cc.HasSMBPass = cc.HasSMBPass || cc.SMBPass != ""
+				cc.SMBPass = ""
+				out["config"] = &cc
+			}
+			var vs []string
+			for _, v := range prof.Bundle.Vaults {
+				vs = append(vs, fmt.Sprintf("%s (%s)", v.Slug, v.DefaultMethod))
+			}
+			out["vaults"] = vs
+			var ss []string
+			for _, s := range prof.Bundle.BlockSources {
+				ss = append(ss, fmt.Sprintf("%s -> %s", s.Name, s.Endpoint))
+			}
+			out["sources"] = ss
+		}
+		raw, _ := json.MarshalIndent(out, "", "  ")
+		fmt.Println(string(raw))
+		return nil
+
+	case "pull":
+		fs := flag.NewFlagSet("config pull", flag.ExitOnError)
+		profilePath := fs.String("profile", "", "配置文件路径")
+		_ = fs.Parse(rest)
+		prof, err := client.LoadProfile(*profilePath)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		bundle, err := client.NewAPIClient(prof.ServerURL, prof.Token).PullConfig(ctx, true)
+		if err != nil {
+			return err
+		}
+		prof.Bundle = bundle
+		if err := client.SaveProfile(*profilePath, prof); err != nil {
+			return err
+		}
+		fmt.Printf("已从服务端拉取最新配置 v%d（仓库: %d, 直连块源: %d）。\n",
+			bundle.Config.Version, len(bundle.Vaults), len(bundle.BlockSources))
+		return nil
+
+	case "set":
+		fs := flag.NewFlagSet("config set", flag.ExitOnError)
+		profilePath := fs.String("profile", "", "配置文件路径")
+		vault := fs.String("vault", "", "默认仓库 slug")
+		listen := fs.String("listen", "", "本地 WebDAV 监听地址 (如 127.0.0.1:18080)")
+		mode := fs.String("mode", "", "WebDAV 模式: both | decrypted | raw")
+		mountPt := fs.String("mount", "", "默认挂载点 (如 Z: / ~/Aran / ~/aran)")
+		cacheDir := fs.String("cache-dir", "", "本地缓存目录")
+		cacheMem := fs.String("cache-mem", "", "内存缓存上限 (如 256MB)")
+		cacheDisk := fs.String("cache-disk", "", "磁盘缓存上限 (如 8GB)")
+		prefetch := fs.Int("prefetch", -1, "预读块数 (0-16)")
+		syncSecs := fs.Int("sync-interval", -1, "同步周期秒数 (5-3600)")
+		directStr := fs.String("direct", "", "是否优先直连块源 (true|false)")
+		writeStr := fs.String("write", "", "是否允许写入 (true|false)")
+		p2pStr := fs.String("p2p", "", "是否启用 P2P UDP 加速 (true|false)")
+		p2pGroup := fs.String("p2p-group", "", "P2P 分组名 (默认 default)")
+		p2pDisc := fs.String("p2p-discovery", "", "P2P Discovery URL (留空自动使用主 BlockServer /p2p)")
+		p2pToken := fs.String("p2p-token", "", "P2P Discovery Token")
+		p2pPort := fs.Int("p2p-port", -1, "P2P UDP 监听端口 (0=随机)")
+		p2pPeers := fs.String("p2p-peers", "", "静态 P2P 节点列表 (逗号分隔 ip:port；传 '-' 清空)")
+		p2pRace := fs.String("p2p-race", "", "是否与 HTTP 并行竞速 (true|false)")
+		p2pServe := fs.String("p2p-serve", "", "是否开启本地缓存做种 (true|false)")
+		p2pTimeout := fs.Int("p2p-timeout", -1, "P2P 单块超时秒数 (2-120)")
+		smbStr := fs.String("smb", "", "是否启用 SMB2/3 (Samba) 服务 (true|false)")
+		smbListen := fs.String("smb-listen", "", "SMB2/3 监听地址 (如 127.0.0.1:14450 或 0.0.0.0:445)")
+		smbUser := fs.String("smb-user", "", "SMB 用户名 (传 '-' 清空为访客模式)")
+		smbPass := fs.String("smb-pass", "", "SMB 密码 (传 '-' 清空)")
+		nfsStr := fs.String("nfs", "", "是否启用 NFSv3 服务 (true|false)")
+		nfsListen := fs.String("nfs-listen", "", "NFSv3 监听地址 (如 127.0.0.1:12049)")
+		_ = fs.Parse(rest)
+
+		patch := map[string]any{}
+		if *vault != "" {
+			patch["default_vault"] = *vault
+		}
+		if *listen != "" {
+			patch["webdav_listen"] = *listen
+		}
+		if *mode != "" {
+			patch["webdav_mode"] = *mode
+		}
+		if *mountPt != "" {
+			patch["mount_point"] = *mountPt
+		}
+		if *cacheDir != "" {
+			patch["cache_dir"] = *cacheDir
+		}
+		if *cacheMem != "" {
+			patch["cache_mem_bytes"] = *cacheMem
+		}
+		if *cacheDisk != "" {
+			patch["cache_disk_bytes"] = *cacheDisk
+		}
+		if *prefetch >= 0 {
+			patch["prefetch_ahead"] = *prefetch
+		}
+		if *syncSecs >= 0 {
+			patch["sync_interval_secs"] = *syncSecs
+		}
+		if *directStr != "" {
+			patch["direct_block_fetch"] = strings.EqualFold(*directStr, "true")
+		}
+		if *writeStr != "" {
+			patch["allow_write"] = strings.EqualFold(*writeStr, "true")
+		}
+		if *p2pStr != "" {
+			patch["p2p_enabled"] = strings.EqualFold(*p2pStr, "true")
+		}
+		if *p2pGroup != "" {
+			patch["p2p_group"] = *p2pGroup
+		}
+		if *p2pDisc != "" {
+			if *p2pDisc == "-" {
+				patch["p2p_discovery"] = ""
+			} else {
+				patch["p2p_discovery"] = *p2pDisc
+			}
+		}
+		if *p2pToken != "" {
+			if *p2pToken == "-" {
+				patch["clear_p2p_token"] = true
+			} else {
+				patch["p2p_token"] = *p2pToken
+			}
+		}
+		if *p2pPort >= 0 {
+			patch["p2p_port"] = *p2pPort
+		}
+		if *p2pPeers != "" {
+			if *p2pPeers == "-" {
+				patch["p2p_peers"] = []string{}
+			} else {
+				var ps []string
+				for _, item := range strings.Split(*p2pPeers, ",") {
+					if s := strings.TrimSpace(item); s != "" {
+						ps = append(ps, s)
+					}
+				}
+				patch["p2p_peers"] = ps
+			}
+		}
+		if *p2pRace != "" {
+			patch["p2p_race_http"] = strings.EqualFold(*p2pRace, "true")
+		}
+		if *p2pServe != "" {
+			patch["p2p_serve_enabled"] = strings.EqualFold(*p2pServe, "true")
+		}
+		if *p2pTimeout >= 0 {
+			patch["p2p_timeout_secs"] = *p2pTimeout
+		}
+		if *smbStr != "" {
+			patch["smb_enabled"] = strings.EqualFold(*smbStr, "true")
+		}
+		if *smbListen != "" {
+			patch["smb_listen"] = *smbListen
+		}
+		if *smbUser != "" {
+			if *smbUser == "-" {
+				patch["smb_user"] = ""
+			} else {
+				patch["smb_user"] = *smbUser
+			}
+		}
+		if *smbPass != "" {
+			if *smbPass == "-" {
+				patch["clear_smb_pass"] = true
+			} else {
+				patch["smb_pass"] = *smbPass
+			}
+		}
+		if *nfsStr != "" {
+			patch["nfs_enabled"] = strings.EqualFold(*nfsStr, "true")
+		}
+		if *nfsListen != "" {
+			patch["nfs_listen"] = *nfsListen
+		}
+		if len(patch) == 0 {
+			return errors.New("未指定任何修改项，请传入 --cache-disk / --p2p / --smb / --nfs / --listen / --mode 等参数")
+		}
+
+		prof, err := client.LoadProfile(*profilePath)
+		if err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		api := client.NewAPIClient(prof.ServerURL, prof.Token)
+		if _, err := api.PushConfig(ctx, patch); err != nil {
+			return fmt.Errorf("下发配置失败: %w", err)
+		}
+		bundle, err := api.PullConfig(ctx, true)
+		if err != nil {
+			return err
+		}
+		prof.Bundle = bundle
+		_ = client.SaveProfile(*profilePath, prof)
+		fmt.Printf("云端配置已更新并同步至本地 (v%d)。\n", bundle.Config.Version)
+		return nil
+
+	default:
+		return fmt.Errorf("未知 config 子命令: %s", sub)
+	}
+}
+
+func cmdServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	profilePath := fs.String("profile", "", "配置文件路径")
+	listen := fs.String("listen", "", "监听地址（默认读取云端配置 127.0.0.1:18080）")
+	vault := fs.String("vault", "", "仓库 slug（默认读取云端配置）")
+	mode := fs.String("mode", "", "模式: both | decrypted | raw")
+	cacheDir := fs.String("cache-dir", "", "本地磁盘缓存目录")
+	cacheMem := fs.String("cache-mem", "", "内存缓存上限")
+	cacheDisk := fs.String("cache-disk", "", "磁盘缓存上限")
+	auth := fs.String("auth", "", "可选本地 Basic Auth (user:pass)")
+	_ = fs.Parse(args)
+
+	prof, _ := client.LoadProfile(*profilePath)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	mgr, httpSrv, boundAddr, err := startManagerHTTP(ctx, prof, *profilePath, *listen, *vault, *mode, *cacheDir, *cacheMem, *cacheDisk, *auth)
+	if err != nil {
+		return err
+	}
+	defer mgr.Shutdown()
+
+	baseURL := "http://" + boundAddr
+	fmt.Printf("Aran 本地缓存 WebDAV + Web UI 已启动 (%s/%s)\n", runtime.GOOS, runtime.GOARCH)
+	fmt.Printf("  Web 控制台:     %s/_ui/\n", baseURL)
+	fmt.Printf("  在线解密根目录: %s/\n", baseURL)
+	fmt.Printf("  纯 .Aran 结构:  %s/raw/\n", baseURL)
+	fmt.Printf("  手动挂载提示:   %s\n", client.MountHint(baseURL+"/", ""))
+	fmt.Println("按 Ctrl+C 停止服务。")
+
+	<-ctx.Done()
+	fmt.Println("\n正在关闭本地 WebDAV 服务…")
+	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return httpSrv.Shutdown(shutCtx)
+}
+
+func cmdMount(args []string) error {
+	fs := flag.NewFlagSet("mount", flag.ExitOnError)
+	profilePath := fs.String("profile", "", "配置文件路径")
+	listen := fs.String("listen", "", "本地 WebDAV 监听地址")
+	mountPt := fs.String("mount", "", "挂载点 (Windows: Z:, macOS: ~/Aran, Linux: ~/aran)")
+	driver := fs.String("driver", "auto", "挂载驱动: auto | winfsp | webclient | native | rclone | davfs2 | gio")
+	vault := fs.String("vault", "", "仓库 slug")
+	rawMode := fs.Bool("raw", false, "挂载纯 .Aran 清单与路径结构（而非解密视图）")
+	readOnly := fs.Bool("read-only", false, "只读挂载")
+	cacheDir := fs.String("cache-dir", "", "本地磁盘缓存目录")
+	cacheMem := fs.String("cache-mem", "", "内存缓存上限")
+	cacheDisk := fs.String("cache-disk", "", "磁盘缓存上限")
+	printOnly := fs.Bool("print-only", false, "仅打印本平台推荐挂载命令")
+	_ = fs.Parse(args)
+
+	prof, err := client.LoadProfile(*profilePath)
+	if err != nil {
+		return err
+	}
+
+	targetMount := strings.TrimSpace(*mountPt)
+	if targetMount == "" && prof.Bundle != nil && prof.Bundle.Config != nil {
+		targetMount = prof.Bundle.Config.MountPoint
+	}
+	if targetMount == "" {
+		targetMount = client.DefaultMountPoint()
+	}
+
+	if *printOnly {
+		addr := *listen
+		if addr == "" {
+			addr = "127.0.0.1:18080"
+		}
+		u := "http://" + addr + "/"
+		if *rawMode {
+			u = "http://" + addr + "/raw/"
+		}
+		fmt.Println(client.MountHint(u, targetMount))
+		return nil
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	mode := "both"
+	if *rawMode {
+		mode = "raw"
+	}
+	mgr, httpSrv, boundAddr, err := startManagerHTTP(ctx, prof, *profilePath, *listen, *vault, mode, *cacheDir, *cacheMem, *cacheDisk, "")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		mgr.Shutdown()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+	}()
+
+	mountMode := "decrypted"
+	if *rawMode {
+		mountMode = "raw"
+	}
+	handle, err := mgr.MountLocal(targetMount, *driver, mountMode, *readOnly)
+	if errors.Is(err, client.ErrWinFspNotInstalled) {
+		wf := client.DetectWinFsp()
+		fmt.Printf("未检测到 WinFsp 驱动。\n官方安装包: %s\n是否现在下载并安装 WinFsp（将弹出 UAC 提权确认）？[y/N]: ", wf.InstallerURL)
+		ans, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		ans = strings.ToLower(strings.TrimSpace(ans))
+		if ans == "y" || ans == "yes" {
+			fmt.Println("正在下载并安装 WinFsp…")
+			if _, iErr := client.InstallWinFsp(ctx); iErr != nil {
+				return iErr
+			}
+			fmt.Println("WinFsp 安装成功，正在重新挂载…")
+			handle, err = mgr.MountLocal(targetMount, *driver, mountMode, *readOnly)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	defer func() {
+		fmt.Printf("\n正在卸载 %s …\n", handle.MountPoint)
+		if uErr := mgr.UnmountLocal(); uErr != nil {
+			log.Printf("卸载警告: %v", uErr)
+		}
+	}()
+
+	fmt.Printf("挂载成功！\n")
+	fmt.Printf("  驱动:       %s\n", handle.Driver)
+	fmt.Printf("  挂载点:     %s\n", handle.MountPoint)
+	fmt.Printf("  本地源:     %s\n", handle.WebDAVURL)
+	fmt.Printf("  Web 控制台: http://%s/_ui/\n", boundAddr)
+	fmt.Println("保持前台运行，按 Ctrl+C 自动卸载并退出。")
+
+	if handle.WaitCh != nil {
+		select {
+		case <-ctx.Done():
+		case wErr := <-handle.WaitCh:
+			if wErr != nil && ctx.Err() == nil {
+				return fmt.Errorf("挂载进程异常退出: %w", wErr)
+			}
+		}
+	} else {
+		<-ctx.Done()
+	}
+	return nil
+}
+
+func cmdUnmount(args []string) error {
+	fs := flag.NewFlagSet("unmount", flag.ExitOnError)
+	mountPt := fs.String("mount", "", "挂载点")
+	_ = fs.Parse(args)
+	mp := *mountPt
+	if mp == "" {
+		mp = client.DefaultMountPoint()
+	}
+	if err := client.Unmount(mp); err != nil {
+		return err
+	}
+	fmt.Printf("已卸载 %s\n", mp)
+	return nil
+}
+
+func cmdWinFsp(args []string) error {
+	sub := "status"
+	rest := []string(nil)
+	if len(args) > 0 {
+		sub = args[0]
+		rest = args[1:]
+	}
+	switch sub {
+	case "status":
+		st := client.DetectWinFsp()
+		if !st.Supported {
+			fmt.Println("当前系统不是 Windows，不支持 WinFsp。")
+			return nil
+		}
+		if st.Installed {
+			fmt.Printf("WinFsp 已安装: %s\n", st.DLLPath)
+		} else {
+			fmt.Printf("WinFsp 未安装。\n下载地址: %s\n运行 'aran-client winfsp install' 确认下载并安装。\n", st.InstallerURL)
+		}
+		return nil
+
+	case "install":
+		fs := flag.NewFlagSet("winfsp install", flag.ExitOnError)
+		yes := fs.Bool("yes", false, "跳过交互式确认直接下载并安装 WinFsp")
+		_ = fs.Parse(rest)
+
+		st := client.DetectWinFsp()
+		if !st.Supported {
+			return errors.New("WinFsp 仅支持 Windows 系统")
+		}
+		if st.Installed {
+			fmt.Printf("WinFsp 已安装: %s\n", st.DLLPath)
+			return nil
+		}
+		if !*yes {
+			fmt.Printf("将从 GitHub 官方发布页下载并安装 WinFsp 驱动：\n  %s\n安装过程会弹出 Windows UAC 提权确认框。\n确认下载并安装？[y/N]: ", st.InstallerURL)
+			ans, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+			ans = strings.ToLower(strings.TrimSpace(ans))
+			if ans != "y" && ans != "yes" {
+				fmt.Println("已取消安装。")
+				return nil
+			}
+		}
+		fmt.Println("正在下载并安装官方 WinFsp 驱动…")
+		out, err := client.InstallWinFsp(context.Background())
+		if err != nil {
+			return err
+		}
+		fmt.Printf("WinFsp 安装成功！驱动路径: %s\n", out.DLLPath)
+		return nil
+
+	default:
+		return fmt.Errorf("未知 winfsp 子命令: %s (支持 status | install)", sub)
+	}
+}
+
+func cmdCache(args []string) error {
+	if len(args) < 1 {
+		return errors.New("用法: aran-client cache stats | clear")
+	}
+	baseDir := client.DefaultCacheDir()
+	prof, profErr := client.LoadProfile("")
+	if profErr == nil && prof.Bundle != nil && prof.Bundle.Config != nil && prof.Bundle.Config.CacheDir != "" {
+		baseDir = prof.Bundle.Config.CacheDir
+	}
+	dir := baseDir
+	if profErr == nil {
+		dir = client.ScopedCacheDirForProfile(baseDir, prof)
+	}
+	cache := arancache.NewTieredCache(0, dir, 1)
+	switch args[0] {
+	case "stats":
+		st := cache.Stats()
+		fmt.Printf("缓存目录: %s\n", filepath.Clean(dir))
+		fmt.Printf("磁盘占用: %.2f MiB (%d bytes)\n", float64(st.DiskBytes)/(1024*1024), st.DiskBytes)
+		return nil
+	case "clear":
+		cache.Purge("disk")
+		fmt.Printf("已清空本地磁盘缓存: %s\n", filepath.Clean(dir))
+		return nil
+	default:
+		return fmt.Errorf("未知 cache 子命令: %s", args[0])
+	}
+}

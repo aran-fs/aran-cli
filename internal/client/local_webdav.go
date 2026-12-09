@@ -1,0 +1,1096 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"mime"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/net/webdav"
+
+	"github.com/aran-fs/aran-core/aran"
+	arancache "github.com/aran-fs/aran-core/cache"
+	"github.com/aran-fs/aran-core/p2p"
+	"github.com/aran-fs/aran-core/protocol"
+)
+
+// LocalServer runs a local caching WebDAV server backed by MetaServer + local block cache.
+// Default root "/" serves the configured vault (decrypted by default), and "/raw/" serves raw .Aran manifests.
+type LocalServer struct {
+	api         *APIClient
+	profilePath string
+	profile     *Profile
+	cache       *arancache.TieredCache
+	lockSys     webdav.LockSystem
+
+	mu           sync.RWMutex
+	bundle       *ConfigBundle
+	vaultSlug    string
+	mode         string // decrypted | raw | both
+	allowWrite   bool
+	prefetch     int
+	syncInterval time.Duration
+	authUser     string
+	authPass     string
+	fetcher      *CachingBlockFetcher
+
+	protoMu     sync.Mutex
+	protoClosed bool
+	smbSrv      *SMBServer
+	smbSig      string
+	smbErr      string
+	nfsSrv      *NFSServer
+	nfsSig      string
+	nfsErr      string
+
+	// In-memory directory & ETag-keyed manifest cache for snappy OS Explorer / Finder browsing
+	dirCacheMu    sync.RWMutex
+	dirCache      map[string]cachedDir
+	nodeCache     map[string]cachedNode
+	manifestCache map[string][]byte // key: path + "@" + etag -> raw .Aran JSON
+}
+
+type cachedDir struct {
+	entries []TreeNode
+	exp     time.Time
+}
+
+type cachedNode struct {
+	node TreeNode
+	exp  time.Time
+}
+
+type LocalServerOptions struct {
+	ProfilePath string
+	Profile     *Profile
+	Vault       string // override default_vault
+	Mode        string // override webdav_mode (decrypted|raw|both)
+	CacheDir    string
+	CacheMem    string
+	CacheDisk   string
+	BasicUser   string
+	BasicPass   string
+}
+
+func NewLocalServer(opts LocalServerOptions) (*LocalServer, error) {
+	if opts.Profile == nil {
+		return nil, errors.New("profile is required")
+	}
+	api := NewAPIClient(opts.Profile.ServerURL, opts.Profile.Token)
+	bundle := opts.Profile.Bundle
+	if bundle == nil {
+		bundle = &ConfigBundle{
+			ServerURL:     opts.Profile.ServerURL,
+			Config:        protocol.DefaultClientConfig(protocol.DefaultClientConfig([16]byte{}).TenantID),
+			ProxyFallback: true,
+		}
+	}
+	cc := bundle.Config
+	if cc == nil {
+		cc = protocol.DefaultClientConfig([16]byte{})
+	}
+
+	vault := strings.TrimSpace(opts.Vault)
+	if vault == "" {
+		vault = cc.DefaultVault
+	}
+	if vault == "" {
+		vault = "default"
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(opts.Mode))
+	if mode == "" {
+		mode = cc.WebDAVMode
+	}
+	if mode == "" {
+		mode = "both"
+	}
+
+	cacheBaseDir := strings.TrimSpace(opts.CacheDir)
+	if cacheBaseDir == "" {
+		cacheBaseDir = cc.CacheDir
+	}
+	if cacheBaseDir == "" {
+		cacheBaseDir = DefaultCacheDir()
+	}
+	// Partition the disk block cache by (server, tenant) so switching accounts never exposes
+	// a previous tenant's cached blocks to the new tenant's P2P swarm.
+	cacheDir := ScopedCacheDirForProfile(cacheBaseDir, opts.Profile)
+
+	memStr := opts.CacheMem
+	if memStr == "" {
+		memStr = cc.CacheMemBytes
+	}
+	memMax, err := protocol.ParseByteSize(memStr)
+	if err != nil || memMax < 0 {
+		memMax = 128 << 20
+	}
+
+	diskStr := opts.CacheDisk
+	if diskStr == "" {
+		diskStr = cc.CacheDiskBytes
+	}
+	diskMax, err := protocol.ParseByteSize(diskStr)
+	if err != nil || diskMax < 0 {
+		diskMax = 4 << 30
+	}
+
+	syncSecs := cc.SyncIntervalSecs
+	if syncSecs < 5 {
+		syncSecs = 30
+	}
+
+	cache := arancache.NewTieredCache(memMax, cacheDir, diskMax)
+	fetcher := NewCachingBlockFetcher(api, cache, vault, bundle)
+
+	ls := &LocalServer{
+		api:           api,
+		profilePath:   opts.ProfilePath,
+		profile:       opts.Profile,
+		cache:         cache,
+		lockSys:       webdav.NewMemLS(),
+		bundle:        bundle,
+		vaultSlug:     vault,
+		mode:          mode,
+		allowWrite:    cc.AllowWrite,
+		prefetch:      cc.PrefetchAhead,
+		syncInterval:  time.Duration(syncSecs) * time.Second,
+		authUser:      opts.BasicUser,
+		authPass:      opts.BasicPass,
+		fetcher:       fetcher,
+		dirCache:      make(map[string]cachedDir),
+		nodeCache:     make(map[string]cachedNode),
+		manifestCache: make(map[string][]byte),
+	}
+	ls.reconcileProtocols(cc)
+	return ls, nil
+}
+
+func (s *LocalServer) Cache() *arancache.TieredCache { return s.cache }
+
+// ScopedCacheDirForProfile derives a tenant-isolated cache subdirectory under baseDir
+// keyed by (server URL, tenant ID, tenant slug) to enforce cross-account seeding boundaries.
+func ScopedCacheDirForProfile(baseDir string, prof *Profile) string {
+	if baseDir == "" {
+		return ""
+	}
+	if prof == nil {
+		return baseDir
+	}
+	srv := strings.ToLower(strings.TrimRight(strings.TrimSpace(prof.ServerURL), "/"))
+	slug := strings.ToLower(strings.TrimSpace(prof.TenantSlug))
+	tid := ""
+	if prof.Bundle != nil && prof.Bundle.Tenant != nil {
+		tid = prof.Bundle.Tenant.ID.String()
+		if slug == "" {
+			slug = strings.ToLower(strings.TrimSpace(prof.Bundle.Tenant.Slug))
+		}
+	}
+	scopeKey := srv + "|" + tid + "|" + slug
+	sum := sha256.Sum256([]byte(scopeKey))
+	hashPart := hex.EncodeToString(sum[:8])
+	label := protocol.SanitizeSlug(slug)
+	if label == "" || label == "default" {
+		return filepath.Join(baseDir, "tenant-"+hashPart)
+	}
+	if len(label) > 24 {
+		label = label[:24]
+	}
+	return filepath.Join(baseDir, label+"-"+hashPart)
+}
+
+// P2PStats returns live P2P swarm telemetry.
+func (s *LocalServer) P2PStats() p2p.Stats {
+	if s.fetcher == nil {
+		return p2p.Stats{}
+	}
+	return s.fetcher.P2PStats()
+}
+
+// SMBStatus returns live status of the embedded SMB2/3 (Samba) server.
+func (s *LocalServer) SMBStatus() SMBStatus {
+	s.protoMu.Lock()
+	srv := s.smbSrv
+	lastErr := s.smbErr
+	sig := s.smbSig
+	s.protoMu.Unlock()
+	if srv != nil {
+		st := srv.Status()
+		if lastErr != "" && st.LastError == "" {
+			st.LastError = lastErr
+		}
+		return st
+	}
+	return SMBStatus{
+		Enabled:   sig != "" || lastErr != "",
+		Running:   false,
+		LastError: lastErr,
+	}
+}
+
+// NFSStatus returns live status of the embedded NFSv3 server.
+func (s *LocalServer) NFSStatus() NFSStatus {
+	s.protoMu.Lock()
+	srv := s.nfsSrv
+	lastErr := s.nfsErr
+	sig := s.nfsSig
+	s.protoMu.Unlock()
+	if srv != nil {
+		st := srv.Status()
+		if lastErr != "" && st.LastError == "" {
+			st.LastError = lastErr
+		}
+		return st
+	}
+	return NFSStatus{
+		Enabled:   sig != "" || lastErr != "",
+		Running:   false,
+		LastError: lastErr,
+	}
+}
+
+func (s *LocalServer) reconcileProtocols(cfg *protocol.ClientConfig) {
+	s.protoMu.Lock()
+	defer s.protoMu.Unlock()
+	if s.protoClosed {
+		return
+	}
+
+	// Reconcile SMB2/3 server
+	if cfg == nil || !cfg.SMBEnabled {
+		if s.smbSrv != nil {
+			s.smbSrv.Close()
+			s.smbSrv = nil
+		}
+		s.smbSig = ""
+		s.smbErr = ""
+	} else {
+		listen := strings.TrimSpace(cfg.SMBListen)
+		if listen == "" {
+			listen = "127.0.0.1:14450"
+		}
+		sig := fmt.Sprintf("1|%s|%s|%s", listen, strings.TrimSpace(cfg.SMBUser), cfg.SMBPass)
+		if sig != s.smbSig || s.smbSrv == nil {
+			if s.smbSrv != nil {
+				s.smbSrv.Close()
+				s.smbSrv = nil
+			}
+			s.smbSig = sig
+			s.smbErr = ""
+			srv := NewSMBServer(s, listen, cfg.SMBUser, cfg.SMBPass)
+			if err := srv.Start(); err != nil {
+				s.smbErr = err.Error()
+				s.smbSig = ""
+				log.Printf("[aran-client] SMB start warning: %v", err)
+			} else {
+				s.smbSrv = srv
+			}
+		}
+	}
+
+	// Reconcile NFSv3 server
+	if cfg == nil || !cfg.NFSEnabled {
+		if s.nfsSrv != nil {
+			s.nfsSrv.Close()
+			s.nfsSrv = nil
+		}
+		s.nfsSig = ""
+		s.nfsErr = ""
+	} else {
+		listen := strings.TrimSpace(cfg.NFSListen)
+		if listen == "" {
+			listen = "127.0.0.1:12049"
+		}
+		sig := "1|" + listen
+		if sig != s.nfsSig || s.nfsSrv == nil {
+			if s.nfsSrv != nil {
+				s.nfsSrv.Close()
+				s.nfsSrv = nil
+			}
+			s.nfsSig = sig
+			s.nfsErr = ""
+			srv := NewNFSServer(s, listen)
+			if err := srv.Start(); err != nil {
+				s.nfsErr = err.Error()
+				s.nfsSig = ""
+				log.Printf("[aran-client] NFS start warning: %v", err)
+			} else {
+				s.nfsSrv = srv
+			}
+		}
+	}
+}
+
+// Close shuts down background P2P UDP networking and embedded SMB/NFS protocol servers.
+func (s *LocalServer) Close() {
+	s.protoMu.Lock()
+	s.protoClosed = true
+	smb := s.smbSrv
+	nfs := s.nfsSrv
+	s.smbSrv = nil
+	s.nfsSrv = nil
+	s.smbSig = ""
+	s.nfsSig = ""
+	s.protoMu.Unlock()
+
+	if smb != nil {
+		smb.Close()
+	}
+	if nfs != nil {
+		nfs.Close()
+	}
+	if s.fetcher != nil {
+		s.fetcher.Close()
+	}
+}
+
+// SyncNow pulls the latest remote config from MetaServer and hot-applies changes.
+func (s *LocalServer) SyncNow(ctx context.Context) (*ConfigBundle, error) {
+	b, err := s.api.PullConfig(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	s.ApplyBundle(b)
+	if s.profile != nil && s.profilePath != "" {
+		s.profile.Bundle = b
+		_ = SaveProfile(s.profilePath, s.profile)
+	}
+	return b, nil
+}
+
+func (s *LocalServer) ApplyBundle(b *ConfigBundle) {
+	if b == nil {
+		return
+	}
+	s.mu.Lock()
+	prevVer := int64(0)
+	if s.bundle != nil && s.bundle.Config != nil {
+		prevVer = s.bundle.Config.Version
+	}
+	s.bundle = b
+	if b.Config != nil {
+		s.allowWrite = b.Config.AllowWrite
+		s.prefetch = b.Config.PrefetchAhead
+		if b.Config.SyncIntervalSecs >= 5 {
+			s.syncInterval = time.Duration(b.Config.SyncIntervalSecs) * time.Second
+		}
+		memMax, err1 := protocol.ParseByteSize(b.Config.CacheMemBytes)
+		diskMax, err2 := protocol.ParseByteSize(b.Config.CacheDiskBytes)
+		if err1 == nil && err2 == nil {
+			s.cache.SetLimits(memMax, diskMax)
+		}
+	}
+	s.mu.Unlock()
+	s.fetcher.UpdateBundle(b)
+	s.reconcileProtocols(b.Config)
+
+	if b.Config != nil && b.Config.Version != prevVer {
+		s.InvalidateTreeCache()
+		log.Printf("[aran-client] synced remote config v%d (vault=%s sources=%d direct=%v p2p=%v smb=%v nfs=%v)",
+			b.Config.Version, s.vaultSlug, len(b.BlockSources), b.Config.DirectBlockFetch, b.Config.P2PEnabled, b.Config.SMBEnabled, b.Config.NFSEnabled)
+	}
+}
+
+// StartSyncLoop periodically refreshes config & clears stale directory listings.
+func (s *LocalServer) StartSyncLoop(ctx context.Context) {
+	go func() {
+		for {
+			s.mu.RLock()
+			interval := s.syncInterval
+			s.mu.RUnlock()
+			if interval < 5*time.Second {
+				interval = 30 * time.Second
+			}
+			t := time.NewTimer(interval)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return
+			case <-t.C:
+				syncCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				if _, err := s.SyncNow(syncCtx); err != nil {
+					log.Printf("[aran-client] config sync warning: %v", err)
+				}
+				cancel()
+			}
+		}
+	}()
+}
+
+func (s *LocalServer) InvalidateTreeCache() {
+	s.dirCacheMu.Lock()
+	s.dirCache = make(map[string]cachedDir)
+	s.nodeCache = make(map[string]cachedNode)
+	s.dirCacheMu.Unlock()
+}
+
+func (s *LocalServer) currentVaultInfo() *VaultInfo {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.bundle == nil {
+		return nil
+	}
+	for i := range s.bundle.Vaults {
+		if strings.EqualFold(s.bundle.Vaults[i].Slug, s.vaultSlug) {
+			v := s.bundle.Vaults[i]
+			return &v
+		}
+	}
+	return nil
+}
+
+// Handler returns the local HTTP/WebDAV handler:
+//   - /_status   -> local cache & sync JSON telemetry
+//   - /raw/...   -> raw .Aran manifest WebDAV (when mode is "both" or "raw")
+//   - /...       -> decrypted WebDAV (or raw when mode == "raw")
+func (s *LocalServer) Handler() http.Handler {
+	rawHandler := &webdav.Handler{
+		Prefix:     "/raw",
+		FileSystem: &localWebDAVFS{srv: s, rawMode: true},
+		LockSystem: s.lockSys,
+	}
+	rootRawHandler := &webdav.Handler{
+		Prefix:     "",
+		FileSystem: &localWebDAVFS{srv: s, rawMode: true},
+		LockSystem: s.lockSys,
+	}
+	decHandler := &webdav.Handler{
+		Prefix:     "",
+		FileSystem: &localWebDAVFS{srv: s, rawMode: false},
+		LockSystem: s.lockSys,
+	}
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Optional Basic Auth if user explicitly enabled it (e.g. binding to 0.0.0.0)
+		if s.authUser != "" || s.authPass != "" {
+			u, p, ok := r.BasicAuth()
+			if !ok || u != s.authUser || p != s.authPass {
+				w.Header().Set("WWW-Authenticate", `Basic realm="Aran Local WebDAV"`)
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+		}
+
+		if r.URL.Path == "/_status" && r.Method == http.MethodGet {
+			s.mu.RLock()
+			ver := int64(0)
+			srcCnt := 0
+			direct := true
+			if s.bundle != nil {
+				srcCnt = len(s.bundle.BlockSources)
+				if s.bundle.Config != nil {
+					ver = s.bundle.Config.Version
+					direct = s.bundle.Config.DirectBlockFetch
+				}
+			}
+			resp := map[string]any{
+				"status":             "ok",
+				"server_url":         s.api.BaseURL,
+				"vault":              s.vaultSlug,
+				"mode":               s.mode,
+				"config_version":     ver,
+				"block_sources":      srcCnt,
+				"direct_block_fetch": direct,
+				"cache":              s.cache.Stats(),
+				"p2p":                s.P2PStats(),
+				"smb":                s.SMBStatus(),
+				"nfs":                s.NFSStatus(),
+			}
+			s.mu.RUnlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
+
+		s.mu.RLock()
+		mode := s.mode
+		s.mu.RUnlock()
+
+		if mode == "raw" {
+			rootRawHandler.ServeHTTP(w, r)
+			return
+		}
+		if mode == "both" && (r.URL.Path == "/raw" || strings.HasPrefix(r.URL.Path, "/raw/")) {
+			rawHandler.ServeHTTP(w, r)
+			return
+		}
+		decHandler.ServeHTTP(w, r)
+	})
+}
+
+// --- Local WebDAV FileSystem Implementation ---
+
+type localWebDAVFS struct {
+	srv     *LocalServer
+	rawMode bool
+}
+
+func (f *localWebDAVFS) toLogical(name string) (string, bool, error) {
+	norm, err := protocol.NormalizePath(name)
+	if err != nil {
+		return "", false, os.ErrInvalid
+	}
+	if f.rawMode && norm != "/" {
+		if stripped, ok := protocol.StripAranSuffix(norm); ok {
+			return stripped, true, nil
+		}
+	}
+	return norm, false, nil
+}
+
+func (f *localWebDAVFS) listDirCached(ctx context.Context, dirPath string) ([]TreeNode, error) {
+	now := time.Now()
+	f.srv.dirCacheMu.RLock()
+	if c, ok := f.srv.dirCache[dirPath]; ok && now.Before(c.exp) {
+		f.srv.dirCacheMu.RUnlock()
+		return c.entries, nil
+	}
+	f.srv.dirCacheMu.RUnlock()
+
+	// Lightweight listing without manifest bodies (manifests are fetched lazily and cached by ETag)
+	entries, err := f.srv.api.ListTree(ctx, f.srv.vaultSlug, dirPath, false)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, os.ErrNotExist
+		}
+		return nil, err
+	}
+
+	f.srv.mu.RLock()
+	ttl := f.srv.syncInterval
+	f.srv.mu.RUnlock()
+	if ttl < 30*time.Second {
+		ttl = 30 * time.Second
+	}
+	f.srv.dirCacheMu.Lock()
+	f.srv.dirCache[dirPath] = cachedDir{entries: entries, exp: now.Add(ttl)}
+	for _, e := range entries {
+		f.srv.nodeCache[e.Path] = cachedNode{node: e, exp: now.Add(ttl)}
+	}
+	f.srv.dirCacheMu.Unlock()
+	return entries, nil
+}
+
+func (f *localWebDAVFS) lookupNode(ctx context.Context, name string) (*TreeNode, error) {
+	norm, err := protocol.NormalizePath(name)
+	if err != nil {
+		return nil, os.ErrInvalid
+	}
+	if norm == "/" {
+		return &TreeNode{Name: "/", Path: "/", IsDir: true, UpdatedAt: time.Now().UTC()}, nil
+	}
+
+	logical := norm
+	wantFile := false
+	if f.rawMode {
+		if stripped, ok := protocol.StripAranSuffix(norm); ok {
+			logical = stripped
+			wantFile = true
+		}
+	}
+
+	// Check node cache first
+	now := time.Now()
+	f.srv.dirCacheMu.RLock()
+	if cn, ok := f.srv.nodeCache[logical]; ok && now.Before(cn.exp) {
+		f.srv.dirCacheMu.RUnlock()
+		if f.rawMode && wantFile && cn.node.IsDir {
+			return nil, os.ErrNotExist
+		}
+		if f.rawMode && !wantFile && !cn.node.IsDir {
+			return nil, os.ErrNotExist
+		}
+		cp := cn.node
+		return &cp, nil
+	}
+	f.srv.dirCacheMu.RUnlock()
+
+	// Load parent directory (populates cache for all siblings!)
+	parentPath, _ := protocol.SplitPath(logical)
+	entries, err := f.listDirCached(ctx, parentPath)
+	if err != nil {
+		return nil, err
+	}
+	for _, e := range entries {
+		if e.Path == logical {
+			if f.rawMode && wantFile && e.IsDir {
+				return nil, os.ErrNotExist
+			}
+			if f.rawMode && !wantFile && !e.IsDir {
+				return nil, os.ErrNotExist
+			}
+			cp := e
+			return &cp, nil
+		}
+	}
+	return nil, os.ErrNotExist
+}
+
+func (f *localWebDAVFS) Mkdir(ctx context.Context, name string, _ os.FileMode) error {
+	if !f.srv.allowWrite {
+		return os.ErrPermission
+	}
+	norm, err := protocol.NormalizePath(name)
+	if err != nil || norm == "/" {
+		return os.ErrInvalid
+	}
+	if err := f.srv.api.Mkdir(ctx, f.srv.vaultSlug, norm); err != nil {
+		return err
+	}
+	f.srv.InvalidateTreeCache()
+	return nil
+}
+
+func (f *localWebDAVFS) RemoveAll(ctx context.Context, name string) error {
+	if !f.srv.allowWrite {
+		return os.ErrPermission
+	}
+	logical, _, err := f.toLogical(name)
+	if err != nil || logical == "/" {
+		return os.ErrPermission
+	}
+	if err := f.srv.api.DeleteNode(ctx, f.srv.vaultSlug, logical, true); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return os.ErrNotExist
+		}
+		return err
+	}
+	f.srv.InvalidateTreeCache()
+	return nil
+}
+
+func (f *localWebDAVFS) Rename(ctx context.Context, oldName, newName string) error {
+	if !f.srv.allowWrite {
+		return os.ErrPermission
+	}
+	oldL, _, err := f.toLogical(oldName)
+	if err != nil || oldL == "/" {
+		return os.ErrInvalid
+	}
+	newL, _, err := f.toLogical(newName)
+	if err != nil || newL == "/" {
+		return os.ErrInvalid
+	}
+	if err := f.srv.api.MoveNode(ctx, f.srv.vaultSlug, oldL, newL, true); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return os.ErrNotExist
+		}
+		return err
+	}
+	f.srv.InvalidateTreeCache()
+	return nil
+}
+
+func (f *localWebDAVFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	n, err := f.lookupNode(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return newLocalFileInfo(n, f.rawMode), nil
+}
+
+func (f *localWebDAVFS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode) (webdav.File, error) {
+	isWrite := flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0
+	if isWrite {
+		if !f.srv.allowWrite {
+			return nil, os.ErrPermission
+		}
+		logical, _, err := f.toLogical(name)
+		if err != nil || logical == "/" {
+			return nil, os.ErrInvalid
+		}
+		tmp, err := os.CreateTemp("", "aran-client-put-*")
+		if err != nil {
+			return nil, err
+		}
+		return &localWriteFile{
+			fs:      f,
+			ctx:     ctx,
+			logical: logical,
+			tmp:     tmp,
+		}, nil
+	}
+
+	node, err := f.lookupNode(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if node.IsDir {
+		entries, err := f.listDirCached(ctx, node.Path)
+		if err != nil {
+			return nil, err
+		}
+		infos := make([]fs.FileInfo, 0, len(entries))
+		for i := range entries {
+			infos = append(infos, newLocalFileInfo(&entries[i], f.rawMode))
+		}
+		return &localDirFile{
+			info:     newLocalFileInfo(node, f.rawMode),
+			children: infos,
+		}, nil
+	}
+
+	if f.rawMode {
+		return &localRawReadFile{
+			srv:  f.srv,
+			ctx:  ctx,
+			node: *node,
+			info: newLocalFileInfo(node, true),
+		}, nil
+	}
+
+	return &localDecryptedReadFile{
+		srv:  f.srv,
+		ctx:  ctx,
+		node: *node,
+		info: newLocalFileInfo(node, false),
+	}, nil
+}
+
+func (s *LocalServer) loadManifestCached(ctx context.Context, node *TreeNode) ([]byte, error) {
+	if len(node.Manifest) > 0 {
+		return []byte(node.Manifest), nil
+	}
+	mKey := node.Path + "@" + node.ETag
+	s.dirCacheMu.RLock()
+	cached, hit := s.manifestCache[mKey]
+	s.dirCacheMu.RUnlock()
+	if hit {
+		return cached, nil
+	}
+	manifestBytes, err := s.api.GetManifest(ctx, s.vaultSlug, node.Path)
+	if err != nil {
+		return nil, err
+	}
+	s.dirCacheMu.Lock()
+	s.manifestCache[mKey] = manifestBytes
+	s.dirCacheMu.Unlock()
+	return manifestBytes, nil
+}
+
+func (s *LocalServer) openDecryptedReader(ctx context.Context, node *TreeNode) (*aran.Reader, error) {
+	manifestBytes, err := s.loadManifestCached(ctx, node)
+	if err != nil {
+		return nil, err
+	}
+	manifest, err := aran.ParseManifest(manifestBytes)
+	if err != nil {
+		return nil, err
+	}
+	var explicitKey, explicitPass []byte
+	if vi := s.currentVaultInfo(); vi != nil {
+		if vi.DefaultKey != "" {
+			explicitKey = []byte(vi.DefaultKey)
+		}
+		if vi.DefaultPassword != "" {
+			explicitPass = []byte(vi.DefaultPassword)
+		}
+	}
+	var effKey []byte
+	if manifest.Key != "" {
+		effKey = []byte(manifest.Key)
+	} else if manifest.KeyWrap != nil {
+		effKey, err = aran.UnwrapKey(manifest.KeyWrap, explicitPass)
+		if err != nil {
+			return nil, err
+		}
+	} else if len(explicitKey) > 0 {
+		effKey = explicitKey
+	} else {
+		effKey = aran.DefaultKey
+	}
+
+	s.mu.RLock()
+	prefetch := s.prefetch
+	s.mu.RUnlock()
+
+	return aran.NewReader(ctx, manifest, effKey, s.fetcher, prefetch), nil
+}
+
+// --- FileInfo & File Adapters ---
+
+type localFileInfo struct {
+	name        string
+	size        int64
+	isDir       bool
+	modTime     time.Time
+	etag        string
+	contentType string
+}
+
+func newLocalFileInfo(n *TreeNode, rawMode bool) *localFileInfo {
+	if n.IsDir {
+		name := n.Name
+		if n.Path == "/" {
+			name = "/"
+		}
+		return &localFileInfo{name: name, isDir: true, modTime: n.UpdatedAt}
+	}
+	if rawMode {
+		sz := int64(len(n.Manifest))
+		if sz == 0 {
+			sz = int64(n.ManifestBytes)
+		}
+		name := n.AranName
+		if name == "" {
+			name = n.Name + ".Aran"
+		}
+		return &localFileInfo{
+			name:        name,
+			size:        sz,
+			isDir:       false,
+			modTime:     n.UpdatedAt,
+			etag:        `"` + n.ETag + `-raw"`,
+			contentType: "application/json",
+		}
+	}
+	ct := strings.TrimSpace(n.ContentType)
+	if ct == "" {
+		if ext := path.Ext(n.Name); ext != "" {
+			ct = mime.TypeByExtension(ext)
+		}
+		if ct == "" {
+			ct = "application/octet-stream"
+		}
+	}
+	return &localFileInfo{
+		name:        n.Name,
+		size:        n.SizeBytes,
+		isDir:       false,
+		modTime:     n.UpdatedAt,
+		etag:        `"` + n.ETag + `"`,
+		contentType: ct,
+	}
+}
+
+func (fi *localFileInfo) Name() string       { return fi.name }
+func (fi *localFileInfo) Size() int64        { return fi.size }
+func (fi *localFileInfo) IsDir() bool        { return fi.isDir }
+func (fi *localFileInfo) ModTime() time.Time { return fi.modTime }
+func (fi *localFileInfo) Sys() any           { return nil }
+func (fi *localFileInfo) Mode() os.FileMode {
+	if fi.isDir {
+		return os.ModeDir | 0o755
+	}
+	return 0o644
+}
+func (fi *localFileInfo) ContentType(_ context.Context) (string, error) {
+	if fi.isDir {
+		return "", webdav.ErrNotImplemented
+	}
+	if fi.contentType == "" {
+		return "application/octet-stream", nil
+	}
+	return fi.contentType, nil
+}
+func (fi *localFileInfo) ETag(_ context.Context) (string, error) {
+	if fi.etag == "" {
+		return "", webdav.ErrNotImplemented
+	}
+	return fi.etag, nil
+}
+
+type localDirFile struct {
+	info     *localFileInfo
+	children []fs.FileInfo
+	pos      int
+}
+
+func (d *localDirFile) Close() error                   { return nil }
+func (d *localDirFile) Read([]byte) (int, error)       { return 0, os.ErrInvalid }
+func (d *localDirFile) Seek(int64, int) (int64, error) { return 0, os.ErrInvalid }
+func (d *localDirFile) Write([]byte) (int, error)      { return 0, os.ErrPermission }
+func (d *localDirFile) Stat() (os.FileInfo, error)     { return d.info, nil }
+func (d *localDirFile) Readdir(count int) ([]fs.FileInfo, error) {
+	if d.pos >= len(d.children) {
+		if count > 0 {
+			return nil, io.EOF
+		}
+		return nil, nil
+	}
+	if count <= 0 {
+		out := d.children[d.pos:]
+		d.pos = len(d.children)
+		return out, nil
+	}
+	end := d.pos + count
+	if end > len(d.children) {
+		end = len(d.children)
+	}
+	out := d.children[d.pos:end]
+	d.pos = end
+	return out, nil
+}
+
+type localRawReadFile struct {
+	srv  *LocalServer
+	ctx  context.Context
+	node TreeNode
+	info *localFileInfo
+	r    *bytes.Reader
+}
+
+func (f *localRawReadFile) ensureReader() error {
+	if f.r != nil {
+		return nil
+	}
+	raw, err := f.srv.loadManifestCached(f.ctx, &f.node)
+	if err != nil {
+		return err
+	}
+	f.info.size = int64(len(raw))
+	f.r = bytes.NewReader(raw)
+	return nil
+}
+
+func (f *localRawReadFile) Close() error { return nil }
+func (f *localRawReadFile) Read(p []byte) (int, error) {
+	if err := f.ensureReader(); err != nil {
+		return 0, err
+	}
+	return f.r.Read(p)
+}
+func (f *localRawReadFile) Seek(off int64, whence int) (int64, error) {
+	if err := f.ensureReader(); err != nil {
+		return 0, err
+	}
+	return f.r.Seek(off, whence)
+}
+func (f *localRawReadFile) Write([]byte) (int, error)          { return 0, os.ErrPermission }
+func (f *localRawReadFile) Readdir(int) ([]fs.FileInfo, error) { return nil, os.ErrInvalid }
+func (f *localRawReadFile) Stat() (os.FileInfo, error)         { return f.info, nil }
+
+type localDecryptedReadFile struct {
+	srv  *LocalServer
+	ctx  context.Context
+	node TreeNode
+	info *localFileInfo
+	r    *aran.Reader
+}
+
+func (f *localDecryptedReadFile) ensureReader() error {
+	if f.r != nil {
+		return nil
+	}
+	r, err := f.srv.openDecryptedReader(f.ctx, &f.node)
+	if err != nil {
+		return err
+	}
+	f.r = r
+	return nil
+}
+
+func (f *localDecryptedReadFile) Close() error {
+	if f.r != nil {
+		return f.r.Close()
+	}
+	return nil
+}
+func (f *localDecryptedReadFile) Read(p []byte) (int, error) {
+	if err := f.ensureReader(); err != nil {
+		return 0, err
+	}
+	return f.r.Read(p)
+}
+func (f *localDecryptedReadFile) Seek(off int64, whence int) (int64, error) {
+	if err := f.ensureReader(); err != nil {
+		return 0, err
+	}
+	return f.r.Seek(off, whence)
+}
+func (f *localDecryptedReadFile) Write([]byte) (int, error)          { return 0, os.ErrPermission }
+func (f *localDecryptedReadFile) Readdir(int) ([]fs.FileInfo, error) { return nil, os.ErrInvalid }
+func (f *localDecryptedReadFile) Stat() (os.FileInfo, error)         { return f.info, nil }
+
+type localWriteFile struct {
+	fs      *localWebDAVFS
+	ctx     context.Context
+	logical string
+	tmp     *os.File
+	written int64
+	closed  bool
+}
+
+func (f *localWriteFile) Read(p []byte) (int, error)              { return f.tmp.Read(p) }
+func (f *localWriteFile) Seek(off int64, whence int) (int64, error) { return f.tmp.Seek(off, whence) }
+func (f *localWriteFile) Readdir(int) ([]fs.FileInfo, error)      { return nil, os.ErrInvalid }
+func (f *localWriteFile) Stat() (os.FileInfo, error) {
+	return &localFileInfo{name: path.Base(f.logical), size: f.written, modTime: time.Now().UTC()}, nil
+}
+func (f *localWriteFile) Write(p []byte) (int, error) {
+	n, err := f.tmp.Write(p)
+	f.written += int64(n)
+	return n, err
+}
+
+func (f *localWriteFile) Close() error {
+	if f.closed {
+		return nil
+	}
+	f.closed = true
+	tmpPath := f.tmp.Name()
+	defer os.Remove(tmpPath)
+	defer f.tmp.Close()
+
+	if _, err := f.tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+
+	if f.fs.rawMode {
+		raw, err := io.ReadAll(f.tmp)
+		if err != nil {
+			return err
+		}
+		if _, err := aran.ParseManifest(raw); err != nil {
+			return fmt.Errorf("invalid .Aran manifest: %w", err)
+		}
+		if _, err := f.fs.srv.api.PutManifest(f.ctx, f.fs.srv.vaultSlug, f.logical, raw); err != nil {
+			return err
+		}
+		f.fs.srv.InvalidateTreeCache()
+		return nil
+	}
+
+	// Decrypted mode: encrypt locally -> upload blocks (direct or proxy) -> save .Aran manifest on MetaServer!
+	method := "AES"
+	blockSize := aran.DefaultBlockSize
+	var key []byte
+	if vi := f.fs.srv.currentVaultInfo(); vi != nil {
+		if vi.DefaultMethod != "" {
+			method = vi.DefaultMethod
+		}
+		if vi.DefaultBlockSize > 0 {
+			blockSize = vi.DefaultBlockSize
+		}
+		if vi.DefaultKey != "" {
+			key = []byte(vi.DefaultKey)
+		}
+	}
+	_, rawManifest, err := aran.EncryptStream(f.ctx, f.tmp, aran.EncryptOptions{
+		Method:    method,
+		BlockSize: blockSize,
+		Key:       key,
+	}, f.fs.srv.fetcher)
+	if err != nil {
+		return err
+	}
+	if _, err := f.fs.srv.api.PutManifest(f.ctx, f.fs.srv.vaultSlug, f.logical, rawManifest); err != nil {
+		return err
+	}
+	f.fs.srv.InvalidateTreeCache()
+	return nil
+}
