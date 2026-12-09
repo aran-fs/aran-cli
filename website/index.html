@@ -651,7 +651,7 @@ npx aran-cli download /videos/demo.mp4 ./demo-downloaded.mp4
 # 仅导出原始 .Aran 清单文件
 npx aran-cli download --raw /videos/demo.mp4 ./demo.mp4.Aran</code></pre>
             </div>
-            <p class="qs-note" data-i18n-html="qs_auth_note">支持多仓库切换（<code>--vault &lt;slug&gt;</code>）、自定义加密算法（<code>--method AES|SM4|NONE</code>）和分块大小（<code>--block-size 4MB</code>）。</p>
+            <p class="qs-note" data-i18n-html="qs_auth_note">支持多仓库切换（<code>--vault &lt;slug&gt;</code>）、后量子封装（<code>--kem-public-key</code> / <code>keygen</code>）、离线工具（<code>encrypt</code> / <code>inspect</code> / <code>verify</code>）、自定义加密算法（<code>--method AES-GCM-DET|AES-GCM|AES|SM4|NONE</code>）和分块大小（<code>--block-size 4MB</code>）。</p>
           </div>
 
           <div class="qs-panel" id="qs-mount">
@@ -679,11 +679,11 @@ npx aran-cli ui --no-open --listen 0.0.0.0:18080 --auth admin:strongpass</code><
               <pre><code id="code-fetch" data-i18n="code_fetch"># 方式 A：使用本地 .Aran 清单，从指定块源拉取密文块并实时解密
 npx aran-cli fetch --cdn https://your-block-cdn.example.com -o ./demo.mp4 ./demo.mp4.Aran
 
-# 方式 B：直接传入远程 .Aran 清单 URL（也可用 4.5 KB 的 aran-cli-slim）
-npx aran-cli-slim fetch --cdn https://your-block-cdn.example.com -o ./demo.mp4 https://your-block-cdn.example.com/demo.mp4.Aran
+# 方式 B：直接传入远程 .Aran 清单 URL 或 aran:// 链接（也可用 4.5 KB 的 aran-cli-slim）
+npx aran-cli-slim fetch aran://your-block-cdn.example.com/demo.mp4.Aran -o ./demo.mp4
 
-# 若清单启用了口令保护：
-npx aran-cli fetch --cdn https://your-block-cdn.example.com --password "your-password" -o ./secret.zip ./secret.zip.Aran</code></pre>
+# 若清单启用了口令或 ML-KEM 后量子保护：
+npx aran-cli fetch --cdn https://your-block-cdn.example.com --kem-private-key-file ./kem.priv -o ./secret.zip ./secret.zip.Aran</code></pre>
             </div>
             <p class="qs-note" data-i18n-html="qs_fetch_note">无需登录账号，兼容任意静态 HTTP 块源或对象存储，内置本地块缓存与原子写盘保护。</p>
           </div>
@@ -695,16 +695,16 @@ npx aran-cli fetch --cdn https://your-block-cdn.example.com --password "your-pas
 go get github.com/aran-fs/aran-core
 
 # Rust SDK (Cargo.toml)
-aran-core = { git = "https://github.com/aran-fs/aran-core.git", tag = "v0.1.4" }
+aran-core = { git = "https://github.com/aran-fs/aran-core.git", tag = "v0.2.0" }
 
 # Android / Kotlin SDK (Gradle)
-implementation 'org.fos.aran:aran:0.1.3'
+implementation 'org.fos.aran:aran:0.2.0'
 
-# Python SDK
-pip install "git+https://github.com/aran-fs/aran-core.git#subdirectory=python-sdk"
+# Python SDK (PyPI)
+pip install aran-core
 
-# JavaScript / TypeScript SDK (zero-dependency ESM/Browser/Node)
-git clone https://github.com/aran-fs/aran-core.git && cd aran-core/js-sdk && npm test</code></pre>
+# JavaScript / TypeScript SDK (npm, zero-dependency ESM/CJS/Browser)
+npm install @aran-fs/core</code></pre>
             </div>
             <p class="qs-note" data-i18n-html="qs_sdk_note"><code>aran-core</code> 统一提供 Go、Rust、Android/Kotlin、Python 与 JS/TS 五套开源 SDK，全部对齐 <code>AES-GCM</code> / <code>AES-GCM-DET</code> 与 FIPS 203 <code>ML-KEM-768/1024</code> 标准测试向量。</p>
           </div>
@@ -778,8 +778,8 @@ git clone https://github.com/aran-fs/aran-core.git && cd aran-core/js-sdk && npm
               <a class="btn btn-sm" href="https://pkg.go.dev/github.com/aran-fs/aran-core" target="_blank" rel="noopener">Go</a>
               <a class="btn btn-sm" href="https://github.com/aran-fs/aran-core/tree/main/rust-sdk" target="_blank" rel="noopener">Rust</a>
               <a class="btn btn-sm" href="https://github.com/aran-fs/aran-core/tree/main/android-sdk" target="_blank" rel="noopener">Android</a>
-              <a class="btn btn-sm" href="https://github.com/aran-fs/aran-core/tree/main/python-sdk" target="_blank" rel="noopener">Python</a>
-              <a class="btn btn-sm" href="https://github.com/aran-fs/aran-core/tree/main/js-sdk" target="_blank" rel="noopener">JS / TS</a>
+              <a class="btn btn-sm" href="https://pypi.org/project/aran-core/" target="_blank" rel="noopener">PyPI: aran-core</a>
+              <a class="btn btn-sm" href="https://www.npmjs.com/package/@aran-fs/core" target="_blank" rel="noopener">npm: @aran-fs/core</a>
             </div>
           </div>
           <div class="card">
@@ -806,6 +806,8 @@ git clone https://github.com/aran-fs/aran-core.git && cd aran-core/js-sdk && npm
       <div>© 2026 Aran-FS Contributors · MIT License · <span style="color:#cbd5e1">aran.ivjn.us</span></div>
       <div class="foot-links">
         <a href="https://github.com/aran-fs" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://pypi.org/project/aran-core/" target="_blank" rel="noopener">PyPI aran-core</a>
+        <a href="https://www.npmjs.com/package/@aran-fs/core" target="_blank" rel="noopener">npm @aran-fs/core</a>
         <a href="https://www.npmjs.com/package/aran-cli" target="_blank" rel="noopener">npm aran-cli</a>
         <a href="https://www.npmjs.com/package/aran-cli-slim" target="_blank" rel="noopener">npm aran-cli-slim</a>
         <a href="https://meta.ivjn.us" target="_blank" rel="noopener">MetaServer</a>
@@ -860,8 +862,8 @@ git clone https://github.com/aran-fs/aran-core.git && cd aran-core/js-sdk && npm
         qt_sdk: "4. 5-Language SDKs (Go / Rust / Android / Python / JS)",
         code_auth: "# 1. Log in and sync vault & block source config\nnpx aran-cli login --server https://meta.ivjn.us --email you@example.com\n\n# 2. List cloud directories and files\nnpx aran-cli ls /\n\n# 3. Encrypt, deduplicate, and upload a local file\nnpx aran-cli upload ./demo.mp4 /videos/demo.mp4\n\n# 4. Download & decrypt (uses local cache & P2P acceleration)\nnpx aran-cli download /videos/demo.mp4 ./demo-downloaded.mp4\n\n# Export raw .Aran manifest only\nnpx aran-cli download --raw /videos/demo.mp4 ./demo.mp4.Aran",
         code_mount: "# Option 1: Launch system tray + local Web UI and mount from the UI\nnpx aran-cli\n\n# Option 2: Standalone native WinFsp mount on Windows (no 50 MB limit)\nnpx aran-cli mount --driver winfsp --mount X:\n\n# Guided WinFsp driver installer on Windows\nnpx aran-cli winfsp install\n\n# Headless server / NAS: enable WebDAV + SMB2/3 + NFSv3 + P2P\nnpx aran-cli config set --smb true --nfs true --p2p true\nnpx aran-cli ui --no-open --listen 0.0.0.0:18080 --auth admin:strongpass",
-        code_fetch: "# Option A: Decrypt using a local .Aran manifest from any block source\nnpx aran-cli fetch --cdn https://your-block-cdn.example.com -o ./demo.mp4 ./demo.mp4.Aran\n\n# Option B: Fetch directly from a remote manifest URL (or use 4.5 KB aran-cli-slim)\nnpx aran-cli-slim fetch --cdn https://your-block-cdn.example.com -o ./demo.mp4 https://your-block-cdn.example.com/demo.mp4.Aran\n\n# With passphrase-protected manifests:\nnpx aran-cli fetch --cdn https://your-block-cdn.example.com --password \"your-password\" -o ./secret.zip ./secret.zip.Aran",
-        qs_auth_note: "Supports multi-vault (<code>--vault &lt;slug&gt;</code>), custom ciphers (<code>--method AES|SM4|NONE</code>), and chunk sizes (<code>--block-size 4MB</code>).",
+        code_fetch: "# Option A: Decrypt using a local .Aran manifest from any block source\nnpx aran-cli fetch --cdn https://your-block-cdn.example.com -o ./demo.mp4 ./demo.mp4.Aran\n\n# Option B: Fetch directly from an aran:// link or remote manifest URL (or 4.5 KB aran-cli-slim)\nnpx aran-cli-slim fetch aran://your-block-cdn.example.com/demo.mp4.Aran -o ./demo.mp4\n\n# With passphrase or post-quantum ML-KEM protection:\nnpx aran-cli fetch --cdn https://your-block-cdn.example.com --kem-private-key-file ./kem.priv -o ./secret.zip ./secret.zip.Aran",
+        qs_auth_note: "Supports multi-vault (<code>--vault &lt;slug&gt;</code>), post-quantum wrapping (<code>--kem-public-key</code> / <code>keygen</code>), offline tools (<code>encrypt</code> / <code>inspect</code> / <code>verify</code>), custom ciphers (<code>--method AES-GCM-DET|AES-GCM|AES|SM4|NONE</code>), and chunk sizes (<code>--block-size 4MB</code>).",
         qs_mount_note: "If the tray app is already running, mount directly from the tray menu or local Web UI — or pass <code>--listen 127.0.0.1:18081</code> for a standalone mount. Binding non-loopback addresses requires <code>--auth user:pass</code>.",
         qs_fetch_note: "No account login needed. Compatible with any static HTTP block source or object storage, with local caching and atomic file writes.",
         qs_sdk_note: "<code>aran-core</code> provides Go, Rust, Android/Kotlin, Python, and JS/TS SDKs — all aligned on <code>AES-GCM</code> / <code>AES-GCM-DET</code> and FIPS 203 <code>ML-KEM-768/1024</code> canonical test vectors.",

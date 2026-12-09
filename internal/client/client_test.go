@@ -675,3 +675,341 @@ func TestUploadDownloadAndWebDAVAESGCMDetWithMLKEM(t *testing.T) {
 		t.Fatalf("LocalServer ML-KEM stream mismatch")
 	}
 }
+
+func TestParseAranURLAndFetchFromCDNAranSchemeAndSecretRejection(t *testing.T) {
+	cases := []struct {
+		raw      string
+		manifest string
+		base     string
+		key      string
+		pass     string
+	}{
+		{"aran://cdn.example.com/videos/demo.mp4.Aran?key=myk&pass=mypw", "https://cdn.example.com/videos/demo.mp4.Aran", "https://cdn.example.com/meta", "myk", "mypw"},
+		{"web+aran://cdn.example.com/a.bin.Aran", "https://cdn.example.com/a.bin.Aran", "https://cdn.example.com/meta", "", ""},
+		{"aran%3A%2F%2Fcdn.example.com%2Fdir%2Ffile.Aran%3Fkey%3Dk1", "https://cdn.example.com/dir/file.Aran", "https://cdn.example.com/meta", "k1", ""},
+		{"aran://aran://cdn.example.com/double.Aran?key=k2", "https://cdn.example.com/double.Aran", "https://cdn.example.com/meta", "k2", ""},
+	}
+	for _, tc := range cases {
+		info, err := ParseAranURL(tc.raw)
+		if err != nil {
+			t.Fatalf("ParseAranURL(%q): %v", tc.raw, err)
+		}
+		if info.ManifestURL != tc.manifest || info.BlockBase != tc.base || info.URLKey != tc.key || info.URLPass != tc.pass {
+			t.Fatalf("ParseAranURL(%q) = %+v, want manifest=%s base=%s key=%s pass=%s",
+				tc.raw, info, tc.manifest, tc.base, tc.key, tc.pass)
+		}
+	}
+
+	// Build local offline PQC pool and serve it over TLS for end-to-end aran:// FetchFromCDN testing.
+	tmp := t.TempDir()
+	ek, dkSeed, err := aran.GenerateMLKEMKeypair("ml-kem-768")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ekB64 := base64.StdEncoding.EncodeToString(ek)
+	dkB64 := base64.StdEncoding.EncodeToString(dkSeed)
+
+	want := bytes.Repeat([]byte("aran-scheme-pqc-stream-"), 110)
+	inPath := filepath.Join(tmp, "sample.bin")
+	if err := os.WriteFile(inPath, want, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(tmp, "sample.bin.Aran")
+	poolDir := filepath.Join(tmp, "meta")
+	if _, err := EncryptLocalFile(context.Background(), LocalEncryptOptions{
+		InputPath:    inPath,
+		OutputPath:   manifestPath,
+		PoolDir:      poolDir,
+		Method:       "AES-GCM-DET",
+		BlockSize:    512,
+		KEMPublicKey: ekB64,
+		KEM:          "ml-kem-768",
+	}); err != nil {
+		t.Fatalf("EncryptLocalFile: %v", err)
+	}
+	rawManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/sub/sample.bin.Aran" {
+			_, _ = w.Write(rawManifest)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/meta/") {
+			h := strings.TrimPrefix(r.URL.Path, "/meta/")
+			blk, rErr := os.ReadFile(filepath.Join(poolDir, strings.ToUpper(h)))
+			if rErr != nil {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write(blk)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer tlsSrv.Close()
+
+	host := strings.TrimPrefix(tlsSrv.URL, "https://")
+	aranURLWithPass := "aran://" + host + "/sub/sample.bin.Aran?pass=" + dkB64
+	outFile := filepath.Join(tmp, "out.bin")
+
+	// Strictly reject ML-KEM seed supplied only via URL ?pass=
+	if _, err := FetchFromCDN(context.Background(), FetchOptions{
+		Source:     aranURLWithPass,
+		OutputPath: outFile,
+		CacheDir:   "-",
+		HTTPClient: tlsSrv.Client(),
+	}); err == nil || !strings.Contains(err.Error(), "?pass=") {
+		t.Fatalf("expected ML-KEM URL ?pass= rejection, got %v", err)
+	}
+
+	// Succeed when KEMPrivateKey is supplied out-of-band
+	res, err := FetchFromCDN(context.Background(), FetchOptions{
+		Source:        "aran://" + host + "/sub/sample.bin.Aran",
+		OutputPath:    outFile,
+		KEMPrivateKey: dkB64,
+		CacheDir:      filepath.Join(tmp, "cdn-cache"),
+		HTTPClient:    tlsSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("FetchFromCDN aran:// ML-KEM failed: %v", err)
+	}
+	got, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) || res.Method != "AES-GCM-DET" {
+		t.Fatalf("fetched content mismatch: len=%d method=%s", len(got), res.Method)
+	}
+}
+
+func TestOfflineEncryptInspectVerifyAndFaultDetection(t *testing.T) {
+	tmp := t.TempDir()
+	// Include duplicate full blocks to verify dedup ratio reporting
+	blockA := bytes.Repeat([]byte("DEDUP-BLOCK-A-16"), 16) // 256 bytes
+	blockB := bytes.Repeat([]byte("TAIL-"), 12)             // 60 bytes
+	payload := append(append(append([]byte{}, blockA...), blockA...), blockB...)
+
+	inPath := filepath.Join(tmp, "dup.bin")
+	if err := os.WriteFile(inPath, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(tmp, "dup.bin.Aran")
+	poolDir := filepath.Join(tmp, "blocks")
+
+	encRes, err := EncryptLocalFile(context.Background(), LocalEncryptOptions{
+		InputPath:  inPath,
+		OutputPath: manifestPath,
+		PoolDir:    poolDir,
+		Method:     "AES-GCM-DET",
+		BlockSize:  256,
+		Password:   "pw-test",
+	})
+	if err != nil {
+		t.Fatalf("EncryptLocalFile: %v", err)
+	}
+	if encRes.Blocks != 3 || encRes.UniqueBlocks != 2 {
+		t.Fatalf("expected 3 total / 2 unique blocks, got %+v", encRes)
+	}
+
+	insp, err := InspectManifest(context.Background(), manifestPath)
+	if err != nil {
+		t.Fatalf("InspectManifest: %v", err)
+	}
+	if insp.Method != "AES-GCM-DET" || insp.KeyMode != "password" || insp.UniqueBlocks != 2 || insp.DedupRatio <= 0 {
+		t.Fatalf("unexpected ManifestInspection: %+v", insp)
+	}
+
+	ver, err := VerifyLocalManifest(manifestPath, poolDir)
+	if err != nil || !ver.OK || ver.VerifiedBlocks != 2 {
+		t.Fatalf("VerifyLocalManifest failed: ver=%+v err=%v", ver, err)
+	}
+
+	// Corrupt one block and verify detection
+	entries, err := os.ReadDir(poolDir)
+	if err != nil || len(entries) < 2 {
+		t.Fatalf("unexpected pool entries: %v", err)
+	}
+	targetBlk := filepath.Join(poolDir, entries[0].Name())
+	origBytes, err := os.ReadFile(targetBlk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt := append([]byte{}, origBytes...)
+	corrupt[0] ^= 0xff
+	if err := os.WriteFile(targetBlk, corrupt, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	verCorrupt, err := VerifyLocalManifest(manifestPath, poolDir)
+	if err != nil || verCorrupt.OK || len(verCorrupt.CorruptBlocks) != 1 {
+		t.Fatalf("expected 1 corrupt block, got %+v err=%v", verCorrupt, err)
+	}
+
+	// Delete the other block and verify missing detection
+	missingBlk := filepath.Join(poolDir, entries[1].Name())
+	if err := os.Remove(missingBlk); err != nil {
+		t.Fatal(err)
+	}
+	verMissing, err := VerifyLocalManifest(manifestPath, poolDir)
+	if err != nil || verMissing.OK || len(verMissing.MissingBlocks) != 1 || len(verMissing.CorruptBlocks) != 1 {
+		t.Fatalf("expected 1 missing + 1 corrupt block, got %+v err=%v", verMissing, err)
+	}
+}
+
+func TestManifestCacheBoundedAndInvalidationCleared(t *testing.T) {
+	metaSrv, _, _ := newTestMetaServer(t)
+	defer metaSrv.Close()
+
+	tmp := t.TempDir()
+	cfg := protocol.DefaultClientConfig(uuid.Nil)
+	cfg.CacheDir = filepath.Join(tmp, "cache")
+	prof := &Profile{
+		ServerURL: metaSrv.URL,
+		Token:     "ms_live_cache",
+		Bundle: &ConfigBundle{
+			Config: cfg,
+			Vaults: []VaultInfo{{Slug: "default", DefaultMethod: "AES-GCM-DET"}},
+		},
+	}
+	ls, err := NewLocalServer(LocalServerOptions{Profile: prof})
+	if err != nil {
+		t.Fatalf("NewLocalServer: %v", err)
+	}
+	defer ls.Close()
+
+	// Seed manifest on server so loadManifestForVault hits HTTP path for varying ETags
+	if err := ls.commitFileToVault(context.Background(), "default", "/item.bin", false, bytes.NewReader([]byte("cached-item"))); err != nil {
+		t.Fatalf("commitFileToVault: %v", err)
+	}
+	for i := 0; i < maxManifestCacheEntries+40; i++ {
+		node := &TreeNode{
+			Path: "/item.bin",
+			ETag: uuid.NewString(),
+		}
+		if _, err := ls.loadManifestForVault(context.Background(), "default", node); err != nil {
+			t.Fatalf("loadManifestForVault %d: %v", i, err)
+		}
+	}
+	ls.dirCacheMu.RLock()
+	gotLen := len(ls.manifestCache)
+	gotOrderLen := len(ls.manifestOrder)
+	ls.dirCacheMu.RUnlock()
+	if gotLen != maxManifestCacheEntries || gotOrderLen != maxManifestCacheEntries {
+		t.Fatalf("expected manifestCache capped at %d, got cache=%d order=%d", maxManifestCacheEntries, gotLen, gotOrderLen)
+	}
+
+	ls.InvalidateTreeCache()
+	ls.dirCacheMu.RLock()
+	clearedLen := len(ls.manifestCache)
+	clearedOrderLen := len(ls.manifestOrder)
+	ls.dirCacheMu.RUnlock()
+	if clearedLen != 0 || clearedOrderLen != 0 {
+		t.Fatalf("expected InvalidateTreeCache to clear manifestCache, got cache=%d order=%d", clearedLen, clearedOrderLen)
+	}
+}
+
+func TestVaultMLKEMDefaultsStatusRedactionAndAPIPutMethodOverride(t *testing.T) {
+	metaSrv, _, _ := newTestMetaServer(t)
+	defer metaSrv.Close()
+
+	ek, dkSeed, err := aran.GenerateMLKEMKeypair("ml-kem-1024")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ekB64 := base64.StdEncoding.EncodeToString(ek)
+	dkB64 := base64.StdEncoding.EncodeToString(dkSeed)
+
+	tmp := t.TempDir()
+	cfg := protocol.DefaultClientConfig(uuid.Nil)
+	cfg.CacheDir = filepath.Join(tmp, "cache")
+	cfg.AllowWrite = true
+	prof := &Profile{
+		ServerURL:  metaSrv.URL,
+		Token:      "ms_live_vault_pqc",
+		TenantSlug: "pqc-vault",
+		Bundle: &ConfigBundle{
+			Config:        cfg,
+			ProxyFallback: true,
+			Vaults: []VaultInfo{
+				{
+					Slug:                 "default",
+					DefaultMethod:        "AES-GCM",
+					DefaultBlockSize:     512,
+					DefaultKEMPublicKey:  ekB64,
+					DefaultKEM:           "ml-kem-1024",
+					DefaultKEMPrivateKey: dkB64,
+					// Ensure legacy DefaultPassword does not interfere when DefaultKEMPublicKey is present
+					DefaultPassword: "legacy-pw-should-not-conflict",
+				},
+			},
+		},
+	}
+
+	mgr := NewManager(LocalServerOptions{Profile: prof}, "127.0.0.1:18080")
+	defer mgr.Shutdown()
+
+	// 1. /_api/status redacts DefaultKEMPrivateKey and exposes presence booleans
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:18080/_api/status", nil)
+	mgr.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/_api/status HTTP %d: %s", rec.Code, rec.Body.String())
+	}
+	var stBody struct {
+		Vaults []VaultInfo `json:"vaults"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &stBody); err != nil {
+		t.Fatalf("decode status: %v", err)
+	}
+	if len(stBody.Vaults) != 1 {
+		t.Fatalf("expected 1 vault, got %d", len(stBody.Vaults))
+	}
+	if stBody.Vaults[0].DefaultKEMPrivateKey != "" || !stBody.Vaults[0].HasDefaultKEMPrivateKey || !stBody.Vaults[0].HasDefaultKEMPublicKey {
+		t.Fatalf("expected redacted DefaultKEMPrivateKey and true flags, got %+v", stBody.Vaults[0])
+	}
+
+	// 2. apiFilePut rejects invalid ?method=
+	badRec := httptest.NewRecorder()
+	badReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:18080/_api/file?vault=default&path=/bad.bin&method=BOGUS", strings.NewReader("abc"))
+	mgr.Handler().ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 on invalid method, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+
+	// 3. apiFilePut with ?method=AES-GCM-DET uses Vault ML-KEM-1024 defaults and decrypts via openDecryptedReaderForVault
+	want := bytes.Repeat([]byte("vault-mlkem-default-"), 90)
+	putRec := httptest.NewRecorder()
+	putReq := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:18080/_api/file?vault=default&path=/auto-pqc.bin&method=AES-GCM-DET", bytes.NewReader(want))
+	mgr.Handler().ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusCreated {
+		t.Fatalf("PUT /_api/file failed HTTP %d: %s", putRec.Code, putRec.Body.String())
+	}
+
+	ls := mgr.LocalServer()
+	rawM, err := ls.api.GetManifest(context.Background(), "default", "/auto-pqc.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := aran.ParseManifest(rawM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Method != "AES-GCM-DET" || m.KeyWrap == nil || m.KeyWrap.KEM != "ml-kem-1024" {
+		t.Fatalf("expected AES-GCM-DET + ml-kem-1024 manifest, got method=%s key_wrap=%+v", m.Method, m.KeyWrap)
+	}
+
+	r, err := ls.openDecryptedReaderForVault(context.Background(), "default", &TreeNode{Path: "/auto-pqc.bin"})
+	if err != nil {
+		t.Fatalf("openDecryptedReaderForVault: %v", err)
+	}
+	got, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("Vault ML-KEM roundtrip mismatch: got %d want %d bytes", len(got), len(want))
+	}
+}
+

@@ -63,7 +63,10 @@ type LocalServer struct {
 	dirCache      map[string]cachedDir
 	nodeCache     map[string]cachedNode
 	manifestCache map[string][]byte // key: path + "@" + etag -> raw .Aran JSON
+	manifestOrder []string          // FIFO eviction order bounded by maxManifestCacheEntries
 }
+
+const maxManifestCacheEntries = 512
 
 type cachedDir struct {
 	entries []TreeNode
@@ -441,6 +444,8 @@ func (s *LocalServer) InvalidateTreeCache() {
 	s.dirCacheMu.Lock()
 	s.dirCache = make(map[string]cachedDir)
 	s.nodeCache = make(map[string]cachedNode)
+	s.manifestCache = make(map[string][]byte)
+	s.manifestOrder = nil
 	s.dirCacheMu.Unlock()
 }
 
@@ -879,7 +884,18 @@ func (s *LocalServer) loadManifestForVault(ctx context.Context, vault string, no
 		return nil, err
 	}
 	s.dirCacheMu.Lock()
+	if s.manifestCache == nil {
+		s.manifestCache = make(map[string][]byte)
+	}
+	if _, exists := s.manifestCache[mKey]; !exists {
+		s.manifestOrder = append(s.manifestOrder, mKey)
+	}
 	s.manifestCache[mKey] = manifestBytes
+	for len(s.manifestOrder) > maxManifestCacheEntries {
+		oldest := s.manifestOrder[0]
+		s.manifestOrder = s.manifestOrder[1:]
+		delete(s.manifestCache, oldest)
+	}
 	s.dirCacheMu.Unlock()
 	return manifestBytes, nil
 }
@@ -905,7 +921,13 @@ func (s *LocalServer) openDecryptedReaderForVault(ctx context.Context, vault str
 		if vi.DefaultKey != "" {
 			explicitKey = []byte(vi.DefaultKey)
 		}
-		if vi.DefaultPassword != "" {
+		if manifest.KeyWrap != nil && manifest.KeyWrap.KEM != "" {
+			if strings.TrimSpace(vi.DefaultKEMPrivateKey) != "" {
+				explicitPass = []byte(strings.TrimSpace(vi.DefaultKEMPrivateKey))
+			} else if vi.DefaultPassword != "" {
+				explicitPass = []byte(vi.DefaultPassword)
+			}
+		} else if vi.DefaultPassword != "" {
 			explicitPass = []byte(vi.DefaultPassword)
 		}
 	}
@@ -928,8 +950,22 @@ func (s *LocalServer) openDecryptedReader(ctx context.Context, node *TreeNode) (
 	return s.openDecryptedReaderForVault(ctx, vault, node)
 }
 
+// CommitOptions allows overriding per-upload cipher/wrapping settings when committing to a vault.
+type CommitOptions struct {
+	Method       string
+	BlockSize    int
+	Key          string
+	Password     string
+	KEMPublicKey string
+	KEM          string
+}
+
 // commitFileToVault encrypts (or validates raw manifest) from r and stores it into an explicit vault/path.
 func (s *LocalServer) commitFileToVault(ctx context.Context, vault, logical string, rawMode bool, r io.Reader) error {
+	return s.commitFileToVaultWithOpts(ctx, vault, logical, rawMode, r, CommitOptions{})
+}
+
+func (s *LocalServer) commitFileToVaultWithOpts(ctx context.Context, vault, logical string, rawMode bool, r io.Reader, opts CommitOptions) error {
 	if rawMode {
 		raw, err := io.ReadAll(r)
 		if err != nil {
@@ -945,29 +981,11 @@ func (s *LocalServer) commitFileToVault(ctx context.Context, vault, logical stri
 		return nil
 	}
 
-	method := "AES"
-	blockSize := aran.DefaultBlockSize
-	var key, wrapPass []byte
-	if vi := s.vaultInfoBySlug(vault); vi != nil {
-		if vi.DefaultMethod != "" {
-			method = vi.DefaultMethod
-		}
-		if vi.DefaultBlockSize > 0 {
-			blockSize = vi.DefaultBlockSize
-		}
-		if vi.DefaultKey != "" {
-			key = []byte(vi.DefaultKey)
-		}
-		if vi.DefaultPassword != "" {
-			wrapPass = []byte(vi.DefaultPassword)
-		}
+	encOpts, err := resolveVaultWriteOptions(s.vaultInfoBySlug(vault), opts.Method, opts.BlockSize, opts.Key, opts.Password, opts.KEMPublicKey, opts.KEM, false)
+	if err != nil {
+		return err
 	}
-	_, rawManifest, err := aran.EncryptStream(ctx, r, aran.EncryptOptions{
-		Method:       method,
-		BlockSize:    blockSize,
-		Key:          key,
-		WrapPassword: wrapPass,
-	}, s.fetcher)
+	_, rawManifest, err := aran.EncryptStream(ctx, r, encOpts, s.fetcher)
 	if err != nil {
 		return err
 	}

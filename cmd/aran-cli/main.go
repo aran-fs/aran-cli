@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -21,12 +22,13 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/aran-fs/aran-core/aran"
 	arancache "github.com/aran-fs/aran-core/cache"
 	"github.com/aran-fs/aran-core/protocol"
 	"github.com/aran-fs/aran-cli/internal/client"
 )
 
-var version = "0.6.3"
+var version = "0.7.0"
 
 func main() {
 	// Launching with no arguments (e.g. double-clicking aran-client-gui.exe) starts resident system tray mode.
@@ -73,6 +75,14 @@ func main() {
 		err = cmdUpload(args)
 	case "download", "get", "dl":
 		err = cmdDownload(args)
+	case "keygen":
+		err = cmdKeygen(args)
+	case "encrypt":
+		err = cmdEncrypt(args)
+	case "inspect":
+		err = cmdInspect(args)
+	case "verify":
+		err = cmdVerify(args)
 	case "version", "-v", "--version":
 		fmt.Printf("aran-client %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 		return
@@ -107,10 +117,17 @@ func printUsage() {
   aran-client unmount [--mount ...]
   aran-client winfsp  status | install [--yes]
   aran-client cache   stats | clear
-  aran-client fetch   <manifest-url-or-file> [--cdn https://cdn.ivjn.us] [-o <output>] [--key ...] [--password ...] [--raw]
+  aran-client fetch   <url|aran://|file.Aran> [--cdn https://cdn.ivjn.us] [-o <output>] [--key ...] [--password ...|--password-file ...] [--kem-private-key ...|--kem-private-key-file ...] [--raw]
   aran-client ls      [remote-path] [--vault ...] [--json]
-  aran-client upload  <local-file> [remote-path] [--vault ...] [--method AES|AES-GCM|AES-GCM-DET|SM4|NONE] [--block-size 1MB] [--key ...] [--password ...] [--kem-public-key ...] [--kem ml-kem-768|ml-kem-1024] [--raw]
-  aran-client download <remote-path> [local-file] [--vault ...] [--key ...] [--password ...] [--raw]
+  aran-client upload  <local-file> [remote-path] [--vault ...] [--method AES|AES-GCM|AES-GCM-DET|SM4|NONE] [--block-size 1MB] [--key ...] [--password ...|--password-file ...] [--kem-public-key ...|--kem-public-key-file ...] [--kem ml-kem-768|ml-kem-1024] [--raw]
+  aran-client download <remote-path> [local-file] [--vault ...] [--key ...] [--password ...|--password-file ...] [--kem-private-key ...|--kem-private-key-file ...] [--raw]
+  aran-client keygen  [--kem ml-kem-768|ml-kem-1024] [--out-pub <pub.b64>] [--out-priv <priv.b64>] [--json]
+  aran-client encrypt <local-file> [-o <out.Aran>] [--pool <meta-dir>] [--method AES-GCM-DET|AES-GCM|AES|SM4|NONE] [--block-size 4MB] [--key ...|--embed-key] [--password ...|--password-file ...] [--kem-public-key ...|--kem-public-key-file ...] [--kem ml-kem-768|ml-kem-1024]
+  aran-client inspect <manifest-file-or-url> [--json]
+  aran-client verify  <manifest-file> [--pool <meta-dir>]
+
+环境变量（密钥优先于命令行明文，推荐与 *-file 配合使用）:
+  ARAN_KEY / ARAN_PASSWORD / ARAN_KEM_PUBLIC_KEY / ARAN_KEM_PRIVATE_KEY
 `, version)
 }
 
@@ -940,25 +957,79 @@ func parseInterspersedFlags(fs *flag.FlagSet, args []string) error {
 	return fs.Parse(reordered)
 }
 
+func resolveSecretInput(directVal, filePath, envVar string) (string, error) {
+	if v := strings.TrimSpace(directVal); v != "" {
+		return v, nil
+	}
+	if fp := strings.TrimSpace(filePath); fp != "" {
+		raw, err := os.ReadFile(fp)
+		if err != nil {
+			return "", fmt.Errorf("读取密钥文件 %s 失败: %w", fp, err)
+		}
+		v := strings.TrimSpace(string(raw))
+		if v == "" {
+			return "", fmt.Errorf("密钥文件 %s 内容为空", fp)
+		}
+		return v, nil
+	}
+	if envVar != "" {
+		if v := strings.TrimSpace(os.Getenv(envVar)); v != "" {
+			return v, nil
+		}
+	}
+	return "", nil
+}
+
 func cmdFetch(args []string) error {
-	fs := flag.NewFlagSet("fetch", flag.ExitOnError)
+	fs := flag.NewFlagSet("fetch", flag.ContinueOnError)
 	cdn := fs.String("cdn", client.DefaultCDNEndpoint, "CDN 块源地址（默认 https://cdn.ivjn.us）")
 	blockServer := fs.String("blockserver", "", "可选 BlockServer 地址（替代/优先于 CDN）")
 	publicMeta := fs.Bool("public-meta", false, "BlockServer 使用公开 /meta/<hash> 路径")
 	apiKey := fs.String("api-key", "", "可选 BlockServer API Key")
 	outPath := fs.String("o", "", "本地输出路径（留空自动去掉 .Aran 后缀）")
 	outLong := fs.String("output", "", "本地输出路径（同 -o）")
-	key := fs.String("key", "", "可选解密密钥")
-	password := fs.String("password", "", "可选 key_wrap 解密口令")
+	key := fs.String("key", "", "可选解密密钥（也可设 ARAN_KEY）")
+	password := fs.String("password", "", "可选 key_wrap 解密口令（也可设 ARAN_PASSWORD）")
+	passwordFile := fs.String("password-file", "", "从文件读取 key_wrap 解密口令")
+	kemPriv := fs.String("kem-private-key", "", "可选 ML-KEM 私钥种子 Base64（也可设 ARAN_KEM_PRIVATE_KEY）")
+	kemPrivFile := fs.String("kem-private-key-file", "", "从文件读取 ML-KEM 私钥种子 Base64")
 	raw := fs.Bool("raw", false, "仅下载原始 .Aran 清单，不解密")
 	prefetch := fs.Int("prefetch", 4, "顺序预读块数量")
 	cacheDir := fs.String("cache-dir", "", "本地块缓存目录（传 - 禁用磁盘缓存）")
 	quiet := fs.Bool("quiet", false, "静默输出进度")
-	_ = parseInterspersedFlags(fs, args)
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
 
 	if fs.NArg() < 1 {
-		return errors.New("用法: aran-cli fetch <manifest-url-or-file> [--cdn https://cdn.ivjn.us] [-o <output>]")
+		return errors.New("用法: aran-cli fetch <url|aran://|file.Aran> [--cdn https://cdn.ivjn.us] [-o <output>]")
 	}
+	cdnExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "cdn" {
+			cdnExplicit = true
+		}
+	})
+	src := fs.Arg(0)
+	cdnVal := *cdn
+	if !cdnExplicit && client.IsAranURL(src) {
+		// Let FetchFromCDN infer https://<host>/meta from the aran:// link when --cdn was not explicitly passed.
+		cdnVal = ""
+	}
+
+	resolvedKey, err := resolveSecretInput(*key, "", "ARAN_KEY")
+	if err != nil {
+		return err
+	}
+	resolvedPass, err := resolveSecretInput(*password, *passwordFile, "ARAN_PASSWORD")
+	if err != nil {
+		return err
+	}
+	resolvedKEMPriv, err := resolveSecretInput(*kemPriv, *kemPrivFile, "ARAN_KEM_PRIVATE_KEY")
+	if err != nil {
+		return err
+	}
+
 	targetOut := *outPath
 	if targetOut == "" {
 		targetOut = *outLong
@@ -972,18 +1043,19 @@ func cmdFetch(args []string) error {
 	defer stop()
 
 	res, err := client.FetchFromCDN(ctx, client.FetchOptions{
-		Source:      fs.Arg(0),
-		OutputPath:  targetOut,
-		CDNEndpoint: *cdn,
-		BlockServer: *blockServer,
-		PublicMeta:  *publicMeta,
-		APIKey:      *apiKey,
-		Key:         *key,
-		Password:    *password,
-		Raw:         *raw,
-		Prefetch:    *prefetch,
-		CacheDir:    *cacheDir,
-		Progress:    prog,
+		Source:        src,
+		OutputPath:    targetOut,
+		CDNEndpoint:   cdnVal,
+		BlockServer:   *blockServer,
+		PublicMeta:    *publicMeta,
+		APIKey:        *apiKey,
+		Key:           resolvedKey,
+		Password:      resolvedPass,
+		KEMPrivateKey: resolvedKEMPriv,
+		Raw:           *raw,
+		Prefetch:      *prefetch,
+		CacheDir:      *cacheDir,
+		Progress:      prog,
 	})
 	if err != nil {
 		return err
@@ -1034,17 +1106,21 @@ func cmdLS(args []string) error {
 }
 
 func cmdUpload(args []string) error {
-	fs := flag.NewFlagSet("upload", flag.ExitOnError)
+	fs := flag.NewFlagSet("upload", flag.ContinueOnError)
 	profilePath := fs.String("profile", "", "配置文件路径")
 	vault := fs.String("vault", "", "仓库名（默认配置仓库）")
 	method := fs.String("method", "", "加密算法 (AES|AES-GCM|AES-GCM-DET|SM4|BLOWFISH|NONE，留空用仓库默认)")
 	blockSizeStr := fs.String("block-size", "", "分块大小（如 1MB / 4MB，留空用仓库默认）")
-	key := fs.String("key", "", "可选加密密钥")
-	password := fs.String("password", "", "可选 key_wrap 保护口令")
-	kemPub := fs.String("kem-public-key", "", "可选 ML-KEM 公钥 (Base64)，用后量子算法封装密钥")
+	key := fs.String("key", "", "可选加密密钥（也可设 ARAN_KEY）")
+	password := fs.String("password", "", "可选 key_wrap 保护口令（也可设 ARAN_PASSWORD）")
+	passwordFile := fs.String("password-file", "", "从文件读取 key_wrap 保护口令")
+	kemPub := fs.String("kem-public-key", "", "可选 ML-KEM 公钥 (Base64)，用后量子算法封装密钥（也可设 ARAN_KEM_PUBLIC_KEY）")
+	kemPubFile := fs.String("kem-public-key-file", "", "从文件读取 ML-KEM 公钥 (Base64)")
 	kemAlg := fs.String("kem", "", "可选 ML-KEM 参数集 (ml-kem-768 | ml-kem-1024)")
 	raw := fs.Bool("raw", false, "直接上传已有 .Aran 清单文件（不重新加密）")
-	_ = parseInterspersedFlags(fs, args)
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
 
 	if fs.NArg() < 1 {
 		return errors.New("用法: aran-cli upload <local-file> [remote-path] [--vault ...]")
@@ -1063,6 +1139,19 @@ func cmdUpload(args []string) error {
 		blockSize = int(n)
 	}
 
+	resolvedKey, err := resolveSecretInput(*key, "", "ARAN_KEY")
+	if err != nil {
+		return err
+	}
+	resolvedPass, err := resolveSecretInput(*password, *passwordFile, "ARAN_PASSWORD")
+	if err != nil {
+		return err
+	}
+	resolvedKEMPub, err := resolveSecretInput(*kemPub, *kemPubFile, "ARAN_KEM_PUBLIC_KEY")
+	if err != nil {
+		return err
+	}
+
 	prof, err := client.LoadProfile(*profilePath)
 	if err != nil {
 		return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", err)
@@ -1076,9 +1165,9 @@ func cmdUpload(args []string) error {
 		RemotePath:   remotePath,
 		Method:       *method,
 		BlockSize:    blockSize,
-		Key:          *key,
-		Password:     *password,
-		KEMPublicKey: *kemPub,
+		Key:          resolvedKey,
+		Password:     resolvedPass,
+		KEMPublicKey: resolvedKEMPub,
 		KEM:          *kemAlg,
 		Raw:          *raw,
 	})
@@ -1091,16 +1180,21 @@ func cmdUpload(args []string) error {
 }
 
 func cmdDownload(args []string) error {
-	fs := flag.NewFlagSet("download", flag.ExitOnError)
+	fs := flag.NewFlagSet("download", flag.ContinueOnError)
 	profilePath := fs.String("profile", "", "配置文件路径")
 	vault := fs.String("vault", "", "仓库名（默认配置仓库）")
 	outPath := fs.String("o", "", "本地输出路径（也可作为第 2 个位置参数传入）")
-	key := fs.String("key", "", "可选解密密钥")
-	password := fs.String("password", "", "可选 key_wrap 解密口令")
+	key := fs.String("key", "", "可选解密密钥（也可设 ARAN_KEY）")
+	password := fs.String("password", "", "可选 key_wrap 解密口令（也可设 ARAN_PASSWORD）")
+	passwordFile := fs.String("password-file", "", "从文件读取 key_wrap 解密口令")
+	kemPriv := fs.String("kem-private-key", "", "可选 ML-KEM 私钥种子 Base64（也可设 ARAN_KEM_PRIVATE_KEY）")
+	kemPrivFile := fs.String("kem-private-key-file", "", "从文件读取 ML-KEM 私钥种子 Base64")
 	raw := fs.Bool("raw", false, "仅下载原始 .Aran 清单，不解密")
 	prefetch := fs.Int("prefetch", 4, "顺序预读块数量")
 	quiet := fs.Bool("quiet", false, "静默输出进度")
-	_ = parseInterspersedFlags(fs, args)
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
 
 	if fs.NArg() < 1 {
 		return errors.New("用法: aran-cli download <remote-path> [local-file] [--vault ...]")
@@ -1110,6 +1204,19 @@ func cmdDownload(args []string) error {
 	if targetOut == "" && fs.NArg() >= 2 {
 		targetOut = fs.Arg(1)
 	}
+	resolvedKey, err := resolveSecretInput(*key, "", "ARAN_KEY")
+	if err != nil {
+		return err
+	}
+	resolvedPass, err := resolveSecretInput(*password, *passwordFile, "ARAN_PASSWORD")
+	if err != nil {
+		return err
+	}
+	resolvedKEMPriv, err := resolveSecretInput(*kemPriv, *kemPrivFile, "ARAN_KEM_PRIVATE_KEY")
+	if err != nil {
+		return err
+	}
+
 	var prog io.Writer = os.Stderr
 	if *quiet {
 		prog = nil
@@ -1123,19 +1230,218 @@ func cmdDownload(args []string) error {
 	defer stop()
 
 	res, err := client.DownloadFile(ctx, prof, client.DownloadOptions{
-		Vault:      *vault,
-		RemotePath: remotePath,
-		OutputPath: targetOut,
-		Key:        *key,
-		Password:   *password,
-		Raw:        *raw,
-		Prefetch:   *prefetch,
-		Progress:   prog,
+		Vault:         *vault,
+		RemotePath:    remotePath,
+		OutputPath:    targetOut,
+		Key:           resolvedKey,
+		Password:      resolvedPass,
+		KEMPrivateKey: resolvedKEMPriv,
+		Raw:           *raw,
+		Prefetch:      *prefetch,
+		Progress:      prog,
 	})
 	if err != nil {
 		return err
 	}
 	fmt.Printf("下载完成: %s (%.2f MB, %d 块, %s, 耗时 %s)\n",
 		res.OutputPath, float64(res.Bytes)/(1024*1024), res.Blocks, res.Method, res.Duration.Round(time.Millisecond))
+	return nil
+}
+
+func cmdKeygen(args []string) error {
+	fs := flag.NewFlagSet("keygen", flag.ContinueOnError)
+	kemAlg := fs.String("kem", "ml-kem-768", "ML-KEM 参数集 (ml-kem-768 | ml-kem-1024)")
+	outPub := fs.String("out-pub", "", "保存公钥 (Base64) 的文件路径")
+	outPriv := fs.String("out-priv", "", "保存私钥种子 (Base64, 权限 0600) 的文件路径")
+	asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
+
+	alg := strings.ToLower(strings.TrimSpace(*kemAlg))
+	if alg == "" {
+		alg = "ml-kem-768"
+	}
+	ek, dkSeed, err := aran.GenerateMLKEMKeypair(alg)
+	if err != nil {
+		return fmt.Errorf("生成 ML-KEM 密钥对失败: %w", err)
+	}
+	pubB64 := base64.StdEncoding.EncodeToString(ek)
+	privB64 := base64.StdEncoding.EncodeToString(dkSeed)
+
+	if pubPath := strings.TrimSpace(*outPub); pubPath != "" {
+		if dir := filepath.Dir(pubPath); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return fmt.Errorf("创建公钥目录失败: %w", err)
+			}
+		}
+		if err := os.WriteFile(pubPath, []byte(pubB64+"\n"), 0o644); err != nil {
+			return fmt.Errorf("写入公钥文件失败: %w", err)
+		}
+	}
+	privSavedPath := strings.TrimSpace(*outPriv)
+	if privSavedPath != "" {
+		if dir := filepath.Dir(privSavedPath); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return fmt.Errorf("创建私钥目录失败: %w", err)
+			}
+		}
+		if err := os.WriteFile(privSavedPath, []byte(privB64+"\n"), 0o600); err != nil {
+			return fmt.Errorf("写入私钥文件失败: %w", err)
+		}
+	}
+
+	if *asJSON {
+		out := map[string]any{
+			"kem":        alg,
+			"public_key": pubB64,
+		}
+		if strings.TrimSpace(*outPub) != "" {
+			out["public_key_file"] = strings.TrimSpace(*outPub)
+		}
+		if privSavedPath != "" {
+			out["private_key_file"] = privSavedPath
+		} else {
+			out["private_key"] = privB64
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(out)
+	}
+
+	fmt.Printf("算法: %s\n", alg)
+	if strings.TrimSpace(*outPub) != "" {
+		fmt.Printf("公钥已保存: %s\n", strings.TrimSpace(*outPub))
+	} else {
+		fmt.Printf("公钥 (Base64): %s\n", pubB64)
+	}
+	if privSavedPath != "" {
+		fmt.Printf("私钥已保存 (0600): %s\n", privSavedPath)
+	} else {
+		fmt.Printf("私钥种子 (Base64, 请妥善离线保存): %s\n", privB64)
+	}
+	return nil
+}
+
+func cmdEncrypt(args []string) error {
+	fs := flag.NewFlagSet("encrypt", flag.ContinueOnError)
+	outPath := fs.String("o", "", "输出 .Aran 清单路径（默认 <input>.Aran）")
+	outLong := fs.String("output", "", "输出 .Aran 清单路径（同 -o）")
+	poolDir := fs.String("pool", "", "本地块池输出目录（默认 <清单目录>/meta）")
+	method := fs.String("method", "AES-GCM-DET", "加密算法 (AES-GCM-DET|AES-GCM|AES|SM4|BLOWFISH|NONE)")
+	blockSizeStr := fs.String("block-size", "4MB", "分块大小（如 64KB / 1MB / 4MB）")
+	key := fs.String("key", "", "可选块加密密钥（也可设 ARAN_KEY）")
+	embedKey := fs.Bool("embed-key", false, "在清单 key 字段中嵌入明文密钥（仅适用于公开测试内容）")
+	password := fs.String("password", "", "可选 key_wrap 保护口令（也可设 ARAN_PASSWORD）")
+	passwordFile := fs.String("password-file", "", "从文件读取 key_wrap 保护口令")
+	kemPub := fs.String("kem-public-key", "", "可选 ML-KEM 公钥 (Base64)（也可设 ARAN_KEM_PUBLIC_KEY）")
+	kemPubFile := fs.String("kem-public-key-file", "", "从文件读取 ML-KEM 公钥 (Base64)")
+	kemAlg := fs.String("kem", "ml-kem-768", "ML-KEM 参数集 (ml-kem-768 | ml-kem-1024)")
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("用法: aran-cli encrypt <local-file> [-o <output.Aran>] [--pool <meta-dir>]")
+	}
+
+	targetOut := strings.TrimSpace(*outPath)
+	if targetOut == "" {
+		targetOut = strings.TrimSpace(*outLong)
+	}
+	var blockSize int
+	if strings.TrimSpace(*blockSizeStr) != "" {
+		n, err := protocol.ParseByteSize(*blockSizeStr)
+		if err != nil {
+			return err
+		}
+		blockSize = int(n)
+	}
+
+	resolvedKey, err := resolveSecretInput(*key, "", "ARAN_KEY")
+	if err != nil {
+		return err
+	}
+	resolvedPass, err := resolveSecretInput(*password, *passwordFile, "ARAN_PASSWORD")
+	if err != nil {
+		return err
+	}
+	resolvedKEMPub, err := resolveSecretInput(*kemPub, *kemPubFile, "ARAN_KEM_PUBLIC_KEY")
+	if err != nil {
+		return err
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	res, err := client.EncryptLocalFile(ctx, client.LocalEncryptOptions{
+		InputPath:    fs.Arg(0),
+		OutputPath:   targetOut,
+		PoolDir:      *poolDir,
+		Method:       *method,
+		BlockSize:    blockSize,
+		Key:          resolvedKey,
+		EmbedKey:     *embedKey,
+		Password:     resolvedPass,
+		KEMPublicKey: resolvedKEMPub,
+		KEM:          *kemAlg,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("离线加密完成: %s\n  块池目录: %s\n  大小: %d bytes | %d 块 (%d 唯一) | 算法: %s | 耗时 %s\n",
+		res.OutputPath, res.PoolDir, res.SizeBytes, res.Blocks, res.UniqueBlocks, res.Method, res.Duration.Round(time.Millisecond))
+	return nil
+}
+
+func cmdInspect(args []string) error {
+	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
+	asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("用法: aran-cli inspect <manifest-file-or-url> [--json]")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	info, err := client.InspectManifest(ctx, fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(info)
+	}
+	fmt.Printf("清单来源: %s\n", info.Source)
+	fmt.Printf("加密算法: %s | 密钥模式: %s\n", info.Method, info.KeyMode)
+	fmt.Printf("明文大小: %d bytes | 分块大小: %d bytes\n", info.Size, info.BlockSize)
+	fmt.Printf("块总数:   %d (唯一块: %d, 去重率: %.1f%%)\n", info.BlockCount, info.UniqueBlocks, info.DedupRatio*100)
+	if info.PBKDF2Iter > 0 {
+		fmt.Printf("PBKDF2:   %d iterations\n", info.PBKDF2Iter)
+	}
+	return nil
+}
+
+func cmdVerify(args []string) error {
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	poolDir := fs.String("pool", "", "块池目录（默认 <清单目录>/meta）")
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("用法: aran-cli verify <manifest-file> [--pool <meta-dir>]")
+	}
+	res, err := client.VerifyLocalManifest(fs.Arg(0), *poolDir)
+	if err != nil {
+		return err
+	}
+	if !res.OK {
+		return fmt.Errorf("校验失败 (%s): 验证通过 %d/%d 唯一块，缺失 %d 块 %v，损坏 %d 块 %v",
+			res.PoolDir, res.VerifiedBlocks, res.UniqueBlocks, len(res.MissingBlocks), res.MissingBlocks, len(res.CorruptBlocks), res.CorruptBlocks)
+	}
+	fmt.Printf("校验通过: %s (%d/%d 唯一块，共 %d 个清单条目，SHA-1 全部匹配)\n",
+		res.ManifestPath, res.VerifiedBlocks, res.UniqueBlocks, res.TotalBlocks)
 	return nil
 }

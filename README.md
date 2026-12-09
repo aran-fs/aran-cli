@@ -26,26 +26,32 @@ Cross-platform local caching client for **Aran MetaServer** (`aran-client`), pow
   - **Windows**: Native WinFsp direct mount (`go-winfsp`, no 50 MB WebClient limit, smooth GB-scale video seeking) + guided WinFsp installer.
   - **macOS**: Native `mount_webdav` / built-in NFSv3 / built-in SMB2/3 + native Apple Silicon menu bar tray.
   - **Linux**: Built-in NFSv3 / `davfs2` / `gio` / optional `rclone`.
-- **Direct CLI file transfers**:
-  - `fetch`: Decrypt & download `.Aran` files directly from `https://cdn.ivjn.us` (or any CDN/BlockServer) without logging in.
-  - `ls` / `upload` / `download`: List, encrypt + deduplicate upload, and cached download against MetaServer after logging in.
-- **Multi-protocol local server**: Local WebDAV (decrypted `/` & raw `/raw/` + Range 206), built-in SMB2/3, built-in NFSv3, P2P UDP swarm acceleration & seeding, and local Web UI (`/_ui/`).
+- **Direct CLI file & offline tools**:
+  - `fetch`: Decrypt & download `.Aran` files directly from `https://cdn.ivjn.us`, custom HTTP mirrors, BlockServer, or `aran://` links (supports `--kem-private-key` / `--kem-private-key-file` / `--password-file` / env vars).
+  - `keygen` / `encrypt` / `inspect` / `verify`: Offline FIPS 203 `ML-KEM-768/1024` key generation (`0600` private key file), local `AES-GCM-DET` encrypted pool creation, manifest inspection, and SHA-1 integrity verification.
+  - `ls` / `upload` / `download`: List, encrypt + deduplicate upload (including Vault ML-KEM defaults and `--method AES-GCM-DET`), and cached download against MetaServer after logging in.
+- **Multi-protocol local server**: Local WebDAV (decrypted `/` & raw `/raw/` + Range 206), built-in SMB2/3, built-in NFSv3, P2P UDP swarm acceleration & seeding, and local Web UI (`/_ui/` with per-upload cipher selector).
 
 ---
 
 ## Quick Start (`npx`, Node.js >= 18)
 
-### 1. Download & decrypt directly from `https://cdn.ivjn.us` (no login required)
+### 1. Download, decrypt, or manage offline archives (no login required)
 
 ```bash
-# Decrypt a local .Aran manifest using ciphertext blocks from https://cdn.ivjn.us
-npx aran-cli fetch ./demo.mp4.Aran --cdn https://cdn.ivjn.us -o ./demo.mp4
+# Generate an offline post-quantum ML-KEM-768 keypair (private seed written 0600)
+npx aran-cli keygen --kem ml-kem-768 --out-pub ./kem.pub --out-priv ./kem.priv
 
-# Or download directly from a remote .Aran URL (also works with `npx aran-cli-slim`)
-npx aran-cli-slim fetch https://cdn.ivjn.us/path/to/demo.mp4.Aran --cdn https://cdn.ivjn.us -o ./demo.mp4
+# Encrypt a local file offline with AES-GCM-DET + ML-KEM key_wrap into a local pool
+npx aran-cli encrypt ./secret.zip --method AES-GCM-DET --kem-public-key-file ./kem.pub -o ./secret.zip.Aran
 
-# Password-protected (key_wrap) or explicit key:
-npx aran-cli fetch ./secret.zip.Aran --cdn https://cdn.ivjn.us --password "your-password" -o ./secret.zip
+# Inspect manifest metadata & verify SHA-1 integrity of all blocks in the pool
+npx aran-cli inspect ./secret.zip.Aran
+npx aran-cli verify ./secret.zip.Aran
+
+# Decrypt from local manifest, HTTPS URL, or aran:// link (out-of-band ML-KEM key)
+npx aran-cli fetch ./secret.zip.Aran --cdn https://cdn.ivjn.us --kem-private-key-file ./kem.priv -o ./secret.zip
+npx aran-cli-slim fetch aran://cdn.ivjn.us/path/to/demo.mp4.Aran -o ./demo.mp4
 ```
 
 ### 2. Login, list, upload & download files on MetaServer
@@ -57,15 +63,17 @@ npx aran-cli login --server https://meta.ivjn.us --email you@example.com
 # 2) List remote directories & files
 npx aran-cli ls /
 
-# 3) Encrypt, deduplicate & upload a local file to your vault
-npx aran-cli upload ./demo.mp4 /videos/demo.mp4
+# 3) Encrypt, deduplicate & upload a local file to your vault (supports --method AES-GCM-DET & --kem-public-key-file)
+npx aran-cli upload ./demo.mp4 /videos/demo.mp4 --method AES-GCM-DET
 
 # 4) Download & decrypt a file from your vault (local cache -> P2P -> CDN/BlockServer -> proxy)
-npx aran-cli download /videos/demo.mp4 ./demo-downloaded.mp4
+npx aran-cli download /videos/demo.mp4 ./demo-downloaded.mp4 --kem-private-key-file ./kem.priv
 
 # Export/import raw .Aran manifest only:
 npx aran-cli download /videos/demo.mp4 ./demo.mp4.Aran --raw
 ```
+
+> Secret hygiene: Prefer `--password-file`, `--kem-public-key-file`, `--kem-private-key-file`, or environment variables (`ARAN_KEY`, `ARAN_PASSWORD`, `ARAN_KEM_PUBLIC_KEY`, `ARAN_KEM_PRIVATE_KEY`) over passing secrets in command-line arguments.
 
 ### 3. System tray, local WebDAV / SMB2 / NFSv3 & drive mount
 

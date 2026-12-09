@@ -5,6 +5,8 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -192,7 +194,15 @@ func platformInstallWinFsp(ctx context.Context) (WinFspStatus, error) {
 		return platformDetectWinFsp(), err
 	}
 
-	log.Printf("[aran-client] downloaded WinFsp MSI (%d bytes), launching elevated msiexec...", n)
+	if vErr := verifyWinFspMSI(ctx, msiPath); vErr != nil {
+		err = fmt.Errorf("WinFsp 安装包安全校验失败，已拒绝提权安装: %w", vErr)
+		winfspInstallMu.Lock()
+		winfspLastErr = err.Error()
+		winfspInstallMu.Unlock()
+		return platformDetectWinFsp(), err
+	}
+
+	log.Printf("[aran-client] downloaded WinFsp MSI (%d bytes, signature verified), launching elevated msiexec...", n)
 	// Launch msiexec with UAC elevation (-Verb RunAs) and passive progress bar (/passive /norestart)
 	psScript := fmt.Sprintf(
 		`$p = Start-Process -FilePath msiexec.exe -ArgumentList '/i','%s','/passive','/norestart' -Verb RunAs -Wait -PassThru; exit $p.ExitCode`,
@@ -222,6 +232,52 @@ func platformInstallWinFsp(ctx context.Context) (WinFspStatus, error) {
 	}
 	log.Printf("[aran-client] WinFsp installed successfully: %s", st.DLLPath)
 	return st, nil
+}
+
+func verifyWinFspMSI(ctx context.Context, msiPath string) error {
+	if expected := strings.TrimSpace(os.Getenv("ARAN_WINFSP_SHA256")); expected != "" {
+		f, err := os.Open(msiPath)
+		if err != nil {
+			return fmt.Errorf("open MSI for SHA-256 check: %w", err)
+		}
+		h := sha256.New()
+		_, cpErr := io.Copy(h, f)
+		_ = f.Close()
+		if cpErr != nil {
+			return fmt.Errorf("hash MSI: %w", cpErr)
+		}
+		got := hex.EncodeToString(h.Sum(nil))
+		if !strings.EqualFold(got, expected) {
+			return fmt.Errorf("MSI SHA-256 mismatch: got %s, want %s", got, expected)
+		}
+	}
+
+	psVerify := fmt.Sprintf(
+		`$s = Get-AuthenticodeSignature -FilePath '%s'; [pscustomobject]@{Status=$s.Status.ToString(); Subject=if($s.SignerCertificate){$s.SignerCertificate.Subject}else{''}} | ConvertTo-Json -Compress`,
+		strings.ReplaceAll(msiPath, "'", "''"),
+	)
+	vCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(vCtx, "powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", psVerify)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("Authenticode signature check failed: %v (%s)", err, strings.TrimSpace(string(out)))
+	}
+	var sig struct {
+		Status  string `json:"Status"`
+		Subject string `json:"Subject"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(out), &sig); err != nil {
+		return fmt.Errorf("parse Authenticode check output: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	if !strings.EqualFold(strings.TrimSpace(sig.Status), "Valid") {
+		return fmt.Errorf("invalid MSI Authenticode status %q (subject=%q)", sig.Status, sig.Subject)
+	}
+	subj := strings.ToLower(sig.Subject)
+	if !strings.Contains(subj, "navimatics") && !strings.Contains(subj, "bill zissimopoulos") && !strings.Contains(subj, "winfsp") {
+		return fmt.Errorf("unexpected MSI signer certificate subject %q", sig.Subject)
+	}
+	return nil
 }
 
 // --- Direct Native WinFsp Mount (pure Go via github.com/winfsp/go-winfsp/gofs) ---
