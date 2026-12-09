@@ -7,12 +7,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sonroyaalmerol/go-smb-server/smb/auth"
-	"github.com/sonroyaalmerol/go-smb-server/smb/encryption"
-	"github.com/sonroyaalmerol/go-smb-server/smb/ntlmssp"
-	"github.com/sonroyaalmerol/go-smb-server/smb/signing"
-	"github.com/sonroyaalmerol/go-smb-server/smb/vfs"
-	"github.com/sonroyaalmerol/go-smb-server/smb/wire"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/auth"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/encryption"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/ntlmssp"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/signing"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/vfs"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/wire"
 )
 
 func (c *conn) dispatch(ctx context.Context, msg []byte, hdr *wire.Header, lastFileId *[16]byte, related bool) uint32 {
@@ -184,13 +184,13 @@ func (c *conn) handleSessionSetup(ctx context.Context, msg []byte, hdr *wire.Hea
 	ssr := wire.SessionSetupResponse{
 		SecurityBuffer: result.OutputToken,
 	}
-	if c.srv.requireEnc {
-		ssr.SessionFlags |= wire.SessionFlagEncryptData
-	}
 	if result.Identity != nil {
 		sess.identity = result.Identity
 		sess.authenticated = true
 		if len(result.SessionKey) > 0 {
+			if c.srv.requireEnc {
+				ssr.SessionFlags |= wire.SessionFlagEncryptData
+			}
 			if c.dialect >= wire.DialectSMB30 {
 				sess.signingKey = signing.DeriveSigningKey(result.SessionKey)
 				sess.signingAlgo = signing.AlgoAESCMAC

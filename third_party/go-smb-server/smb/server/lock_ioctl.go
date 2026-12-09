@@ -4,8 +4,8 @@ import (
 	"context"
 	"sync"
 
-	"github.com/sonroyaalmerol/go-smb-server/smb/vfs"
-	"github.com/sonroyaalmerol/go-smb-server/smb/wire"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/vfs"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/wire"
 )
 
 type lockRange struct {

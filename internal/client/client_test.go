@@ -1105,4 +1105,91 @@ func TestReviewFixesWhitespacePasswordCorruptPoolAndBoundedManifest(t *testing.T
 	}
 }
 
+func TestPolishURLRedactionDynamicCacheAndRawPutCap(t *testing.T) {
+	// 1. ParseAranURL rejects embedded userinfo
+	if _, err := ParseAranURL("aran://user:pass@cdn.ivjn.us/demo.mp4.Aran"); err == nil {
+		t.Fatalf("expected ParseAranURL to reject userinfo")
+	}
+
+	// 2. redactSourceURL strips query secrets and userinfo
+	gotRedacted := redactSourceURL("https://user:sec@cdn.ivjn.us/a.Aran?key=secretKey&pass=secretPass&v=1")
+	if gotRedacted != "https://cdn.ivjn.us/a.Aran?v=1" {
+		t.Fatalf("unexpected redacted URL: %s", gotRedacted)
+	}
+	if gotAran := redactSourceURL("aran://cdn.ivjn.us/demo.mp4.Aran?key=abc&pass=xyz"); gotAran != "https://cdn.ivjn.us/demo.mp4.Aran" {
+		t.Fatalf("unexpected redacted aran:// URL: %s", gotAran)
+	}
+
+	// End-to-end InspectManifest redacts secrets from Source field
+	sampleM, _, err := aran.EncryptStream(t.Context(), strings.NewReader("inspect"), aran.EncryptOptions{
+		Method:    "AES-GCM-DET",
+		BlockSize: 64,
+		Key:       []byte("inspect-redact-key"),
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawM, err := sampleM.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(rawM)
+	}))
+	defer ts.Close()
+	insp, err := inspectManifestWithClient(t.Context(), ts.URL+"/demo.bin.Aran?key=secretVal&pass=pwVal&keep=ok", ts.Client())
+	if err != nil {
+		t.Fatalf("inspectManifestWithClient: %v", err)
+	}
+	if strings.Contains(insp.Source, "secretVal") || strings.Contains(insp.Source, "pwVal") || !strings.Contains(insp.Source, "keep=ok") {
+		t.Fatalf("expected secret query params stripped from Source, got %q", insp.Source)
+	}
+
+	// 3. buildProfileFetcher honors percentage watermark ("80%") and explicit disable ("0")
+	prof := &Profile{ServerURL: "https://meta.example.com", TenantSlug: "t"}
+	pctCfg := protocol.DefaultClientConfig(uuid.Nil)
+	pctCfg.CacheDir = t.TempDir()
+	pctCfg.CacheDiskBytes = "80%"
+	fPct := buildProfileFetcher(nil, prof, &ConfigBundle{Config: pctCfg}, "default")
+	defer fPct.Close()
+	if st := fPct.cache.Stats(); st.DiskMaxPercent != 80 {
+		t.Fatalf("expected DiskMaxPercent=80, got %+v", st)
+	}
+
+	zeroCfg := protocol.DefaultClientConfig(uuid.Nil)
+	zeroCfg.CacheDir = t.TempDir()
+	zeroCfg.CacheDiskBytes = "0"
+	zeroCfg.CacheMemBytes = "0"
+	fZero := buildProfileFetcher(nil, prof, &ConfigBundle{Config: zeroCfg}, "default")
+	defer fZero.Close()
+	if st := fZero.cache.Stats(); st.DiskMaxBytes != 0 || st.DiskMaxPercent != 0 || st.MemMaxBytes != 0 {
+		t.Fatalf("expected zero disk/mem limits preserved, got %+v", st)
+	}
+
+	// 4. apiFilePut rejects rawMode manifests exceeding maxManifestBytes with HTTP 413
+	mgrCfg := protocol.DefaultClientConfig(uuid.Nil)
+	mgrCfg.AllowWrite = true
+	mgrCfg.CacheDir = t.TempDir()
+	mgrProf := &Profile{
+		ServerURL:  "https://meta.example.com",
+		Token:      "ms_live_raw_cap",
+		TenantSlug: "t",
+		Bundle: &ConfigBundle{
+			Config: mgrCfg,
+			Vaults: []VaultInfo{{Slug: "default", DefaultMethod: "AES"}},
+		},
+	}
+	mgr := NewManager(LocalServerOptions{Profile: mgrProf}, "127.0.0.1:18080")
+	defer mgr.Shutdown()
+
+	huge := bytes.Repeat([]byte("{"), maxManifestBytes+1)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "http://127.0.0.1:18080/_api/file?vault=default&path=/huge.Aran&raw=1", bytes.NewReader(huge))
+	mgr.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected HTTP 413 for oversized raw .Aran upload, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+
 

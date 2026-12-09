@@ -4,8 +4,8 @@ import (
 	"encoding/binary"
 	"errors"
 
-	"github.com/sonroyaalmerol/go-smb-server/smb/encryption"
-	"github.com/sonroyaalmerol/go-smb-server/smb/wire"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/encryption"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/wire"
 )
 
 func (c *conn) openTransform(transform []byte) ([]byte, error) {

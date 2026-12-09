@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sonroyaalmerol/go-smb-server/smb/auth"
-	"github.com/sonroyaalmerol/go-smb-server/smb/transport"
-	"github.com/sonroyaalmerol/go-smb-server/smb/vfs"
-	"github.com/sonroyaalmerol/go-smb-server/smb/wire"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/auth"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/transport"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/vfs"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/wire"
 )
 
 func newPipeConns() (client, server net.Conn) {
@@ -628,3 +628,41 @@ func buildChangeNotify(sessID uint64, treeID uint32, fid [16]byte, filter uint32
 	m := hdr.Append(nil)
 	return append(m, body[:]...)
 }
+
+func TestEndToEnd_GuestSessionOmitsEncryptDataFlag(t *testing.T) {
+	client, srvConn := newPipeConns()
+	defer client.Close()
+	srv := newTestServer(newMemBackend())
+	srv.requireEnc = true
+	cancel := serveOn(srv, srvConn)
+	defer cancel()
+
+	fc := transport.NewFramedConn(client)
+
+	negBody := make([]byte, 38)
+	binary.LittleEndian.PutUint16(negBody[0:2], 36)
+	binary.LittleEndian.PutUint16(negBody[2:4], 1)
+	binary.LittleEndian.PutUint16(negBody[36:38], wire.DialectSMB302)
+	hdr := wire.NewHeader(wire.CmdNegotiate)
+	hdr.Credit = 1
+	msg := append(hdr.Append(nil), negBody...)
+	mustWrite(t, fc, msg)
+	rh, _ := readReply(t, fc.Underlying())
+	if rh.Status != wire.StatusSuccess {
+		t.Fatalf("negotiate: %x", rh.Status)
+	}
+
+	mustWrite(t, fc, buildSessionSetup([]byte{0x60, 0x04, 0xbe, 0xef}))
+	rh, resp := readReply(t, fc.Underlying())
+	if rh.Status != wire.StatusSuccess {
+		t.Fatalf("session_setup: %x", rh.Status)
+	}
+	flags := binary.LittleEndian.Uint16(resp[wire.HeaderSize+2 : wire.HeaderSize+4])
+	if flags&wire.SessionFlagIsGuest == 0 {
+		t.Fatalf("expected SessionFlagIsGuest set, got %#x", flags)
+	}
+	if flags&wire.SessionFlagEncryptData != 0 {
+		t.Fatalf("expected SessionFlagEncryptData unset on guest session, got %#x", flags)
+	}
+}
+

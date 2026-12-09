@@ -4,8 +4,8 @@ import (
 	"context"
 	"strings"
 
-	"github.com/sonroyaalmerol/go-smb-server/smb/vfs"
-	"github.com/sonroyaalmerol/go-smb-server/smb/wire"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/vfs"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/wire"
 )
 
 func (c *conn) handleQueryInfo(ctx context.Context, msg []byte, tr *tree) uint32 {

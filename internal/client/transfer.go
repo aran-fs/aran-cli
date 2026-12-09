@@ -75,6 +75,9 @@ func ParseAranURL(raw string) (*AranURLInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid aran URL: %w", err)
 	}
+	if u.User != nil {
+		return nil, fmt.Errorf("aran URL must not contain userinfo")
+	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "aran" && scheme != "web+aran" {
 		return nil, fmt.Errorf("unsupported scheme %q (expected aran or web+aran)", u.Scheme)
@@ -407,17 +410,24 @@ func buildProfileFetcher(api *APIClient, prof *Profile, bundle *ConfigBundle, va
 	cacheBase := ""
 	var memMax int64 = 64 << 20
 	var diskMax int64 = 4 << 30
+	var diskMaxPct float64
 	if bundle != nil && bundle.Config != nil {
 		cacheBase = bundle.Config.CacheDir
-		if m, err := protocol.ParseByteSize(bundle.Config.CacheMemBytes); err == nil && m > 0 {
+		if m, err := protocol.ParseByteSize(bundle.Config.CacheMemBytes); err == nil && m >= 0 {
 			memMax = m
 		}
-		if d, err := protocol.ParseByteSize(bundle.Config.CacheDiskBytes); err == nil && d > 0 {
-			diskMax = d
+		if strings.TrimSpace(bundle.Config.CacheDiskBytes) != "" {
+			if d, pct, err := protocol.ParseDiskCacheLimit(bundle.Config.CacheDiskBytes); err == nil {
+				diskMax = d
+				diskMaxPct = pct
+			}
 		}
 	}
 	cacheDir := ScopedCacheDirForProfile(cacheBase, prof)
 	blkCache := arancache.NewTieredCache(memMax, cacheDir, diskMax)
+	if diskMaxPct > 0 {
+		blkCache.SetDiskLimit(0, diskMaxPct)
+	}
 	return NewCachingBlockFetcher(api, blkCache, vault, bundle)
 }
 

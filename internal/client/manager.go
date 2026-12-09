@@ -1091,6 +1091,11 @@ func (m *Manager) apiFilePut(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if rawMode && r.ContentLength > int64(maxManifestBytes) {
+		writeLocalError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("raw .Aran manifest exceeds maximum size of %d bytes", maxManifestBytes))
+		return
+	}
+
 	tmp, err := os.CreateTemp("", "aran-ui-put-*")
 	if err != nil {
 		writeLocalError(w, http.StatusInternalServerError, err.Error())
@@ -1100,9 +1105,17 @@ func (m *Manager) apiFilePut(w http.ResponseWriter, r *http.Request) {
 	defer os.Remove(tmpPath)
 	defer tmp.Close()
 
-	n, copyErr := io.Copy(tmp, r.Body)
+	var copySrc io.Reader = r.Body
+	if rawMode {
+		copySrc = io.LimitReader(r.Body, int64(maxManifestBytes)+1)
+	}
+	n, copyErr := io.Copy(tmp, copySrc)
 	if copyErr != nil {
 		writeLocalError(w, http.StatusBadRequest, "upload stream interrupted: "+copyErr.Error())
+		return
+	}
+	if rawMode && n > int64(maxManifestBytes) {
+		writeLocalError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("raw .Aran manifest exceeds maximum size of %d bytes", maxManifestBytes))
 		return
 	}
 	if r.Context().Err() != nil {

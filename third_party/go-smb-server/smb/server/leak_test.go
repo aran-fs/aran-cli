@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/sonroyaalmerol/go-smb-server/smb/ntlmssp"
-	"github.com/sonroyaalmerol/go-smb-server/smb/vfs"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/ntlmssp"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/vfs"
 )
 
 func countGoroutines() int { return runtime.NumGoroutine() }

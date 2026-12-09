@@ -17,10 +17,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/sonroyaalmerol/go-smb-server/smb/auth"
-	"github.com/sonroyaalmerol/go-smb-server/smb/ntlmssp"
-	smbserver "github.com/sonroyaalmerol/go-smb-server/smb/server"
-	"github.com/sonroyaalmerol/go-smb-server/smb/vfs"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/auth"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/ntlmssp"
+	smbserver "github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/server"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/vfs"
 
 	"github.com/aran-fs/aran-core/aran"
 	"github.com/aran-fs/aran-core/protocol"

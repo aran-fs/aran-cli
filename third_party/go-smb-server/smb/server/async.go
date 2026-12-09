@@ -3,7 +3,7 @@ package server
 import (
 	"sync"
 
-	"github.com/sonroyaalmerol/go-smb-server/smb/wire"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/wire"
 )
 
 type pendingOp struct {

@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/sonroyaalmerol/go-smb-server/smb/auth"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/auth"
 )
 
 type CredentialLookup interface {
