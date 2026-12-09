@@ -12,12 +12,12 @@ const mainPkgDir = path.join(npmRoot, "aran-cli");
 const platformsRoot = path.join(npmRoot, "platforms");
 
 export const TARGETS = [
-  { key: "win32-x64", pkg: "aran-cli-win32-x64", os: "win32", cpu: "x64", goos: "windows", goarch: "amd64", binName: "aran-client.exe" },
-  { key: "win32-arm64", pkg: "aran-cli-win32-arm64", os: "win32", cpu: "arm64", goos: "windows", goarch: "arm64", binName: "aran-client.exe" },
-  { key: "darwin-x64", pkg: "aran-cli-darwin-x64", os: "darwin", cpu: "x64", goos: "darwin", goarch: "amd64", binName: "aran-client" },
-  { key: "darwin-arm64", pkg: "aran-cli-darwin-arm64", os: "darwin", cpu: "arm64", goos: "darwin", goarch: "arm64", binName: "aran-client" },
-  { key: "linux-x64", pkg: "aran-cli-linux-x64", os: "linux", cpu: "x64", goos: "linux", goarch: "amd64", binName: "aran-client" },
-  { key: "linux-arm64", pkg: "aran-cli-linux-arm64", os: "linux", cpu: "arm64", goos: "linux", goarch: "arm64", binName: "aran-client" },
+  { key: "win32-x64", dir: "cli-win32-x64", pkg: "@aran-fs/cli-win32-x64", os: "win32", cpu: "x64", goos: "windows", goarch: "amd64", binName: "aran-client.exe" },
+  { key: "win32-arm64", dir: "cli-win32-arm64", pkg: "@aran-fs/cli-win32-arm64", os: "win32", cpu: "arm64", goos: "windows", goarch: "arm64", binName: "aran-client.exe" },
+  { key: "darwin-x64", dir: "cli-darwin-x64", pkg: "@aran-fs/cli-darwin-x64", os: "darwin", cpu: "x64", goos: "darwin", goarch: "amd64", binName: "aran-client" },
+  { key: "darwin-arm64", dir: "cli-darwin-arm64", pkg: "@aran-fs/cli-darwin-arm64", os: "darwin", cpu: "arm64", goos: "darwin", goarch: "arm64", binName: "aran-client" },
+  { key: "linux-x64", dir: "cli-linux-x64", pkg: "@aran-fs/cli-linux-x64", os: "linux", cpu: "x64", goos: "linux", goarch: "amd64", binName: "aran-client" },
+  { key: "linux-arm64", dir: "cli-linux-arm64", pkg: "@aran-fs/cli-linux-arm64", os: "linux", cpu: "arm64", goos: "linux", goarch: "arm64", binName: "aran-client" },
 ];
 
 function parseArgs(argv) {
@@ -104,7 +104,7 @@ function syncMainPackageJson(version) {
 }
 
 function buildTarget(target, version, opts) {
-  const pkgDir = path.join(platformsRoot, target.pkg);
+  const pkgDir = path.join(platformsRoot, target.dir);
   const binDir = path.join(pkgDir, "bin");
   const outBin = path.join(binDir, target.binName);
   fs.mkdirSync(binDir, { recursive: true });
@@ -149,7 +149,7 @@ function buildTarget(target, version, opts) {
     files: ["bin/", "README.md"],
     repository: {
       type: "git",
-      url: "https://github.com/aran-fs/aran-cli.git",
+      url: "git+https://github.com/aran-fs/aran-cli.git",
     },
   };
   fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify(pkgJson, null, 2) + "\n", "utf8");

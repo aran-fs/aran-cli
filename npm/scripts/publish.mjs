@@ -54,7 +54,7 @@ function main() {
 
   // Validate all platform packages and binaries exist before publishing anything.
   for (const t of TARGETS) {
-    const dir = path.join(platformsRoot, t.pkg);
+    const dir = path.join(platformsRoot, t.dir);
     const binPath = path.join(dir, "bin", t.binName);
     const pkgPath = path.join(dir, "package.json");
     if (!fs.existsSync(pkgPath) || !fs.existsSync(binPath)) {
@@ -68,7 +68,7 @@ function main() {
 
   // Publish platform binary packages first so optionalDependencies resolve immediately.
   for (const t of TARGETS) {
-    npmPublish(path.join(platformsRoot, t.pkg), opts);
+    npmPublish(path.join(platformsRoot, t.dir), opts);
   }
   npmPublish(mainPkgDir, opts);
 

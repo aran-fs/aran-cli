@@ -34,7 +34,7 @@ function main() {
     throw new Error(`Unsupported host platform for verification: ${currentKey}`);
   }
 
-  const platformPkgDir = path.join(platformsRoot, target.pkg);
+  const platformPkgDir = path.join(platformsRoot, target.dir);
   if (!fs.existsSync(path.join(platformPkgDir, "bin", target.binName))) {
     throw new Error(`Missing built binary for ${target.pkg}. Run: node npm/scripts/build.mjs`);
   }

@@ -39,12 +39,12 @@ aran-client status
 
 Prebuilt native Go binaries are automatically selected by npm via `optionalDependencies`:
 
-- `aran-cli-win32-x64` (Windows x64 — native WinFsp, SMB2/3, NFSv3, WebDAV, P2P, System Tray)
-- `aran-cli-win32-arm64` (Windows ARM64)
-- `aran-cli-darwin-arm64` (macOS Apple Silicon)
-- `aran-cli-darwin-x64` (macOS Intel)
-- `aran-cli-linux-x64` (Linux x64, static binary — works on glibc & musl)
-- `aran-cli-linux-arm64` (Linux ARM64, static binary)
+- `@aran-fs/cli-win32-x64` (Windows x64 — native WinFsp, SMB2/3, NFSv3, WebDAV, P2P, System Tray)
+- `@aran-fs/cli-win32-arm64` (Windows ARM64)
+- `@aran-fs/cli-darwin-arm64` (macOS Apple Silicon)
+- `@aran-fs/cli-darwin-x64` (macOS Intel)
+- `@aran-fs/cli-linux-x64` (Linux x64, static binary — works on glibc & musl)
+- `@aran-fs/cli-linux-arm64` (Linux ARM64, static binary)
 
 ## Programmatic Usage (Node.js / TypeScript)
 

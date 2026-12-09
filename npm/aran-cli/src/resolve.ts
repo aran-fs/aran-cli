@@ -11,37 +11,37 @@ export interface PlatformPackageTarget {
 
 export const PLATFORM_PACKAGES: Record<string, PlatformPackageTarget> = {
   "win32-x64": {
-    pkg: "aran-cli-win32-x64",
+    pkg: "@aran-fs/cli-win32-x64",
     binRelPath: "bin/aran-client.exe",
     os: "win32",
     cpu: "x64",
   },
   "win32-arm64": {
-    pkg: "aran-cli-win32-arm64",
+    pkg: "@aran-fs/cli-win32-arm64",
     binRelPath: "bin/aran-client.exe",
     os: "win32",
     cpu: "arm64",
   },
   "darwin-x64": {
-    pkg: "aran-cli-darwin-x64",
+    pkg: "@aran-fs/cli-darwin-x64",
     binRelPath: "bin/aran-client",
     os: "darwin",
     cpu: "x64",
   },
   "darwin-arm64": {
-    pkg: "aran-cli-darwin-arm64",
+    pkg: "@aran-fs/cli-darwin-arm64",
     binRelPath: "bin/aran-client",
     os: "darwin",
     cpu: "arm64",
   },
   "linux-x64": {
-    pkg: "aran-cli-linux-x64",
+    pkg: "@aran-fs/cli-linux-x64",
     binRelPath: "bin/aran-client",
     os: "linux",
     cpu: "x64",
   },
   "linux-arm64": {
-    pkg: "aran-cli-linux-arm64",
+    pkg: "@aran-fs/cli-linux-arm64",
     binRelPath: "bin/aran-client",
     os: "linux",
     cpu: "arm64",

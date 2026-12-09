@@ -37,15 +37,15 @@
   ],
   "repository": {
     "type": "git",
-    "url": "https://github.com/aran-fs/aran-cli.git",
+    "url": "git+https://github.com/aran-fs/aran-cli.git",
     "directory": "npm/aran-cli"
   },
   "optionalDependencies": {
-    "aran-cli-darwin-arm64": "0.6.0",
-    "aran-cli-darwin-x64": "0.6.0",
-    "aran-cli-linux-arm64": "0.6.0",
-    "aran-cli-linux-x64": "0.6.0",
-    "aran-cli-win32-arm64": "0.6.0",
-    "aran-cli-win32-x64": "0.6.0"
+    "@aran-fs/cli-darwin-arm64": "0.6.0",
+    "@aran-fs/cli-darwin-x64": "0.6.0",
+    "@aran-fs/cli-linux-arm64": "0.6.0",
+    "@aran-fs/cli-linux-x64": "0.6.0",
+    "@aran-fs/cli-win32-arm64": "0.6.0",
+    "@aran-fs/cli-win32-x64": "0.6.0"
   }
 }
