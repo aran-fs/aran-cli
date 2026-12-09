@@ -21,10 +21,15 @@ type VaultInfo struct {
 	DefaultBlockSourceID *uuid.UUID `json:"default_block_source_id,omitempty"`
 	DefaultMethod        string     `json:"default_method"`
 	DefaultBlockSize     int        `json:"default_block_size"`
-	DefaultKey           string     `json:"default_key,omitempty"`
-	DefaultPassword      string     `json:"default_password,omitempty"`
-	HasDefaultKey        bool       `json:"has_default_key"`
-	HasDefaultPassword   bool       `json:"has_default_password"`
+	DefaultKey              string     `json:"default_key,omitempty"`
+	DefaultPassword         string     `json:"default_password,omitempty"`
+	DefaultKEMPublicKey     string     `json:"default_kem_public_key,omitempty"`
+	DefaultKEM              string     `json:"default_kem,omitempty"`
+	DefaultKEMPrivateKey    string     `json:"default_kem_private_key,omitempty"`
+	HasDefaultKey           bool       `json:"has_default_key"`
+	HasDefaultPassword      bool       `json:"has_default_password"`
+	HasDefaultKEMPublicKey  bool       `json:"has_default_kem_public_key,omitempty"`
+	HasDefaultKEMPrivateKey bool       `json:"has_default_kem_private_key,omitempty"`
 }
 
 // BlockSourceInfo mirrors the server's ClientBlockSourceBundle.

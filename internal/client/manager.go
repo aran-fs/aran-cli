@@ -566,8 +566,13 @@ func (m *Manager) apiStatus(w http.ResponseWriter, r *http.Request) {
 			cfg = &cc
 		}
 		for _, v := range bundle.Vaults {
+			v.HasDefaultKey = v.HasDefaultKey || v.DefaultKey != ""
 			v.DefaultKey = ""
+			v.HasDefaultPassword = v.HasDefaultPassword || v.DefaultPassword != ""
 			v.DefaultPassword = ""
+			v.HasDefaultKEMPublicKey = v.HasDefaultKEMPublicKey || strings.TrimSpace(v.DefaultKEMPublicKey) != ""
+			v.HasDefaultKEMPrivateKey = v.HasDefaultKEMPrivateKey || strings.TrimSpace(v.DefaultKEMPrivateKey) != ""
+			v.DefaultKEMPrivateKey = ""
 			vaults = append(vaults, v)
 		}
 		for _, s := range bundle.BlockSources {
@@ -1059,6 +1064,26 @@ func (m *Manager) apiFilePut(w http.ResponseWriter, r *http.Request) {
 		writeLocalError(w, http.StatusBadRequest, "valid file path is required")
 		return
 	}
+	methodOverride := strings.TrimSpace(r.URL.Query().Get("method"))
+	if !rawMode && methodOverride != "" {
+		normMethod, mErr := ValidateCipherMethod(methodOverride)
+		if mErr != nil {
+			writeLocalError(w, http.StatusBadRequest, mErr.Error())
+			return
+		}
+		methodOverride = normMethod
+	}
+	kemAlg := strings.TrimSpace(r.URL.Query().Get("kem"))
+	if !rawMode && kemAlg != "" && !strings.EqualFold(kemAlg, "ml-kem-768") && !strings.EqualFold(kemAlg, "ml-kem-1024") {
+		writeLocalError(w, http.StatusBadRequest, "unsupported kem parameter (expected ml-kem-768 or ml-kem-1024)")
+		return
+	}
+	kemPubHdr := strings.TrimSpace(r.Header.Get("X-Aran-Kem-Public-Key"))
+	pwHdr := r.Header.Get("X-Aran-Password")
+	if !rawMode && kemPubHdr != "" && pwHdr != "" {
+		writeLocalError(w, http.StatusBadRequest, "X-Aran-Kem-Public-Key and X-Aran-Password are mutually exclusive")
+		return
+	}
 	logical := normPath
 	if rawMode {
 		if stripped, ok := protocol.StripAranSuffix(normPath); ok {
@@ -1092,7 +1117,12 @@ func (m *Manager) apiFilePut(w http.ResponseWriter, r *http.Request) {
 		writeLocalError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if err := ls.commitFileToVault(r.Context(), vault, logical, rawMode, tmp); err != nil {
+	if err := ls.commitFileToVaultWithOpts(r.Context(), vault, logical, rawMode, tmp, CommitOptions{
+		Method:       methodOverride,
+		KEM:          kemAlg,
+		KEMPublicKey: kemPubHdr,
+		Password:     pwHdr,
+	}); err != nil {
 		writeLocalError(w, http.StatusBadGateway, err.Error())
 		return
 	}

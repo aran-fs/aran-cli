@@ -1,6 +1,6 @@
 {
   "name": "aran-cli-slim",
-  "version": "0.6.3",
+  "version": "0.7.0",
   "license": "MIT",
   "description": "Lightweight npx launcher for Aran MetaServer client (downloads platform binary on demand from GitHub Releases with SHA-256 verification)",
   "type": "module",

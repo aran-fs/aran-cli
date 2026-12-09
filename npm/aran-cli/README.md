@@ -6,14 +6,18 @@ Cross-platform CLI & local cache client for **Aran MetaServer** (`aran-client`),
 
 ## Quick Start (`npx`)
 
-### 1. Download & decrypt from `cdn.ivjn.us` (no login required)
+### 1. Download, decrypt & offline tools (no login required)
 
 ```bash
-# Decrypt a local .Aran manifest using blocks from https://cdn.ivjn.us
-npx aran-cli fetch ./video.mp4.Aran --cdn https://cdn.ivjn.us -o ./video.mp4
+# Generate ML-KEM-768 keypair & encrypt offline with AES-GCM-DET
+npx aran-cli keygen --kem ml-kem-768 --out-pub ./kem.pub --out-priv ./kem.priv
+npx aran-cli encrypt ./video.mp4 --method AES-GCM-DET --kem-public-key-file ./kem.pub -o ./video.mp4.Aran
+npx aran-cli inspect ./video.mp4.Aran
+npx aran-cli verify ./video.mp4.Aran
 
-# Or download directly from a remote .Aran manifest URL
-npx aran-cli fetch https://cdn.ivjn.us/path/to/demo.mp4.Aran --cdn https://cdn.ivjn.us -o ./demo.mp4
+# Decrypt from local manifest, HTTPS URL, or aran:// link
+npx aran-cli fetch ./video.mp4.Aran --cdn https://cdn.ivjn.us -o ./video.mp4
+npx aran-cli fetch aran://cdn.ivjn.us/path/to/demo.mp4.Aran --kem-private-key-file ./kem.priv -o ./demo.mp4
 ```
 
 ### 2. Login, upload & download files on MetaServer
@@ -26,7 +30,7 @@ npx aran-cli login --server https://meta.ivjn.us --email you@example.com
 npx aran-cli ls /
 
 # Upload a local file (encrypts + deduplicates blocks + saves .Aran manifest)
-npx aran-cli upload ./demo.mp4 /videos/demo.mp4
+npx aran-cli upload ./demo.mp4 /videos/demo.mp4 --method AES-GCM-DET
 
 # Download & decrypt a remote file
 npx aran-cli download /videos/demo.mp4 ./demo.mp4
@@ -78,3 +82,4 @@ const code = await runAranClient(["--version"]);
 ## Environment Variables
 
 - `ARAN_CLIENT_BINARY`: Override the resolved binary path with a custom local `aran-client` executable.
+- `ARAN_KEY` / `ARAN_PASSWORD` / `ARAN_KEM_PUBLIC_KEY` / `ARAN_KEM_PRIVATE_KEY`: Supply secrets out-of-band without exposing them on the command line (alongside `--password-file`, `--kem-public-key-file`, and `--kem-private-key-file`).

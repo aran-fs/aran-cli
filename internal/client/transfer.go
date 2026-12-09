@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -19,20 +20,109 @@ import (
 
 const DefaultCDNEndpoint = "https://cdn.ivjn.us"
 
+var (
+	aranSchemeRe     = regexp.MustCompile(`(?i)(?:web\+|web%2b)?aran(?::\/\/|%3a%2f%2f)`)
+	cleanAranStartRe = regexp.MustCompile(`(?i)^(?:web\+)?aran://`)
+	pctEscapeRe      = regexp.MustCompile(`(?i)%[0-9a-f]{2}`)
+	blockHex40Re     = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+)
+
+// AranURLInfo holds the resolved components of an aran:// or web+aran:// link.
+type AranURLInfo struct {
+	Input       string
+	ManifestURL string
+	BlockBase   string
+	Filename    string
+	URLKey      string
+	URLPass     string
+}
+
+// IsAranURL reports whether s is an aran:// or web+aran:// link (including percent-encoded/doubled forms).
+func IsAranURL(raw string) bool {
+	s := normalizeAranURLInput(raw)
+	return cleanAranStartRe.MatchString(s)
+}
+
+func normalizeAranURLInput(raw string) string {
+	t := strings.TrimSpace(raw)
+	for i := 0; i < 8; i++ {
+		before := t
+		if locs := aranSchemeRe.FindAllStringIndex(t, -1); len(locs) > 0 {
+			last := locs[len(locs)-1]
+			if last[0] > 0 {
+				t = t[last[0]:]
+			}
+		}
+		if !cleanAranStartRe.MatchString(t) && pctEscapeRe.MatchString(t) {
+			if decoded, err := url.PathUnescape(t); err == nil && decoded != t {
+				t = strings.TrimSpace(decoded)
+			}
+		}
+		if t == before {
+			break
+		}
+	}
+	return t
+}
+
+// ParseAranURL parses an aran:// or web+aran:// link into HTTPS manifest and /meta block endpoints.
+func ParseAranURL(raw string) (*AranURLInfo, error) {
+	norm := normalizeAranURLInput(raw)
+	if !cleanAranStartRe.MatchString(norm) {
+		return nil, fmt.Errorf("not an aran:// or web+aran:// link: %s", raw)
+	}
+	u, err := url.Parse(norm)
+	if err != nil {
+		return nil, fmt.Errorf("invalid aran URL: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "aran" && scheme != "web+aran" {
+		return nil, fmt.Errorf("unsupported scheme %q (expected aran or web+aran)", u.Scheme)
+	}
+	if strings.TrimSpace(u.Host) == "" {
+		return nil, fmt.Errorf("aran URL is missing host: %s", raw)
+	}
+	escPath := u.EscapedPath()
+	if escPath == "" {
+		escPath = u.Path
+	}
+	if escPath == "" || escPath == "/" {
+		return nil, fmt.Errorf("aran URL is missing manifest path: %s", raw)
+	}
+	manifestURL := "https://" + u.Host + escPath
+	blockBase := "https://" + u.Host + "/meta"
+	baseName := path.Base(u.Path)
+	filename := baseName
+	if stripped, ok := protocol.StripAranSuffix(baseName); ok {
+		filename = stripped
+	}
+	q := u.Query()
+	return &AranURLInfo{
+		Input:       raw,
+		ManifestURL: manifestURL,
+		BlockBase:   blockBase,
+		Filename:    filename,
+		URLKey:      q.Get("key"),
+		URLPass:     q.Get("pass"),
+	}, nil
+}
+
 // FetchOptions configures standalone .Aran decryption & download from a CDN or BlockServer (no login required).
 type FetchOptions struct {
-	Source      string // local .Aran file path OR http(s):// URL to a .Aran manifest
-	OutputPath  string // destination local file path; auto-derived if empty
-	CDNEndpoint string // CDN base URL (default https://cdn.ivjn.us -> <base>/<HASH>)
-	BlockServer string // optional BlockServer base URL (<base>/v1/blocks/<HASH> or /meta/<HASH>)
-	PublicMeta  bool   // use BlockServer /meta/<HASH> when BlockServer is set
-	APIKey      string // optional Bearer token for BlockServer
-	Key         string // optional decryption key override
-	Password    string // optional key_wrap password
-	Raw         bool   // save raw .Aran manifest without decrypting
-	Prefetch    int    // sequential block prefetch count (default 4)
-	CacheDir    string // optional local disk cache dir ("" = user cache dir, "-" = disable disk cache)
-	Progress    io.Writer
+	Source        string // local .Aran file path, http(s):// URL, or aran:// / web+aran:// URL
+	OutputPath    string // destination local file path; auto-derived if empty
+	CDNEndpoint   string // CDN base URL (default https://cdn.ivjn.us -> <base>/<HASH>)
+	BlockServer   string // optional BlockServer base URL (<base>/v1/blocks/<HASH> or /meta/<HASH>)
+	PublicMeta    bool   // use BlockServer /meta/<HASH> when BlockServer is set
+	APIKey        string // optional Bearer token for BlockServer
+	Key           string // optional decryption key override
+	Password      string // optional key_wrap password
+	KEMPrivateKey string // optional ML-KEM decapsulation seed (Base64)
+	Raw           bool   // save raw .Aran manifest without decrypting
+	Prefetch      int    // sequential block prefetch count (default 4)
+	CacheDir      string // optional local disk cache dir ("" = user cache dir, "-" = disable disk cache)
+	Progress      io.Writer
+	HTTPClient    *http.Client // optional HTTP client override (used in tests)
 }
 
 // FetchResult summarizes a completed FetchFromCDN / DownloadFile transfer.
@@ -44,7 +134,35 @@ type FetchResult struct {
 	Duration   time.Duration
 }
 
-// FetchFromCDN downloads and decrypts a .Aran file using a CDN (e.g. https://cdn.ivjn.us) or BlockServer.
+func resolveFetchSecret(keyOverride, passwordOverride, kemPrivOverride, urlKey, urlPass string, manifest *aran.Manifest) ([]byte, error) {
+	var keyBytes []byte
+	if keyOverride != "" {
+		keyBytes = []byte(keyOverride)
+	} else if urlKey != "" {
+		keyBytes = []byte(urlKey)
+	}
+
+	var passBytes []byte
+	if manifest != nil && manifest.KeyWrap != nil && manifest.KeyWrap.KEM != "" {
+		// Reusable ML-KEM private seeds must never be sourced from URL ?pass= query strings.
+		if kemPrivOverride != "" {
+			passBytes = []byte(kemPrivOverride)
+		} else if passwordOverride != "" {
+			passBytes = []byte(passwordOverride)
+		} else if urlPass != "" && len(keyBytes) == 0 && manifest.Key == "" {
+			return nil, fmt.Errorf("ML-KEM protected manifest (%s) cannot use URL ?pass=; provide --kem-private-key, --kem-private-key-file, or ARAN_KEM_PRIVATE_KEY out-of-band", manifest.KeyWrap.KEM)
+		}
+	} else {
+		if passwordOverride != "" {
+			passBytes = []byte(passwordOverride)
+		} else if urlPass != "" {
+			passBytes = []byte(urlPass)
+		}
+	}
+	return aran.ResolveKey(keyBytes, manifest, passBytes)
+}
+
+// FetchFromCDN downloads and decrypts a .Aran file using a CDN (e.g. https://cdn.ivjn.us), BlockServer, or aran:// link.
 func FetchFromCDN(ctx context.Context, opts FetchOptions) (*FetchResult, error) {
 	start := time.Now()
 	src := strings.TrimSpace(opts.Source)
@@ -52,38 +170,53 @@ func FetchFromCDN(ctx context.Context, opts FetchOptions) (*FetchResult, error) 
 		return nil, fmt.Errorf("source .Aran URL or local manifest path is required")
 	}
 
-	httpClient := &http.Client{Timeout: 60 * time.Second}
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 60 * time.Second}
+	}
+
+	var urlInfo *AranURLInfo
+	fetchSrc := src
+	if IsAranURL(src) {
+		parsed, err := ParseAranURL(src)
+		if err != nil {
+			return nil, err
+		}
+		urlInfo = parsed
+		fetchSrc = parsed.ManifestURL
+	}
+
 	var rawManifest []byte
 	var err error
 	var inferredName string
 
-	if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
+	if strings.HasPrefix(fetchSrc, "http://") || strings.HasPrefix(fetchSrc, "https://") {
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, fetchSrc, nil)
 		if reqErr != nil {
 			return nil, fmt.Errorf("build manifest request: %w", reqErr)
 		}
 		resp, doErr := httpClient.Do(req)
 		if doErr != nil {
-			return nil, fmt.Errorf("download manifest %s: %w", src, doErr)
+			return nil, fmt.Errorf("download manifest %s: %w", fetchSrc, doErr)
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			return nil, fmt.Errorf("download manifest %s: HTTP %d: %s", src, resp.StatusCode, strings.TrimSpace(string(body)))
+			return nil, fmt.Errorf("download manifest %s: HTTP %d: %s", fetchSrc, resp.StatusCode, strings.TrimSpace(string(body)))
 		}
-		rawManifest, err = io.ReadAll(resp.Body)
+		rawManifest, err = readBoundedManifest(resp.Body)
 		if err != nil {
 			return nil, fmt.Errorf("read manifest body: %w", err)
 		}
-		if u, uErr := url.Parse(src); uErr == nil {
+		if u, uErr := url.Parse(fetchSrc); uErr == nil {
 			inferredName = path.Base(u.Path)
 		}
 	} else {
-		rawManifest, err = os.ReadFile(src)
+		rawManifest, err = os.ReadFile(fetchSrc)
 		if err != nil {
-			return nil, fmt.Errorf("read local manifest %s: %w", src, err)
+			return nil, fmt.Errorf("read local manifest %s: %w", fetchSrc, err)
 		}
-		inferredName = filepath.Base(src)
+		inferredName = filepath.Base(fetchSrc)
 	}
 
 	outPath := strings.TrimSpace(opts.OutputPath)
@@ -122,14 +255,12 @@ func FetchFromCDN(ctx context.Context, opts FetchOptions) (*FetchResult, error) 
 		return nil, fmt.Errorf("parse .Aran manifest: %w", err)
 	}
 
-	var keyBytes, passBytes []byte
-	if opts.Key != "" {
-		keyBytes = []byte(opts.Key)
+	var urlKey, urlPass string
+	if urlInfo != nil {
+		urlKey = urlInfo.URLKey
+		urlPass = urlInfo.URLPass
 	}
-	if opts.Password != "" {
-		passBytes = []byte(opts.Password)
-	}
-	resolvedKey, err := aran.ResolveKey(keyBytes, manifest, passBytes)
+	resolvedKey, err := resolveFetchSecret(opts.Key, opts.Password, opts.KEMPrivateKey, urlKey, urlPass, manifest)
 	if err != nil {
 		return nil, fmt.Errorf("resolve decryption key: %w", err)
 	}
@@ -147,7 +278,11 @@ func FetchFromCDN(ctx context.Context, opts FetchOptions) (*FetchResult, error) 
 	}
 	cdn := strings.TrimSpace(opts.CDNEndpoint)
 	if cdn == "" && len(sources) == 0 {
-		cdn = DefaultCDNEndpoint
+		if urlInfo != nil {
+			cdn = urlInfo.BlockBase
+		} else {
+			cdn = DefaultCDNEndpoint
+		}
 	}
 	if cdn != "" {
 		sources = append(sources, BlockSourceInfo{
@@ -175,6 +310,9 @@ func FetchFromCDN(ctx context.Context, opts FetchOptions) (*FetchResult, error) 
 		BlockSources: sources,
 	}
 	fetcher := NewCachingBlockFetcher(nil, blkCache, "cdn", bundle)
+	if opts.HTTPClient != nil {
+		fetcher.httpClient = opts.HTTPClient
+	}
 	defer fetcher.Close()
 
 	prefetch := opts.Prefetch
@@ -223,14 +361,15 @@ type UploadResult struct {
 
 // DownloadOptions configures downloading a file from a logged-in MetaServer vault.
 type DownloadOptions struct {
-	Vault      string
-	RemotePath string
-	OutputPath string
-	Key        string
-	Password   string
-	Raw        bool
-	Prefetch   int
-	Progress   io.Writer
+	Vault         string
+	RemotePath    string
+	OutputPath    string
+	Key           string
+	Password      string
+	KEMPrivateKey string
+	Raw           bool
+	Prefetch      int
+	Progress      io.Writer
 }
 
 func resolveProfileSession(ctx context.Context, prof *Profile, vaultOverride string) (*APIClient, *ConfigBundle, string, *VaultInfo, error) {
@@ -299,6 +438,83 @@ func ListVaultPath(ctx context.Context, prof *Profile, vaultOverride, remotePath
 	return vault, entries, nil
 }
 
+// ValidateCipherMethod returns the normalized uppercase .Aran cipher method or an error if unsupported.
+func ValidateCipherMethod(method string) (string, error) {
+	m := strings.ToUpper(strings.TrimSpace(method))
+	switch m {
+	case "AES", "AES-GCM", "AES-GCM-DET", "SM4", "BLOWFISH", "RSA", "NONE":
+		return m, nil
+	default:
+		return "", fmt.Errorf("unsupported cipher method %q (expected AES, AES-GCM, AES-GCM-DET, SM4, BLOWFISH, RSA, or NONE)", method)
+	}
+}
+
+func resolveVaultWriteOptions(vi *VaultInfo, methodOverride string, blockSizeOverride int, keyOverride, passwordOverride, kemPubOverride, kemOverride string, embedKey bool) (aran.EncryptOptions, error) {
+	explicitPw := passwordOverride
+	explicitKemPub := strings.TrimSpace(kemPubOverride)
+	if explicitPw != "" && explicitKemPub != "" {
+		return aran.EncryptOptions{}, fmt.Errorf("--password and --kem-public-key are mutually exclusive")
+	}
+	if embedKey && (explicitPw != "" || explicitKemPub != "") {
+		return aran.EncryptOptions{}, fmt.Errorf("embed_key cannot be combined with password or ML-KEM key_wrap")
+	}
+
+	method := strings.TrimSpace(methodOverride)
+	blockSize := blockSizeOverride
+	var keyBytes []byte
+	if vi != nil {
+		if method == "" && vi.DefaultMethod != "" {
+			method = vi.DefaultMethod
+		}
+		if blockSize <= 0 && vi.DefaultBlockSize > 0 {
+			blockSize = vi.DefaultBlockSize
+		}
+		if vi.DefaultKey != "" {
+			keyBytes = []byte(vi.DefaultKey)
+		}
+	}
+	if method == "" {
+		method = "AES"
+	}
+	normMethod, err := ValidateCipherMethod(method)
+	if err != nil {
+		return aran.EncryptOptions{}, err
+	}
+	if blockSize <= 0 {
+		blockSize = aran.DefaultBlockSize
+	}
+	if keyOverride != "" {
+		keyBytes = []byte(keyOverride)
+	}
+
+	var wrapPass, wrapKemPub []byte
+	wrapKem := strings.TrimSpace(kemOverride)
+	if explicitKemPub != "" {
+		wrapKemPub = []byte(explicitKemPub)
+	} else if explicitPw != "" {
+		wrapPass = []byte(explicitPw)
+	} else if !embedKey && vi != nil {
+		if vk := strings.TrimSpace(vi.DefaultKEMPublicKey); vk != "" {
+			wrapKemPub = []byte(vk)
+			if wrapKem == "" {
+				wrapKem = strings.TrimSpace(vi.DefaultKEM)
+			}
+		} else if vi.DefaultPassword != "" && strings.TrimSpace(vi.DefaultKEMPrivateKey) == "" {
+			wrapPass = []byte(vi.DefaultPassword)
+		}
+	}
+
+	return aran.EncryptOptions{
+		Method:           normMethod,
+		BlockSize:        blockSize,
+		Key:              keyBytes,
+		EmbedPlainKey:    embedKey,
+		WrapPassword:     wrapPass,
+		WrapKEMPublicKey: wrapKemPub,
+		WrapKEM:          wrapKem,
+	}, nil
+}
+
 // UploadFile encrypts a local file, deduplicates/uploads missing blocks, and saves its .Aran manifest on MetaServer.
 func UploadFile(ctx context.Context, prof *Profile, opts UploadOptions) (*UploadResult, error) {
 	start := time.Now()
@@ -352,52 +568,15 @@ func UploadFile(ctx context.Context, prof *Profile, opts UploadOptions) (*Upload
 		}, nil
 	}
 
-	method := strings.TrimSpace(opts.Method)
-	blockSize := opts.BlockSize
-	var keyBytes, passBytes []byte
-	if vi != nil {
-		if method == "" && vi.DefaultMethod != "" {
-			method = vi.DefaultMethod
-		}
-		if blockSize <= 0 && vi.DefaultBlockSize > 0 {
-			blockSize = vi.DefaultBlockSize
-		}
-		if vi.DefaultKey != "" {
-			keyBytes = []byte(vi.DefaultKey)
-		}
-		if vi.DefaultPassword != "" {
-			passBytes = []byte(vi.DefaultPassword)
-		}
-	}
-	if method == "" {
-		method = "AES"
-	}
-	if blockSize <= 0 {
-		blockSize = aran.DefaultBlockSize
-	}
-	if opts.Key != "" {
-		keyBytes = []byte(opts.Key)
-	}
-	if opts.Password != "" {
-		passBytes = []byte(opts.Password)
+	encOpts, err := resolveVaultWriteOptions(vi, opts.Method, opts.BlockSize, opts.Key, opts.Password, opts.KEMPublicKey, opts.KEM, false)
+	if err != nil {
+		return nil, err
 	}
 
 	fetcher := buildProfileFetcher(api, prof, bundle, vault)
 	defer fetcher.Close()
 
-	var kemPub []byte
-	if strings.TrimSpace(opts.KEMPublicKey) != "" {
-		kemPub = []byte(strings.TrimSpace(opts.KEMPublicKey))
-	}
-
-	manifest, rawManifest, err := aran.EncryptStream(ctx, f, aran.EncryptOptions{
-		Method:           method,
-		BlockSize:        blockSize,
-		Key:              keyBytes,
-		WrapPassword:     passBytes,
-		WrapKEMPublicKey: kemPub,
-		WrapKEM:          strings.TrimSpace(opts.KEM),
-	}, fetcher)
+	manifest, rawManifest, err := aran.EncryptStream(ctx, f, encOpts, fetcher)
 	if err != nil {
 		return nil, fmt.Errorf("encrypt & upload blocks: %w", err)
 	}
@@ -473,20 +652,31 @@ func DownloadFile(ctx context.Context, prof *Profile, opts DownloadOptions) (*Fe
 	}
 
 	var keyBytes, passBytes []byte
-	if vi != nil {
-		if vi.DefaultKey != "" {
-			keyBytes = []byte(vi.DefaultKey)
+	if opts.Key != "" {
+		keyBytes = []byte(opts.Key)
+	} else if vi != nil && vi.DefaultKey != "" {
+		keyBytes = []byte(vi.DefaultKey)
+	}
+
+	if manifest.KeyWrap != nil && manifest.KeyWrap.KEM != "" {
+		switch {
+		case strings.TrimSpace(opts.KEMPrivateKey) != "":
+			passBytes = []byte(strings.TrimSpace(opts.KEMPrivateKey))
+		case vi != nil && strings.TrimSpace(vi.DefaultKEMPrivateKey) != "":
+			passBytes = []byte(strings.TrimSpace(vi.DefaultKEMPrivateKey))
+		case opts.Password != "":
+			passBytes = []byte(opts.Password)
+		case vi != nil && vi.DefaultPassword != "":
+			passBytes = []byte(vi.DefaultPassword)
 		}
-		if vi.DefaultPassword != "" {
+	} else {
+		if opts.Password != "" {
+			passBytes = []byte(opts.Password)
+		} else if vi != nil && vi.DefaultPassword != "" {
 			passBytes = []byte(vi.DefaultPassword)
 		}
 	}
-	if opts.Key != "" {
-		keyBytes = []byte(opts.Key)
-	}
-	if opts.Password != "" {
-		passBytes = []byte(opts.Password)
-	}
+
 	resolvedKey, err := aran.ResolveKey(keyBytes, manifest, passBytes)
 	if err != nil {
 		return nil, fmt.Errorf("resolve decryption key: %w", err)

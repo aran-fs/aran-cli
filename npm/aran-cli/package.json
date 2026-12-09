@@ -1,6 +1,6 @@
 {
   "name": "aran-cli",
-  "version": "0.6.3",
+  "version": "0.7.0",
   "license": "MIT",
   "description": "Aran MetaServer cross-platform local cache client (WebDAV / WinFsp / SMB2 / NFSv3 / P2P / System Tray)",
   "type": "module",

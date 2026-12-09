@@ -717,6 +717,14 @@
           </div>
           <div class="row">
             <button class="sec sm" id="btnMkdir" type="button" onclick="promptMkdir()">+ 新建文件夹</button>
+            <select id="upMethod" title="上传加密算法" style="padding:5px 8px;border-radius:8px">
+              <option value="">仓库默认</option>
+              <option value="AES-GCM-DET">AES-GCM-DET</option>
+              <option value="AES-GCM">AES-GCM</option>
+              <option value="AES">AES</option>
+              <option value="SM4">SM4</option>
+              <option value="NONE">NONE</option>
+            </select>
             <button class="sm" id="btnUploadPlain" type="button" onclick="document.getElementById('upPlain').click()">上传并加密</button>
             <button class="sec sm" id="btnUploadAran" type="button" onclick="document.getElementById('upAran').click()">上传 .Aran</button>
             <input type="file" id="upPlain" multiple class="hidden" onchange="uploadLocalPlain(this.files)" />
@@ -1034,6 +1042,7 @@ function fileApiURL(vault, filePath, opts={}){
   params.set('path', filePath);
   if(opts.raw) params.set('raw', '1');
   if(opts.download) params.set('download', '1');
+  if(!opts.raw && opts.method) params.set('method', opts.method);
   return '/_api/file?' + params.toString();
 }
 
@@ -1570,13 +1579,14 @@ async function uploadBatch(files, rawMode){
   banner.classList.remove('hidden');
   let okCount = 0;
   const failures = [];
+  const upMethod = !rawMode ? (document.getElementById('upMethod')?.value || '') : '';
   try{
     for(let i=0;i<list.length;i++){
       const f = list[i];
-      uText.textContent = rawMode ? `正在上传 .Aran 清单：${f.name}` : `正在本地分块加密并上传 (${batchVault})：${f.name}`;
+      uText.textContent = rawMode ? `正在上传 .Aran 清单：${f.name}` : `正在本地分块加密并上传 (${batchVault}${upMethod?' / '+upMethod:''})：${f.name}`;
       uCount.textContent = `${i+1} / ${list.length}`;
       const target = (batchPath==='/'?'':batchPath) + '/' + f.name;
-      const url = fileApiURL(batchVault, target, {raw:rawMode});
+      const url = fileApiURL(batchVault, target, {raw:rawMode, method:upMethod});
       try{
         const body = rawMode ? await f.text() : f;
         const headers = rawMode ? {'Content-Type':'application/json'} : {};
