@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="16" y1="12" x2="240" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#070b16"/>
+    </linearGradient>
+    <linearGradient id="cube" x1="36" y1="28" x2="220" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="52%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#38bdf8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="256" height="256" rx="64" fill="url(#bg)"/>
+  <rect x="2" y="2" width="252" height="252" rx="62" stroke="#38bdf8" stroke-opacity="0.22" stroke-width="4"/>
+  <circle cx="128" cy="132" r="76" fill="url(#glow)"/>
+  <path d="M128 40L208 86V178L128 224L48 178V86L128 40Z" stroke="url(#cube)" stroke-width="14" stroke-linejoin="round"/>
+  <path d="M128 40V132M128 132L208 86M128 132L48 86M128 132V224" stroke="url(#cube)" stroke-width="10" stroke-opacity="0.72" stroke-linejoin="round"/>
+  <circle cx="128" cy="132" r="24" fill="#38bdf8" fill-opacity="0.18"/>
+  <circle cx="128" cy="132" r="16" fill="#38bdf8"/>
+</svg>

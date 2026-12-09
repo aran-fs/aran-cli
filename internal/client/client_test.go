@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -587,5 +588,90 @@ func TestTruncatedWriteDoesNotCommitAndFailedUnmountRetainsHandle(t *testing.T) 
 	}
 	if mounted, _, _ := mgr.MountStatus(); mounted {
 		t.Fatalf("handle should be cleared after successful unmount")
+	}
+}
+
+func TestUploadDownloadAndWebDAVAESGCMDetWithMLKEM(t *testing.T) {
+	metaSrv, _, _ := newTestMetaServer(t)
+	defer metaSrv.Close()
+
+	ek, dkSeed, err := aran.GenerateMLKEMKeypair("ml-kem-768")
+	if err != nil {
+		t.Fatalf("GenerateMLKEMKeypair: %v", err)
+	}
+	ekB64 := base64.StdEncoding.EncodeToString(ek)
+	dkB64 := base64.StdEncoding.EncodeToString(dkSeed)
+
+	tmp := t.TempDir()
+	want := bytes.Repeat([]byte("Aran-CLI-AES-GCM-DET-ML-KEM-768-"), 150)
+	srcFile := filepath.Join(tmp, "pqc.bin")
+	if err := os.WriteFile(srcFile, want, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := protocol.DefaultClientConfig(uuid.Nil)
+	cfg.CacheDir = filepath.Join(tmp, "cache")
+	prof := &Profile{
+		ServerURL:  metaSrv.URL,
+		Token:      "ms_live_pqc",
+		TenantSlug: "pqc",
+		Bundle: &ConfigBundle{
+			Config:        cfg,
+			ProxyFallback: true,
+			Vaults: []VaultInfo{
+				{Slug: "default", DefaultPassword: dkB64},
+			},
+		},
+	}
+
+	upRes, err := UploadFile(context.Background(), prof, UploadOptions{
+		LocalPath:    srcFile,
+		RemotePath:   "/vault/pqc.bin",
+		Method:       "AES-GCM-DET",
+		BlockSize:    1024,
+		KEMPublicKey: ekB64,
+		KEM:          "ml-kem-768",
+	})
+	if err != nil {
+		t.Fatalf("UploadFile AES-GCM-DET + ML-KEM: %v", err)
+	}
+	if upRes.Method != "AES-GCM-DET" || upRes.SizeBytes != int64(len(want)) {
+		t.Fatalf("unexpected UploadResult: %+v", upRes)
+	}
+
+	// Download via DownloadFile using explicit ML-KEM seed
+	dstFile := filepath.Join(tmp, "pqc.out")
+	dlRes, err := DownloadFile(context.Background(), prof, DownloadOptions{
+		RemotePath: "/vault/pqc.bin",
+		OutputPath: dstFile,
+		Password:   dkB64,
+	})
+	if err != nil {
+		t.Fatalf("DownloadFile ML-KEM: %v", err)
+	}
+	got, err := os.ReadFile(dstFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) || dlRes.Method != "AES-GCM-DET" {
+		t.Fatalf("DownloadFile mismatch: got %d bytes method=%s", len(got), dlRes.Method)
+	}
+
+	// Read via LocalServer (WebDAV/SMB/NFS/WinFsp reader path)
+	ls, err := NewLocalServer(LocalServerOptions{Profile: prof})
+	if err != nil {
+		t.Fatalf("NewLocalServer: %v", err)
+	}
+	defer ls.Close()
+	r, err := ls.openDecryptedReaderForVault(context.Background(), "default", &TreeNode{Path: "/vault/pqc.bin"})
+	if err != nil {
+		t.Fatalf("openDecryptedReaderForVault ML-KEM: %v", err)
+	}
+	streamed, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("ReadAll: %v", err)
+	}
+	if !bytes.Equal(streamed, want) {
+		t.Fatalf("LocalServer ML-KEM stream mismatch")
 	}
 }

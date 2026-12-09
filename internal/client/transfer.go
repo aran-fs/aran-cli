@@ -202,11 +202,13 @@ type UploadOptions struct {
 	Vault      string
 	LocalPath  string
 	RemotePath string
-	Method     string // AES | SM4 | BLOWFISH | NONE (empty = vault default)
-	BlockSize  int    // 0 = vault default
-	Key        string // optional explicit encryption key
-	Password   string // optional key_wrap password
-	Raw        bool   // upload local file directly as a .Aran manifest without re-encrypting
+	Method       string // AES | AES-GCM | AES-GCM-DET | SM4 | BLOWFISH | NONE (empty = vault default)
+	BlockSize    int    // 0 = vault default
+	Key          string // optional explicit encryption key
+	Password     string // optional key_wrap password
+	KEMPublicKey string // optional ML-KEM encapsulation key (Base64)
+	KEM          string // optional ML-KEM algorithm (ml-kem-768 | ml-kem-1024)
+	Raw          bool   // upload local file directly as a .Aran manifest without re-encrypting
 }
 
 // UploadResult summarizes an uploaded file.
@@ -383,11 +385,18 @@ func UploadFile(ctx context.Context, prof *Profile, opts UploadOptions) (*Upload
 	fetcher := buildProfileFetcher(api, prof, bundle, vault)
 	defer fetcher.Close()
 
+	var kemPub []byte
+	if strings.TrimSpace(opts.KEMPublicKey) != "" {
+		kemPub = []byte(strings.TrimSpace(opts.KEMPublicKey))
+	}
+
 	manifest, rawManifest, err := aran.EncryptStream(ctx, f, aran.EncryptOptions{
-		Method:       method,
-		BlockSize:    blockSize,
-		Key:          keyBytes,
-		WrapPassword: passBytes,
+		Method:           method,
+		BlockSize:        blockSize,
+		Key:              keyBytes,
+		WrapPassword:     passBytes,
+		WrapKEMPublicKey: kemPub,
+		WrapKEM:          strings.TrimSpace(opts.KEM),
 	}, fetcher)
 	if err != nil {
 		return nil, fmt.Errorf("encrypt & upload blocks: %w", err)

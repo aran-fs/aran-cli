@@ -109,7 +109,7 @@ func printUsage() {
   aran-client cache   stats | clear
   aran-client fetch   <manifest-url-or-file> [--cdn https://cdn.ivjn.us] [-o <output>] [--key ...] [--password ...] [--raw]
   aran-client ls      [remote-path] [--vault ...] [--json]
-  aran-client upload  <local-file> [remote-path] [--vault ...] [--method AES|SM4|NONE] [--block-size 1MB] [--key ...] [--password ...] [--raw]
+  aran-client upload  <local-file> [remote-path] [--vault ...] [--method AES|AES-GCM|AES-GCM-DET|SM4|NONE] [--block-size 1MB] [--key ...] [--password ...] [--kem-public-key ...] [--kem ml-kem-768|ml-kem-1024] [--raw]
   aran-client download <remote-path> [local-file] [--vault ...] [--key ...] [--password ...] [--raw]
 `, version)
 }
@@ -1037,10 +1037,12 @@ func cmdUpload(args []string) error {
 	fs := flag.NewFlagSet("upload", flag.ExitOnError)
 	profilePath := fs.String("profile", "", "配置文件路径")
 	vault := fs.String("vault", "", "仓库名（默认配置仓库）")
-	method := fs.String("method", "", "加密算法 (AES|SM4|BLOWFISH|NONE，留空用仓库默认)")
+	method := fs.String("method", "", "加密算法 (AES|AES-GCM|AES-GCM-DET|SM4|BLOWFISH|NONE，留空用仓库默认)")
 	blockSizeStr := fs.String("block-size", "", "分块大小（如 1MB / 4MB，留空用仓库默认）")
 	key := fs.String("key", "", "可选加密密钥")
 	password := fs.String("password", "", "可选 key_wrap 保护口令")
+	kemPub := fs.String("kem-public-key", "", "可选 ML-KEM 公钥 (Base64)，用后量子算法封装密钥")
+	kemAlg := fs.String("kem", "", "可选 ML-KEM 参数集 (ml-kem-768 | ml-kem-1024)")
 	raw := fs.Bool("raw", false, "直接上传已有 .Aran 清单文件（不重新加密）")
 	_ = parseInterspersedFlags(fs, args)
 
@@ -1069,14 +1071,16 @@ func cmdUpload(args []string) error {
 	defer stop()
 
 	res, err := client.UploadFile(ctx, prof, client.UploadOptions{
-		Vault:      *vault,
-		LocalPath:  localFile,
-		RemotePath: remotePath,
-		Method:     *method,
-		BlockSize:  blockSize,
-		Key:        *key,
-		Password:   *password,
-		Raw:        *raw,
+		Vault:        *vault,
+		LocalPath:    localFile,
+		RemotePath:   remotePath,
+		Method:       *method,
+		BlockSize:    blockSize,
+		Key:          *key,
+		Password:     *password,
+		KEMPublicKey: *kemPub,
+		KEM:          *kemAlg,
+		Raw:          *raw,
 	})
 	if err != nil {
 		return err

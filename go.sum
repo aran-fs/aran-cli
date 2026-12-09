@@ -1,7 +1,7 @@
 fyne.io/systray v1.12.2 h1:Y8DZxgLHsVQt6rY9Zrkkg+j67S7vv/1F2viOWKPpVeA=
 fyne.io/systray v1.12.2/go.mod h1:RVwqP9nYMo7h5zViCBHri2FgjXF7H2cub7MAq4NSoLs=
-github.com/aran-fs/aran-core v0.1.2 h1:Yc379mxLJlXaEIy+QI/KSe/ld2krUH4Nxd6g9UnTInE=
-github.com/aran-fs/aran-core v0.1.2/go.mod h1:9CAP5xaCNhNzYM20XjKZg1DtkwAnqjdVcUuh8j9FtZ4=
+github.com/aran-fs/aran-core v0.2.0 h1:/x2lAjI+MvscCMvaTDAFWfbFFgovHrpqQDWMXaBHQGU=
+github.com/aran-fs/aran-core v0.2.0/go.mod h1:9CAP5xaCNhNzYM20XjKZg1DtkwAnqjdVcUuh8j9FtZ4=
 github.com/davecgh/go-spew v1.1.1 h1:vj9j/u1bqnvCEfJOwUhtlOARqs3+rkHYY13jYWTU97c=
 github.com/davecgh/go-spew v1.1.1/go.mod h1:J7Y8YcW2NihsgmVo/mv3lAwl/skON4iLHjSsI+c5H38=
 github.com/geoffgarside/ber v1.1.0 h1:qTmFG4jJbwiSzSXoNJeHcOprVzZ8Ulde2Rrrifu5U9w=

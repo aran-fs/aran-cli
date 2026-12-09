@@ -909,18 +909,9 @@ func (s *LocalServer) openDecryptedReaderForVault(ctx context.Context, vault str
 			explicitPass = []byte(vi.DefaultPassword)
 		}
 	}
-	var effKey []byte
-	if manifest.Key != "" {
-		effKey = []byte(manifest.Key)
-	} else if manifest.KeyWrap != nil {
-		effKey, err = aran.UnwrapKey(manifest.KeyWrap, explicitPass)
-		if err != nil {
-			return nil, err
-		}
-	} else if len(explicitKey) > 0 {
-		effKey = explicitKey
-	} else {
-		effKey = aran.DefaultKey
+	effKey, err := aran.ResolveKey(explicitKey, manifest, explicitPass)
+	if err != nil {
+		return nil, err
 	}
 
 	s.mu.RLock()
