@@ -13,8 +13,8 @@
     }
   },
   "bin": {
-    "aran-cli": "./bin/aran-cli.js",
-    "aran-client": "./bin/aran-cli.js"
+    "aran-cli": "bin/aran-cli.js",
+    "aran-client": "bin/aran-cli.js"
   },
   "files": [
     "bin/",
