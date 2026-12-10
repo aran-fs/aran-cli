@@ -54,16 +54,26 @@ sudo dnf copr enable aran-fs/aran-cli
 sudo dnf install aran-cli
 ```
 
-### Submitting to Ubuntu PPA (Launchpad)
+### Submitting to Ubuntu PPA (Launchpad — `ppa:aran-fs/aran-cli`)
+
+Official PPA page: https://launchpad.net/~aran-fs/+archive/ubuntu/aran-cli (configured with `amd64` + `arm64` and `ppa:longsleep/golang-backports` for Go 1.26).
+
+Users install with:
 
 ```bash
-# 1. Generate a signed Debian source package targeting an Ubuntu series (e.g. noble):
+sudo add-apt-repository ppa:aran-fs/aran-cli
+sudo apt update && sudo apt install aran-cli
+```
+
+Maintainer upload workflow:
+
+```bash
+# 1. Generate vendored source archive & Debian packaging targeting Ubuntu series (noble / jammy / resolute):
 python3 packaging/linux/scripts/build_source_bundle.py --ref v0.6.3 --version 0.6.3 --distro noble
-# 2. Unpack & sign with your Launchpad GPG key:
+# 2. Unpack, sign with the Launchpad-registered OpenPGP key & upload:
 dpkg-source -x packaging/linux/dist-src/aran-cli_0.6.3-1.dsc /tmp/aran-cli-ppa
-(cd /tmp/aran-cli-ppa && debuild -S -sa)
-# 3. Upload to your PPA:
-dput ppa:<owner>/aran-cli /tmp/aran-cli_0.6.3-1_source.changes
+(cd /tmp/aran-cli-ppa && dpkg-buildpackage -S -sa -d -nc -k7799A912C8C7A485273768D500E98AE3D338D098)
+dput ppa:aran-fs/aran-cli /tmp/aran-cli_0.6.3-1_source.changes
 ```
 
 ### Submitting to openSUSE Build Service (OBS — Multi-Distro Official APT + YUM)
