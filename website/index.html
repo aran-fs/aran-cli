@@ -531,13 +531,14 @@
         <div class="cmd-shell">
           <div class="cmd-tabs" role="tablist">
             <span class="win-dots" aria-hidden="true"><span></span><span></span><span></span></span>
-            <button class="cmd-tab active" role="tab" aria-selected="true" data-cmd="npx aran-cli" type="button" data-i18n="cmd_full">一行启动客户端</button>
-            <button class="cmd-tab" role="tab" aria-selected="false" data-cmd="npx aran-cli-slim" type="button" data-i18n="cmd_slim">轻量版 (4.5 KB)</button>
-            <button class="cmd-tab" role="tab" aria-selected="false" data-cmd="npx aran-cli mount --driver winfsp --mount X:" type="button" data-i18n="cmd_mount">挂载本地磁盘</button>
-            <button class="cmd-tab" role="tab" aria-selected="false" data-cmd="go get github.com/aran-fs/aran-core" type="button">Go SDK</button>
+            <button class="cmd-tab active" role="tab" aria-selected="true" data-cmd="uvx aran-cli" type="button">uvx (PyPI)</button>
+            <button class="cmd-tab" role="tab" aria-selected="false" data-cmd="npx aran-cli" type="button">npx (npm)</button>
+            <button class="cmd-tab" role="tab" aria-selected="false" data-cmd="brew install aran-fs/tap/aran-cli" type="button">Homebrew</button>
+            <button class="cmd-tab" role="tab" aria-selected="false" data-cmd="sudo add-apt-repository ppa:aran-fs/aran-cli && sudo apt install aran-cli" type="button">Ubuntu PPA</button>
+            <button class="cmd-tab" role="tab" aria-selected="false" data-cmd="sudo dnf copr enable ivjnus/aran-cli && sudo dnf install aran-cli" type="button">Fedora / EPEL</button>
           </div>
           <div class="cmd-body">
-            <div><span class="cmd-prompt">$</span><code id="heroCmd">npx aran-cli</code></div>
+            <div><span class="cmd-prompt">$</span><code id="heroCmd">uvx aran-cli</code></div>
             <button class="btn btn-sm" id="copyHero" type="button" data-i18n="copy">复制</button>
           </div>
         </div>
@@ -604,7 +605,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
             </div>
             <h3 data-i18n="f5_t">开箱即用的全平台分发</h3>
-            <p data-i18n="f5_d">支持 npx 零安装启动，提供全平台离线包与 4.5 KB 轻量按需版两种形态，同时提供独立单文件可执行程序，无需复杂环境配置。</p>
+            <p data-i18n="f5_d">原生支持 PyPI（uvx 按平台轮子仅 3–4 MB）、Homebrew Tap、Ubuntu 官方 Launchpad PPA、Fedora / EPEL COPR、npm（npx 全量/轻量版）与 GitHub Releases 独立二进制及 .deb/.rpm。</p>
           </div>
           <div class="card">
             <div class="card-icon">
@@ -622,18 +623,44 @@
         <div class="sec-head">
           <div class="sec-kicker">QUICKSTART</div>
           <h2 data-i18n="qs_title">30 秒上手常见场景</h2>
-          <p class="sec-desc" data-i18n="qs_desc">只要有 Node.js 18+ 即可通过 npx 一行运行，也可直接下载独立二进制程序。</p>
+          <p class="sec-desc" data-i18n="qs_desc">支持 uvx (PyPI)、Homebrew、Ubuntu PPA、Fedora / EPEL COPR、npx (npm) 与独立二进制多渠道安装运行。</p>
         </div>
 
         <div class="qs-box">
           <div class="qs-tabs" role="tablist">
-            <button class="cmd-tab active" role="tab" aria-selected="true" data-qs="auth" type="button" data-i18n="qt_auth">1. 登录后上传与下载</button>
-            <button class="cmd-tab" role="tab" aria-selected="false" data-qs="mount" type="button" data-i18n="qt_mount">2. 挂载磁盘 &amp; 托盘常驻</button>
-            <button class="cmd-tab" role="tab" aria-selected="false" data-qs="fetch" type="button" data-i18n="qt_fetch">3. 离线清单直连解密</button>
-            <button class="cmd-tab" role="tab" aria-selected="false" data-qs="sdk" type="button" data-i18n="qt_sdk">4. 五语言 SDK (Go / Rust / Android / Python / JS)</button>
+            <button class="cmd-tab active" role="tab" aria-selected="true" data-qs="install" type="button" data-i18n="qt_install">1. 全平台安装渠道</button>
+            <button class="cmd-tab" role="tab" aria-selected="false" data-qs="auth" type="button" data-i18n="qt_auth">2. 登录后上传与下载</button>
+            <button class="cmd-tab" role="tab" aria-selected="false" data-qs="mount" type="button" data-i18n="qt_mount">3. 挂载磁盘 &amp; 托盘常驻</button>
+            <button class="cmd-tab" role="tab" aria-selected="false" data-qs="fetch" type="button" data-i18n="qt_fetch">4. 离线清单直连解密</button>
+            <button class="cmd-tab" role="tab" aria-selected="false" data-qs="sdk" type="button" data-i18n="qt_sdk">5. 五语言 SDK (Go / Rust / Android / Python / JS)</button>
           </div>
 
-          <div class="qs-panel active" id="qs-auth">
+          <div class="qs-panel active" id="qs-install">
+            <div class="code-block">
+              <button class="btn btn-sm copy-abs" data-copy-target="code-install" type="button" data-i18n="copy">复制</button>
+              <pre><code id="code-install" data-i18n="code_install"># PyPI / uvx（跨平台零编译，按当前架构仅下载 ~3.5 MB 原生二进制）
+uvx aran-cli --version
+uv tool install aran-cli
+
+# macOS / Linux (Homebrew)
+brew install aran-fs/tap/aran-cli
+
+# Ubuntu 22.04 / 24.04 / 26.04 (Launchpad PPA，支持 amd64 &amp; arm64)
+sudo add-apt-repository ppa:aran-fs/aran-cli
+sudo apt update &amp;&amp; sudo apt install aran-cli
+
+# Fedora / RHEL / Rocky / AlmaLinux (Fedora COPR，支持 x86_64 &amp; aarch64)
+sudo dnf copr enable ivjnus/aran-cli
+sudo dnf install aran-cli
+
+# Node.js / npx（全量离线版 / 4.5 KB 轻量按需版）
+npx aran-cli --version
+npx aran-cli-slim --version</code></pre>
+            </div>
+            <p class="qs-note" data-i18n-html="qs_install_note">所有渠道均同时提供 <code>aran-cli</code> 与 <code>aran-client</code> 命令，完整原生二进制与 <code>.deb</code> / <code>.rpm</code> / 源码包同步发布在 GitHub Releases。</p>
+          </div>
+
+          <div class="qs-panel" id="qs-auth">
             <div class="code-block">
               <button class="btn btn-sm copy-abs" data-copy-target="code-auth" type="button" data-i18n="copy">复制</button>
               <pre><code id="code-auth" data-i18n="code_auth"># 1. 登录云端账号并自动同步仓库与块源配置
@@ -784,14 +811,21 @@ npm install @aran-fs/core</code></pre>
           </div>
           <div class="card">
             <h3>github.com/aran-fs/aran-cli</h3>
-            <p data-i18n="r2_d">全平台桌面与命令行客户端：内置原生磁盘挂载、WebDAV / SMB2 / NFSv3 本地网关、系统托盘与 Web 控制台，支持 npx 零安装启动与单文件独立部署。</p>
+            <p data-i18n="r2_d">全平台桌面与命令行客户端：内置原生磁盘挂载、WebDAV / SMB2 / NFSv3 本地网关、系统托盘与 Web 控制台，覆盖 PyPI (uvx)、Homebrew、Ubuntu PPA、Fedora COPR 与 npm 全渠道分发。</p>
             <div class="repo-meta">
+              <span class="pill">uvx aran-cli</span>
+              <span class="pill">Homebrew</span>
+              <span class="pill">Ubuntu PPA</span>
+              <span class="pill">Fedora COPR</span>
               <span class="pill">npx aran-cli</span>
-              <span class="pill">npx aran-cli-slim</span>
               <span class="pill pill-green">MIT</span>
             </div>
             <div style="display:flex;gap:10px;flex-wrap:wrap">
               <a class="btn btn-sm btn-primary" href="https://github.com/aran-fs/aran-cli" target="_blank" rel="noopener">GitHub Repo</a>
+              <a class="btn btn-sm" href="https://pypi.org/project/aran-cli/" target="_blank" rel="noopener">PyPI (uvx)</a>
+              <a class="btn btn-sm" href="https://github.com/aran-fs/homebrew-tap" target="_blank" rel="noopener">Homebrew Tap</a>
+              <a class="btn btn-sm" href="https://launchpad.net/~aran-fs/+archive/ubuntu/aran-cli" target="_blank" rel="noopener">Ubuntu PPA</a>
+              <a class="btn btn-sm" href="https://copr.fedorainfracloud.org/coprs/ivjnus/aran-cli/" target="_blank" rel="noopener">Fedora COPR</a>
               <a class="btn btn-sm" href="https://www.npmjs.com/package/aran-cli" target="_blank" rel="noopener">npm: aran-cli</a>
               <a class="btn btn-sm" href="https://www.npmjs.com/package/aran-cli-slim" target="_blank" rel="noopener">npm: aran-cli-slim</a>
             </div>
@@ -806,10 +840,13 @@ npm install @aran-fs/core</code></pre>
       <div>© 2026 Aran-FS Contributors · MIT License · <span style="color:#cbd5e1">aran.ivjn.us</span></div>
       <div class="foot-links">
         <a href="https://github.com/aran-fs" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://pypi.org/project/aran-cli/" target="_blank" rel="noopener">PyPI aran-cli</a>
+        <a href="https://github.com/aran-fs/homebrew-tap" target="_blank" rel="noopener">Homebrew</a>
+        <a href="https://launchpad.net/~aran-fs/+archive/ubuntu/aran-cli" target="_blank" rel="noopener">Ubuntu PPA</a>
+        <a href="https://copr.fedorainfracloud.org/coprs/ivjnus/aran-cli/" target="_blank" rel="noopener">Fedora COPR</a>
+        <a href="https://www.npmjs.com/package/aran-cli" target="_blank" rel="noopener">npm aran-cli</a>
         <a href="https://pypi.org/project/aran-core/" target="_blank" rel="noopener">PyPI aran-core</a>
         <a href="https://www.npmjs.com/package/@aran-fs/core" target="_blank" rel="noopener">npm @aran-fs/core</a>
-        <a href="https://www.npmjs.com/package/aran-cli" target="_blank" rel="noopener">npm aran-cli</a>
-        <a href="https://www.npmjs.com/package/aran-cli-slim" target="_blank" rel="noopener">npm aran-cli-slim</a>
         <a href="https://meta.ivjn.us" target="_blank" rel="noopener">MetaServer</a>
       </div>
     </div>
@@ -851,15 +888,18 @@ npm install @aran-fs/core</code></pre>
         f4_t: "Multi-Protocol Local Gateway",
         f4_d: "Serve local WebDAV, SMB2/3 shares, NFSv3, and an intuitive local Web console from a single client — seamlessly compatible with Infuse, Kodi, and Apple TV.",
         f5_t: "Ready Out of the Box",
-        f5_d: "Launch instantly with npx in either self-contained offline or 4.5 KB slim mode, or deploy standalone single-file binaries with zero extra setup.",
+        f5_d: "Install anywhere via PyPI (uvx platform wheels ~3–4 MB), Homebrew Tap, Ubuntu Launchpad PPA, Fedora / EPEL COPR, npm (npx full or 4.5 KB slim), or standalone GitHub Release binaries & .deb/.rpm packages.",
         f6_t: "Direct CLI File Transfers",
         f6_d: "Log in for one-command ls, deduplicated encrypted upload, and cached download — or use fetch offline to decrypt .Aran manifests directly from any block source.",
         qs_title: "Up and Running in 30 Seconds",
-        qs_desc: "Run instantly with Node.js 18+ via npx, or download standalone binaries directly.",
-        qt_auth: "1. Login, Upload & Download",
-        qt_mount: "2. Drive Mount & System Tray",
-        qt_fetch: "3. Direct Manifest Decrypt",
-        qt_sdk: "4. 5-Language SDKs (Go / Rust / Android / Python / JS)",
+        qs_desc: "Install via uvx (PyPI), Homebrew, Ubuntu PPA, Fedora / EPEL COPR, npx (npm), or standalone binaries.",
+        qt_install: "1. Install Everywhere",
+        qt_auth: "2. Login, Upload & Download",
+        qt_mount: "3. Drive Mount & System Tray",
+        qt_fetch: "4. Direct Manifest Decrypt",
+        qt_sdk: "5. 5-Language SDKs (Go / Rust / Android / Python / JS)",
+        code_install: "# PyPI / uvx (zero-compile native platform wheel, ~3.5 MB)\nuvx aran-cli --version\nuv tool install aran-cli\n\n# macOS / Linux (Homebrew)\nbrew install aran-fs/tap/aran-cli\n\n# Ubuntu 22.04 / 24.04 / 26.04 (Launchpad PPA, amd64 & arm64)\nsudo add-apt-repository ppa:aran-fs/aran-cli\nsudo apt update && sudo apt install aran-cli\n\n# Fedora / RHEL / Rocky / AlmaLinux (Fedora COPR, x86_64 & aarch64)\nsudo dnf copr enable ivjnus/aran-cli\nsudo dnf install aran-cli\n\n# Node.js / npx (offline all-in-one or 4.5 KB slim)\nnpx aran-cli --version\nnpx aran-cli-slim --version",
+        qs_install_note: "All distribution channels install both <code>aran-cli</code> and <code>aran-client</code>. Standalone binaries, <code>.deb</code>, <code>.rpm</code>, and vendored source archives are also published on GitHub Releases.",
         code_auth: "# 1. Log in and sync vault & block source config\nnpx aran-cli login --server https://meta.ivjn.us --email you@example.com\n\n# 2. List cloud directories and files\nnpx aran-cli ls /\n\n# 3. Encrypt, deduplicate, and upload a local file\nnpx aran-cli upload ./demo.mp4 /videos/demo.mp4\n\n# 4. Download & decrypt (uses local cache & P2P acceleration)\nnpx aran-cli download /videos/demo.mp4 ./demo-downloaded.mp4\n\n# Export raw .Aran manifest only\nnpx aran-cli download --raw /videos/demo.mp4 ./demo.mp4.Aran",
         code_mount: "# Option 1: Launch system tray + local Web UI and mount from the UI\nnpx aran-cli\n\n# Option 2: Standalone native WinFsp mount on Windows (no 50 MB limit)\nnpx aran-cli mount --driver winfsp --mount X:\n\n# Guided WinFsp driver installer on Windows\nnpx aran-cli winfsp install\n\n# Headless server / NAS: enable WebDAV + SMB2/3 + NFSv3 + P2P\nnpx aran-cli config set --smb true --nfs true --p2p true\nnpx aran-cli ui --no-open --listen 0.0.0.0:18080 --auth admin:strongpass",
         code_fetch: "# Option A: Decrypt using a local .Aran manifest from any block source\nnpx aran-cli fetch --cdn https://your-block-cdn.example.com -o ./demo.mp4 ./demo.mp4.Aran\n\n# Option B: Fetch directly from an aran:// link or remote manifest URL (or 4.5 KB aran-cli-slim)\nnpx aran-cli-slim fetch aran://your-block-cdn.example.com/demo.mp4.Aran -o ./demo.mp4\n\n# With passphrase or post-quantum ML-KEM protection:\nnpx aran-cli fetch --cdn https://your-block-cdn.example.com --kem-private-key-file ./kem.priv -o ./secret.zip ./secret.zip.Aran",
@@ -887,7 +927,7 @@ npm install @aran-fs/core</code></pre>
         repo_title: "Aran-FS Open-Source Ecosystem",
         repo_desc: "All core libraries and clients are MIT licensed — transparent, self-hostable, and ready to integrate.",
         r1_d: "Five-language core libraries (Go / Rust / Android / Python / JS) implementing .Aran AEAD encryption, FIPS 203 ML-KEM key wrap, tiered block caching, and UDP P2P swarming.",
-        r2_d: "Cross-platform desktop & CLI client with native drive mounts, WebDAV / SMB2 / NFSv3 local gateway, system tray, and local Web console."
+        r2_d: "Cross-platform desktop & CLI client with native drive mounts, WebDAV / SMB2 / NFSv3 local gateway, system tray, and local Web console — distributed via PyPI (uvx), Homebrew, Ubuntu PPA, Fedora COPR, and npm."
       }
     };
 
