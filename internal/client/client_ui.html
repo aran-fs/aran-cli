@@ -996,7 +996,7 @@
           </div>
           <div class="field"><label>首包优先预缓块数 (1-64)</label><input id="beHeadBlocks" type="number" min="1" max="64" value="1" /></div>
           <div class="field"><label>后台巡检周期（分钟）</label><input id="beInterval" type="number" min="1" max="1440" value="10" /></div>
-          <div class="field"><label>并发拉块数 (1-16)</label><input id="beConc" type="number" min="1" max="16" value="2" /></div>
+          <div class="field"><label>并发拉块数 (1-16)</label><input id="beConc" type="number" min="1" max="16" value="4" /></div>
         </div>
         <div class="bar" style="margin:10px 0 8px"><i id="beProgressBar" style="width:0%"></i></div>
         <div id="beLiveDetail" class="muted" style="line-height:1.85;margin-bottom:12px">等待状态刷新…</div>
@@ -2171,7 +2171,7 @@ function populateBestEffortForm(cfg){
   document.getElementById('beStrategy').value = cfg.strategy || 'head';
   document.getElementById('beHeadBlocks').value = cfg.head_blocks || 1;
   document.getElementById('beInterval').value = cfg.interval_minutes || 10;
-  document.getElementById('beConc').value = cfg.concurrency || 2;
+  document.getElementById('beConc').value = cfg.concurrency || 4;
 }
 
 function renderBestEffortStatus(be){
@@ -2225,7 +2225,7 @@ async function saveBestEffort(){
       strategy: document.getElementById('beStrategy').value,
       head_blocks: Number(document.getElementById('beHeadBlocks').value || 1),
       interval_minutes: Number(document.getElementById('beInterval').value || 10),
-      concurrency: Number(document.getElementById('beConc').value || 2),
+      concurrency: Number(document.getElementById('beConc').value || 4),
     };
     const res = await api('/_api/cache/best-effort', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
     beDirty = false;
@@ -2240,7 +2240,7 @@ async function triggerBestEffortFill(){
       target_percent: Number(document.getElementById('beTarget').value || 80),
       strategy: document.getElementById('beStrategy').value,
       head_blocks: Number(document.getElementById('beHeadBlocks').value || 1),
-      concurrency: Number(document.getElementById('beConc').value || 2),
+      concurrency: Number(document.getElementById('beConc').value || 4),
     };
     const res = await api('/_api/cache/fill', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
     renderBestEffortStatus(res);

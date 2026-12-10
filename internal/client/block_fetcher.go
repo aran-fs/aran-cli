@@ -1045,21 +1045,46 @@ func (f *CachingBlockFetcher) collabFlushLoop(ctx context.Context, node *Autonom
 			return
 		}
 		pending := node.Staging().ListPending()
+		if len(pending) == 0 {
+			return
+		}
+		workers := defaultAutonomyWorkers
+		if workers > len(pending) {
+			workers = len(pending)
+		}
+		itemCh := make(chan StagedPendingItem, workers*2)
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for item := range itemCh {
+					if ctx.Err() != nil {
+						return
+					}
+					data, ok := node.Staging().Get(item.Hash)
+					if !ok {
+						continue
+					}
+					upCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+					_, err := f.uploadBlockRemote(upCtx, item.Vault, item.Hash, data)
+					cancel()
+					if err == nil {
+						node.Staging().MarkUploaded(item.Hash)
+					}
+				}
+			}()
+		}
+	FlushFeed:
 		for _, item := range pending {
-			if ctx.Err() != nil {
-				return
-			}
-			data, ok := node.Staging().Get(item.Hash)
-			if !ok {
-				continue
-			}
-			upCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-			_, err := f.uploadBlockRemote(upCtx, item.Vault, item.Hash, data)
-			cancel()
-			if err == nil {
-				node.Staging().MarkUploaded(item.Hash)
+			select {
+			case <-ctx.Done():
+				break FlushFeed
+			case itemCh <- item:
 			}
 		}
+		close(itemCh)
+		wg.Wait()
 	}
 
 	ticker := time.NewTicker(15 * time.Second)

@@ -1771,6 +1771,47 @@ func (n *AutonomyPeerNode) hasStaticPeers() bool {
 	return has
 }
 
+const defaultAutonomyWorkers = 4
+
+// replicateToPeersParallel pushes a ciphertext block concurrently to ranked peers until `need`
+// peers confirm receipt or all candidates are exhausted (exact replica count, no over-replication).
+func (n *AutonomyPeerNode) replicateToPeersParallel(ctx context.Context, peers []AutonomyPeerInfo, need int, hash string, ciphertext []byte) (pushed int, err error) {
+	offset := 0
+	for need > 0 && offset < len(peers) {
+		if ctx.Err() != nil {
+			return pushed, ctx.Err()
+		}
+		waveSize := need
+		if waveSize > defaultAutonomyWorkers {
+			waveSize = defaultAutonomyWorkers
+		}
+		if offset+waveSize > len(peers) {
+			waveSize = len(peers) - offset
+		}
+		wave := peers[offset : offset+waveSize]
+		offset += waveSize
+
+		var waveOK atomic.Int32
+		var wg sync.WaitGroup
+		for _, p := range wave {
+			wg.Add(1)
+			go func(peer AutonomyPeerInfo) {
+				defer wg.Done()
+				if pErr := n.pushBlockToPeer(ctx, peer.Endpoint, hash, ciphertext); pErr == nil {
+					waveOK.Add(1)
+					n.replicatedBlocks.Add(1)
+					n.replicatedBytes.Add(int64(len(ciphertext)))
+				}
+			}(p)
+		}
+		wg.Wait()
+		okCount := int(waveOK.Load())
+		pushed += okCount
+		need -= okCount
+	}
+	return pushed, nil
+}
+
 func (n *AutonomyPeerNode) StoreAndReplicate(ctx context.Context, ciphertext []byte) (string, int, error) {
 	if len(ciphertext) > maxAutonomyBlockBytes {
 		return "", 0, fmt.Errorf("autonomy block size %d exceeds maximum peer transfer size %d", len(ciphertext), maxAutonomyBlockBytes)
@@ -1792,19 +1833,10 @@ func (n *AutonomyPeerNode) StoreAndReplicate(ctx context.Context, ciphertext []b
 		}
 
 		need := n.cfg.Replicas - copies
-		for _, p := range peers {
-			if need <= 0 {
-				break
-			}
-			if ctx.Err() != nil {
-				return "", copies, ctx.Err()
-			}
-			if err := n.pushBlockToPeer(ctx, p.Endpoint, hash, ciphertext); err == nil {
-				copies++
-				need--
-				n.replicatedBlocks.Add(1)
-				n.replicatedBytes.Add(int64(len(ciphertext)))
-			}
+		pushed, repErr := n.replicateToPeersParallel(ctx, peers, need, hash, ciphertext)
+		copies += pushed
+		if repErr != nil {
+			return "", copies, repErr
 		}
 	}
 
@@ -1978,6 +2010,12 @@ func (n *AutonomyPeerNode) HealNow(ctx context.Context) (repaired int, remaining
 		}
 		wg.Wait()
 
+		type healJob struct {
+			hash         string
+			need         int
+			missingPeers []AutonomyPeerInfo
+		}
+		var jobs []healJob
 		for _, h := range batch {
 			copies := 1 // local copy
 			var missingPeers []AutonomyPeerInfo
@@ -1991,23 +2029,60 @@ func (n *AutonomyPeerNode) HealNow(ctx context.Context) (repaired int, remaining
 			if copies >= n.cfg.Replicas {
 				continue
 			}
-			data, ok := n.store.Get(h)
-			if !ok {
-				continue
+			jobs = append(jobs, healJob{
+				hash:         h,
+				need:         n.cfg.Replicas - copies,
+				missingPeers: missingPeers,
+			})
+		}
+
+		if len(jobs) > 0 {
+			workers := defaultAutonomyWorkers
+			if workers > len(jobs) {
+				workers = len(jobs)
 			}
-			for _, p := range missingPeers {
-				if copies >= n.cfg.Replicas {
-					break
-				}
-				if err := n.pushBlockToPeer(ctx, p.Endpoint, h, data); err == nil {
-					copies++
-					repaired++
-					n.replicatedBlocks.Add(1)
-					n.replicatedBytes.Add(int64(len(data)))
+			jobCh := make(chan healJob, workers*2)
+			var repAtomic atomic.Int64
+			var underMu sync.Mutex
+			var healWg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				healWg.Add(1)
+				go func() {
+					defer healWg.Done()
+					for job := range jobCh {
+						if ctx.Err() != nil {
+							return
+						}
+						data, ok := n.store.Get(job.hash)
+						if !ok {
+							continue
+						}
+						pushed, _ := n.replicateToPeersParallel(ctx, job.missingPeers, job.need, job.hash, data)
+						repAtomic.Add(int64(pushed))
+						if pushed < job.need {
+							underMu.Lock()
+							stillUnder[job.hash] = struct{}{}
+							underMu.Unlock()
+						}
+					}
+				}()
+			}
+		HealFeed:
+			for _, job := range jobs {
+				select {
+				case <-ctx.Done():
+					break HealFeed
+				case jobCh <- job:
 				}
 			}
-			if copies < n.cfg.Replicas {
-				stillUnder[h] = struct{}{}
+			close(jobCh)
+			healWg.Wait()
+			repaired += int(repAtomic.Load())
+			if ctx.Err() != nil {
+				n.mu.RLock()
+				curUnder := len(n.underReplicated)
+				n.mu.RUnlock()
+				return repaired, curUnder, ctx.Err()
 			}
 		}
 	}

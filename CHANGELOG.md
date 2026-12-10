@@ -2,6 +2,15 @@
 
 All notable changes to `aran-cli` are documented in this file.
 
+## [0.7.1] - 2026-12-10
+
+### Changed & Improved
+- **Default 4-thread concurrency across all block transfer & verification pipelines**:
+  - `fetch` & `download`: True multi-threaded parallel block downloader (`downloadManifestParallel`, default `4` workers via `--concurrency` / `-j`, deduplicated per unique hash, direct `WriteAt` with live MB/s throughput, backwards-compatible with `--prefetch`).
+  - `upload`, `warm`, `cache fill` / best-effort cache, and unconfigured streaming prefetch default to `4` threads.
+  - Regional Autonomy multi-replica writes (`StoreAndReplicate`), `HealNow` anti-entropy healing, and collaborative async cloud flush (`collabFlushLoop`) run concurrently with `4` workers.
+  - `compact` tail reads, `unpack` block streaming, and offline `verify` SHA-1 checks run concurrently with `4` workers.
+
 ## [0.7.0] - 2026-12-10
 
 ### Added

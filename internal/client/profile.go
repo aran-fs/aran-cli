@@ -73,7 +73,7 @@ type BestEffortCacheConfig struct {
 	Strategy        string  `json:"strategy"`                   // head | usage | random (default head)
 	HeadBlocks      int     `json:"head_blocks,omitempty"`      // blocks per file prioritized in head mode (default 1)
 	IntervalMinutes int     `json:"interval_minutes,omitempty"` // background scan interval in minutes (default 10)
-	Concurrency     int     `json:"concurrency,omitempty"`      // worker concurrency (default 2, max 8)
+	Concurrency     int     `json:"concurrency,omitempty"`      // worker concurrency (default 4, max 16)
 }
 
 // DefaultBestEffortCacheConfig returns defaults (80% target, head-first strategy).
@@ -84,7 +84,7 @@ func DefaultBestEffortCacheConfig() BestEffortCacheConfig {
 		Strategy:        BestEffortStrategyHead,
 		HeadBlocks:      1,
 		IntervalMinutes: 10,
-		Concurrency:     2,
+		Concurrency:     4,
 	}
 }
 
@@ -125,10 +125,10 @@ func (c *BestEffortCacheConfig) Normalize() {
 		c.IntervalMinutes = 1440
 	}
 	if c.Concurrency <= 0 {
-		c.Concurrency = 2
+		c.Concurrency = 4
 	}
-	if c.Concurrency > 8 {
-		c.Concurrency = 8
+	if c.Concurrency > 16 {
+		c.Concurrency = 16
 	}
 }
 

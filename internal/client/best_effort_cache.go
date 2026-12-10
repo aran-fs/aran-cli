@@ -679,10 +679,10 @@ func (m *BestEffortCacheManager) executeRun(ctx context.Context, cfg BestEffortC
 	// fetches so fill cancellation cannot interrupt active WebDAV/SMB/NFS foreground reads.
 	workers := cfg.Concurrency
 	if workers <= 0 {
-		workers = 2
+		workers = 4
 	}
-	if workers > 8 {
-		workers = 8
+	if workers > 16 {
+		workers = 16
 	}
 
 	fillCtx, fillCancel := context.WithCancel(ctx)

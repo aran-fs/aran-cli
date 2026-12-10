@@ -11,7 +11,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aran-fs/aran-core/aran"
@@ -392,24 +394,48 @@ func VerifyLocalManifest(manifestPath, poolDir string) (*VerifyResult, error) {
 		UniqueBlocks: len(unique),
 	}
 
-	for _, h := range unique {
-		norm := strings.ToUpper(strings.TrimSpace(h))
-		blkPath := filepath.Join(pool, norm)
-		data, rErr := os.ReadFile(blkPath)
-		if errors.Is(rErr, os.ErrNotExist) {
-			res.MissingBlocks = append(res.MissingBlocks, norm)
-			continue
+	if len(unique) > 0 {
+		workers := DefaultDownloadConcurrency
+		if workers > len(unique) {
+			workers = len(unique)
 		}
-		if rErr != nil {
-			res.CorruptBlocks = append(res.CorruptBlocks, norm)
-			continue
+		hashCh := make(chan string, workers*2)
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for h := range hashCh {
+					norm := strings.ToUpper(strings.TrimSpace(h))
+					blkPath := filepath.Join(pool, norm)
+					data, rErr := os.ReadFile(blkPath)
+					if errors.Is(rErr, os.ErrNotExist) {
+						mu.Lock()
+						res.MissingBlocks = append(res.MissingBlocks, norm)
+						mu.Unlock()
+						continue
+					}
+					if rErr != nil || !strings.EqualFold(aran.BlockHash(data), norm) {
+						mu.Lock()
+						res.CorruptBlocks = append(res.CorruptBlocks, norm)
+						mu.Unlock()
+						continue
+					}
+					mu.Lock()
+					res.VerifiedBlocks++
+					mu.Unlock()
+				}
+			}()
 		}
-		if !strings.EqualFold(aran.BlockHash(data), norm) {
-			res.CorruptBlocks = append(res.CorruptBlocks, norm)
-			continue
+		for _, h := range unique {
+			hashCh <- h
 		}
-		res.VerifiedBlocks++
+		close(hashCh)
+		wg.Wait()
 	}
+	sort.Strings(res.MissingBlocks)
+	sort.Strings(res.CorruptBlocks)
 	res.OK = len(res.MissingBlocks) == 0 && len(res.CorruptBlocks) == 0
 	return res, nil
 }

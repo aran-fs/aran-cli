@@ -1,3 +1,11 @@
+aran-cli (0.7.1-1) unstable; urgency=medium
+
+  * Default 4-thread parallel block downloading (fetch/download), upload,
+    warm, best-effort cache, autonomy replication/heal, collab flush,
+    compact/unpack, and offline verify.
+
+ -- Aran Maintainers <maintainers@aran.ivjn.us>  Thu, 10 Dec 2026 09:00:00 +0000
+
 aran-cli (0.7.0-1) unstable; urgency=medium
 
   * Add best-effort cache (head/usage/random), regional block autonomy (mTLS,

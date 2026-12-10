@@ -28,7 +28,7 @@ import (
 	"github.com/aran-fs/aran-cli/internal/client"
 )
 
-var version = "0.7.0"
+var version = "0.7.1"
 
 func main() {
 	// Launching with no arguments (e.g. double-clicking aran-client-gui.exe) starts resident system tray mode.
@@ -129,12 +129,12 @@ func printUsage() {
   aran-client mount   [--mount Z:|~/Aran|~/aran] [--driver auto|winfsp|webclient|native|rclone|davfs2|gio] [--raw] [--print-only]
   aran-client unmount [--mount ...]
   aran-client winfsp  status | install [--yes]
-  aran-client cache   stats | clear | policy [--enabled true|false] [--target 80] [--strategy head|usage|random] [--head-blocks 1] [--interval 10] [--concurrency 2] | fill [--target 80] [--strategy head|usage|random] [--vault ...]
+  aran-client cache   stats | clear | policy [--enabled true|false] [--target 80] [--strategy head|usage|random] [--head-blocks 1] [--interval 10] [--concurrency 4] | fill [--target 80] [--strategy head|usage|random] [--vault ...]
   aran-client autonomy status | set [--enabled true|false] [--accel true|false] [--collab true|false] [--async-upload true|false] [--mode account|region_id] [--region-id <id>] [--generate-id] [--secret <key>] [--replicas 2|3] [--strict true|false] [--listen 0.0.0.0:19451] [--beacon-port 19450] [--peers ip:port,...] [--fallback true|false] | gen-id | heal
-  aran-client fetch   <url|aran://|file.Aran> [--cdn https://cdn.ivjn.cn/meta] [-o <output>] [--key ...] [--password ...|--password-file ...] [--kem-private-key ...|--kem-private-key-file ...] [--raw]
+  aran-client fetch   <url|aran://|file.Aran> [--cdn https://cdn.ivjn.cn/meta] [-o <output>] [-j 4] [--key ...] [--password ...|--password-file ...] [--kem-private-key ...|--kem-private-key-file ...] [--raw]
   aran-client ls      [remote-path] [--vault ...] [--json]
-  aran-client upload  <local-file-or-dir> [remote-path] [--vault ...] [--method AES|AES-GCM|AES-GCM-DET|SM4|NONE] [--block-size 1MB] [--pack] [--strategy hybrid|ffd|stream] [--recursive=true] [--key ...] [--password ...|--password-file ...] [--kem-public-key ...|--kem-public-key-file ...] [--kem ml-kem-768|ml-kem-1024] [--raw] [--json]
-  aran-client download <remote-path> [local-file] [--vault ...] [--key ...] [--password ...|--password-file ...] [--kem-private-key ...|--kem-private-key-file ...] [--raw]
+  aran-client upload  <local-file-or-dir> [remote-path] [--vault ...] [-j 4] [--method AES|AES-GCM|AES-GCM-DET|SM4|NONE] [--block-size 1MB] [--pack] [--strategy hybrid|ffd|stream] [--recursive=true] [--key ...] [--password ...|--password-file ...] [--kem-public-key ...|--kem-public-key-file ...] [--kem ml-kem-768|ml-kem-1024] [--raw] [--json]
+  aran-client download <remote-path> [local-file] [--vault ...] [-j 4] [--key ...] [--password ...|--password-file ...] [--kem-private-key ...|--kem-private-key-file ...] [--raw]
   aran-client warm    <remote-path|local-file-or-dir|url|aran://> [--vault ...] [--recursive=true] [--mode local|cdn|both] [--concurrency 4] [--cdn ...] [--cache-disk 4GB|80%%] [--json]
   aran-client keygen  [--kem ml-kem-768|ml-kem-1024] [--out-pub <pub.b64>] [--out-priv <priv.b64>] [--json]
   aran-client encrypt <local-file> [-o <out.Aran>] [--pool <meta-dir>] [--method AES-GCM-DET|AES-GCM|AES|SM4|NONE] [--block-size 4MB] [--key ...|--embed-key] [--password ...|--password-file ...] [--kem-public-key ...|--kem-public-key-file ...] [--kem ml-kem-768|ml-kem-1024]
@@ -1693,7 +1693,9 @@ func cmdFetch(args []string) error {
 	kemPriv := fs.String("kem-private-key", "", "可选 ML-KEM 私钥种子 Base64（也可设 ARAN_KEM_PRIVATE_KEY）")
 	kemPrivFile := fs.String("kem-private-key-file", "", "从文件读取 ML-KEM 私钥种子 Base64")
 	raw := fs.Bool("raw", false, "仅下载原始 .Aran 清单，不解密")
-	prefetch := fs.Int("prefetch", 4, "顺序预读块数量")
+	concurrency := fs.Int("concurrency", 0, "多线程并发下载块数 (1-32，默认 4)")
+	concShort := fs.Int("j", 0, "多线程并发下载块数（同 --concurrency）")
+	prefetch := fs.Int("prefetch", 0, "预读块数（兼容参数）")
 	cacheDir := fs.String("cache-dir", "", "本地块缓存目录（传 - 禁用磁盘缓存）")
 	quiet := fs.Bool("quiet", false, "静默输出进度")
 	if err := parseInterspersedFlags(fs, args); err != nil {
@@ -1731,6 +1733,10 @@ func cmdFetch(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	workers := *concurrency
+	if *concShort > 0 {
+		workers = *concShort
+	}
 	res, err := client.FetchFromCDN(ctx, client.FetchOptions{
 		Source:        src,
 		OutputPath:    targetOut,
@@ -1742,6 +1748,7 @@ func cmdFetch(args []string) error {
 		Password:      resolvedPass,
 		KEMPrivateKey: resolvedKEMPriv,
 		Raw:           *raw,
+		Concurrency:   workers,
 		Prefetch:      *prefetch,
 		CacheDir:      *cacheDir,
 		Progress:      prog,
@@ -1810,7 +1817,8 @@ func cmdUpload(args []string) error {
 	pack := fs.Bool("pack", false, "打包合并目录内的零碎小文件与文件尾部至共享 4MB 块")
 	strategy := fs.String("strategy", "hybrid", "零碎打包策略 (hybrid|ffd|stream)")
 	recursive := fs.Bool("recursive", true, "配合 --pack 使用，是否递归扫描子目录")
-	concurrency := fs.Int("concurrency", 0, "并发加密块数（配合 --pack 使用，默认 CPU 核数）")
+	concurrency := fs.Int("concurrency", client.DefaultDownloadConcurrency, "并发加密上传块数 (1-16，默认 4)")
+	concShort := fs.Int("j", 0, "并发加密上传块数（同 --concurrency）")
 	asJSON := fs.Bool("json", false, "以 JSON 格式输出结果（配合 --pack 使用）")
 	quiet := fs.Bool("quiet", false, "静默输出进度")
 	if err := parseInterspersedFlags(fs, args); err != nil {
@@ -1862,6 +1870,10 @@ func cmdUpload(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	upWorkers := *concurrency
+	if *concShort > 0 {
+		upWorkers = *concShort
+	}
 	if *pack {
 		var prog io.Writer
 		if !*quiet && !*asJSON {
@@ -1875,7 +1887,7 @@ func cmdUpload(args []string) error {
 			Method:       *method,
 			BlockSize:    blockSize,
 			Strategy:     *strategy,
-			Concurrency:  *concurrency,
+			Concurrency:  upWorkers,
 			Key:          resolvedKey,
 			Password:     resolvedPass,
 			KEMPublicKey: resolvedKEMPub,
@@ -1904,6 +1916,7 @@ func cmdUpload(args []string) error {
 		Password:     resolvedPass,
 		KEMPublicKey: resolvedKEMPub,
 		KEM:          *kemAlg,
+		Concurrency:  upWorkers,
 		Raw:          *raw,
 	})
 	if err != nil {
@@ -1925,7 +1938,9 @@ func cmdDownload(args []string) error {
 	kemPriv := fs.String("kem-private-key", "", "可选 ML-KEM 私钥种子 Base64（也可设 ARAN_KEM_PRIVATE_KEY）")
 	kemPrivFile := fs.String("kem-private-key-file", "", "从文件读取 ML-KEM 私钥种子 Base64")
 	raw := fs.Bool("raw", false, "仅下载原始 .Aran 清单，不解密")
-	prefetch := fs.Int("prefetch", 4, "顺序预读块数量")
+	concurrency := fs.Int("concurrency", 0, "多线程并发下载块数 (1-32，默认 4)")
+	concShort := fs.Int("j", 0, "多线程并发下载块数（同 --concurrency）")
+	prefetch := fs.Int("prefetch", 0, "预读块数（兼容参数）")
 	quiet := fs.Bool("quiet", false, "静默输出进度")
 	if err := parseInterspersedFlags(fs, args); err != nil {
 		return err
@@ -1964,6 +1979,10 @@ func cmdDownload(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	dlWorkers := *concurrency
+	if *concShort > 0 {
+		dlWorkers = *concShort
+	}
 	res, err := client.DownloadFile(ctx, prof, client.DownloadOptions{
 		Vault:         *vault,
 		RemotePath:    remotePath,
@@ -1972,6 +1991,7 @@ func cmdDownload(args []string) error {
 		Password:      resolvedPass,
 		KEMPrivateKey: resolvedKEMPriv,
 		Raw:           *raw,
+		Concurrency:   dlWorkers,
 		Prefetch:      *prefetch,
 		Progress:      prog,
 	})
@@ -2255,7 +2275,7 @@ func cmdWarm(args []string) error {
 	vault := fs.String("vault", "", "仓库名（默认配置仓库）")
 	recursive := fs.Bool("recursive", true, "目录是否递归包含子目录")
 	mode := fs.String("mode", client.WarmModeLocal, "预热模式 (local=本地缓存 | cdn=仅边缘HEAD | both=两者)")
-	concurrency := fs.Int("concurrency", 4, "并发预热块工作协程数 (1-16)")
+	concurrency := fs.Int("concurrency", 4, "并发预热块工作协程数 (1-16，默认 4)")
 	cdn := fs.String("cdn", "", "可选 CDN 基址（离线/URL 模式自动推导 /meta 或默认 "+client.DefaultCDNEndpoint+"）")
 	blockServer := fs.String("blockserver", "", "可选 BlockServer 地址")
 	publicMeta := fs.Bool("public-meta", false, "BlockServer 使用公开 /meta/<hash> 路径")

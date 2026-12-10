@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/aran-fs/aran-core/aran"
@@ -1274,31 +1275,83 @@ func runCompactionPipeline(ctx context.Context, p compactionParams) (*CompactRes
 			continue
 		}
 
-		// Live mode: fetch ONLY the tail bytes [tailStart : m.Size] for non-zero items.
-		var frags []aran.PackFragment
-		var readableNonZero []*scannedManifestItem
-		for _, it := range nonZeroItems {
+		// Live mode: fetch ONLY the tail bytes [tailStart : m.Size] for non-zero items concurrently (default 4 workers).
+		readWorkers := p.Concurrency
+		if readWorkers <= 0 {
+			readWorkers = DefaultDownloadConcurrency
+		}
+		if readWorkers > 16 {
+			readWorkers = 16
+		}
+		if readWorkers > len(nonZeroItems) && len(nonZeroItems) > 0 {
+			readWorkers = len(nonZeroItems)
+		}
+
+		type tailReadRes struct {
+			data []byte
+			err  error
+		}
+		tailResults := make([]tailReadRes, len(nonZeroItems))
+		if len(nonZeroItems) > 0 {
+			idxCh := make(chan int, readWorkers*2)
+			var rWg sync.WaitGroup
+			for w := 0; w < readWorkers; w++ {
+				rWg.Add(1)
+				go func() {
+					defer rWg.Done()
+					for idx := range idxCh {
+						if ctx.Err() != nil {
+							return
+						}
+						it := nonZeroItems[idx]
+						r := aran.NewReader(ctx, it.manifest, it.effKey, p.Fetcher, DefaultDownloadConcurrency)
+						tailBuf := make([]byte, it.tailLen)
+						_, rErr := io.ReadFull(io.NewSectionReader(r, it.tailStart, int64(it.tailLen)), tailBuf)
+						_ = r.Close()
+						if rErr != nil {
+							tailResults[idx] = tailReadRes{err: rErr}
+						} else {
+							tailResults[idx] = tailReadRes{data: tailBuf}
+						}
+					}
+				}()
+			}
+		TailFeed:
+			for i := range nonZeroItems {
+				select {
+				case <-ctx.Done():
+					break TailFeed
+				case idxCh <- i:
+				}
+			}
+			close(idxCh)
+			rWg.Wait()
 			if err := ctx.Err(); err != nil {
 				return nil, nil, err
 			}
-			r := aran.NewReader(ctx, it.manifest, it.effKey, p.Fetcher, 1)
-			tailBuf := make([]byte, it.tailLen)
-			_, rErr := io.ReadFull(io.NewSectionReader(r, it.tailStart, int64(it.tailLen)), tailBuf)
-			_ = r.Close()
-			if rErr != nil {
+		}
+
+		var frags []aran.PackFragment
+		var readableNonZero []*scannedManifestItem
+		for i, it := range nonZeroItems {
+			if tailResults[i].err != nil {
 				filesFailed++
-				appendBoundedErr(&errs, fmt.Sprintf("read tail %s: %v", it.id, rErr))
+				appendBoundedErr(&errs, fmt.Sprintf("read tail %s: %v", it.id, tailResults[i].err))
 				continue
 			}
-			frags = append(frags, aran.PackFragment{ID: it.id, Data: tailBuf})
+			frags = append(frags, aran.PackFragment{ID: it.id, Data: tailResults[i].data})
 			readableNonZero = append(readableNonZero, it)
 		}
 
+		conc := p.Concurrency
+		if conc <= 0 {
+			conc = DefaultDownloadConcurrency
+		}
 		encOpts := aran.EncryptOptions{
 			Method:      sample.Method,
 			BlockSize:   sample.BlockSize,
 			Key:         grp[0].effKey,
-			Concurrency: p.Concurrency,
+			Concurrency: conc,
 		}
 
 		var packRes *aran.PackBlocksResult
@@ -1619,7 +1672,8 @@ func UnpackManifest(ctx context.Context, prof *Profile, opts UnpackOptions) (*Un
 		encOpts.EmbedPlainKey = true
 	}
 
-	r := aran.NewReader(ctx, srcManifest, effSrcKey, readerFetcher, 2)
+	encOpts.Concurrency = DefaultDownloadConcurrency
+	r := aran.NewReader(ctx, srcManifest, effSrcKey, readerFetcher, DefaultDownloadConcurrency)
 	defer r.Close()
 
 	// Preserve existing Key/KeyWrap only if caller did not ask to change key/protection;

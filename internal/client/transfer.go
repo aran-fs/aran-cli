@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aran-fs/aran-core/aran"
@@ -21,6 +23,7 @@ import (
 const (
 	DefaultCDNEndpoint         = "https://cdn.ivjn.cn/meta"
 	DefaultCDNFallbackEndpoint = "https://cdn.ivjn.us/meta"
+	DefaultDownloadConcurrency = 4
 )
 
 var (
@@ -178,7 +181,8 @@ type FetchOptions struct {
 	Password      string // optional key_wrap password
 	KEMPrivateKey string // optional ML-KEM decapsulation seed (Base64)
 	Raw           bool   // save raw .Aran manifest without decrypting
-	Prefetch      int    // sequential block prefetch count (default 4)
+	Concurrency   int    // parallel block download workers (default 4, 1-32)
+	Prefetch      int    // legacy alias / minimum concurrency hint
 	CacheDir      string // optional local disk cache dir ("" = user cache dir, "-" = disable disk cache)
 	Progress      io.Writer
 	HTTPClient    *http.Client // optional HTTP client override (used in tests)
@@ -361,14 +365,8 @@ func FetchFromCDN(ctx context.Context, opts FetchOptions) (*FetchResult, error) 
 	}
 	defer fetcher.Close()
 
-	prefetch := opts.Prefetch
-	if prefetch <= 0 {
-		prefetch = 4
-	}
-	reader := aran.NewReader(ctx, manifest, resolvedKey, fetcher, prefetch)
-	defer reader.Close()
-
-	written, err := writeStreamWithProgress(outPath, reader, manifest.Size, opts.Progress)
+	workers := resolveDownloadWorkers(opts.Concurrency, opts.Prefetch)
+	written, err := downloadManifestParallel(ctx, outPath, manifest, resolvedKey, fetcher, workers, opts.Progress)
 	if err != nil {
 		return nil, err
 	}
@@ -392,6 +390,7 @@ type UploadOptions struct {
 	Password     string // optional key_wrap password
 	KEMPublicKey string // optional ML-KEM encapsulation key (Base64)
 	KEM          string // optional ML-KEM algorithm (ml-kem-768 | ml-kem-1024)
+	Concurrency  int    // concurrent block upload workers (default 4, 1-16)
 	Raw          bool   // upload local file directly as a .Aran manifest without re-encrypting
 }
 
@@ -414,6 +413,7 @@ type DownloadOptions struct {
 	Password      string
 	KEMPrivateKey string
 	Raw           bool
+	Concurrency   int
 	Prefetch      int
 	Progress      io.Writer
 }
@@ -654,6 +654,11 @@ func UploadFile(ctx context.Context, prof *Profile, opts UploadOptions) (*Upload
 	if err != nil {
 		return nil, err
 	}
+	if opts.Concurrency > 0 {
+		encOpts.Concurrency = opts.Concurrency
+	} else {
+		encOpts.Concurrency = DefaultDownloadConcurrency
+	}
 
 	fetcher := buildProfileFetcher(api, prof, bundle, vault)
 	defer fetcher.Close()
@@ -767,14 +772,8 @@ func DownloadFile(ctx context.Context, prof *Profile, opts DownloadOptions) (*Fe
 	fetcher := buildProfileFetcher(api, prof, bundle, vault)
 	defer fetcher.Close()
 
-	prefetch := opts.Prefetch
-	if prefetch <= 0 {
-		prefetch = 4
-	}
-	reader := aran.NewReader(ctx, manifest, resolvedKey, fetcher, prefetch)
-	defer reader.Close()
-
-	written, err := writeStreamWithProgress(outPath, reader, manifest.Size, opts.Progress)
+	workers := resolveDownloadWorkers(opts.Concurrency, opts.Prefetch)
+	written, err := downloadManifestParallel(ctx, outPath, manifest, resolvedKey, fetcher, workers, opts.Progress)
 	if err != nil {
 		return nil, err
 	}
@@ -787,42 +786,264 @@ func DownloadFile(ctx context.Context, prof *Profile, opts DownloadOptions) (*Fe
 	}, nil
 }
 
-func writeStreamWithProgress(outPath string, src io.Reader, total int64, progress io.Writer) (int64, error) {
-	var written int64
-	err := writeFileAtomic(outPath, func(w io.Writer) (int64, error) {
-		buf := make([]byte, 256*1024)
-		lastPrint := time.Now()
-		for {
-			n, rErr := src.Read(buf)
-			if n > 0 {
-				wn, wErr := w.Write(buf[:n])
-				written += int64(wn)
-				if wErr != nil {
-					return written, wErr
-				}
-				if progress != nil && time.Since(lastPrint) >= 400*time.Millisecond {
-					if total > 0 {
-						pct := float64(written) * 100 / float64(total)
-						fmt.Fprintf(progress, "\r下载进度: %.1f%% (%.2f / %.2f MB)", pct, float64(written)/(1024*1024), float64(total)/(1024*1024))
-					} else {
-						fmt.Fprintf(progress, "\r已下载: %.2f MB", float64(written)/(1024*1024))
+func resolveDownloadWorkers(concurrency, prefetch int) int {
+	w := concurrency
+	if w <= 0 {
+		if prefetch > 0 {
+			w = prefetch
+		} else {
+			w = DefaultDownloadConcurrency
+		}
+	}
+	if w < 1 {
+		w = 1
+	}
+	if w > 32 {
+		w = 32
+	}
+	return w
+}
+
+// downloadManifestParallel fetches and decrypts unique manifest blocks concurrently across `workers` goroutines
+// and writes each extent directly to its target file offset (zero head-of-line blocking, deduplicated per hash).
+func downloadManifestParallel(
+	ctx context.Context,
+	outPath string,
+	manifest *aran.Manifest,
+	resolvedKey []byte,
+	fetcher aran.BlockFetcher,
+	workers int,
+	progress io.Writer,
+) (int64, error) {
+	if len(resolvedKey) == 0 {
+		resolvedKey = aran.DefaultKey
+	}
+	if workers <= 0 {
+		workers = DefaultDownloadConcurrency
+	}
+
+	dir := filepath.Dir(outPath)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return 0, fmt.Errorf("mkdir %s: %w", dir, err)
+		}
+	}
+	tmp, err := os.CreateTemp(dir, ".aran-dl-*.part")
+	if err != nil {
+		return 0, fmt.Errorf("create temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	success := false
+	defer func() {
+		if !success {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if manifest.Size > 0 {
+		if err := tmp.Truncate(manifest.Size); err != nil {
+			return 0, fmt.Errorf("pre-allocate output (%d bytes): %w", manifest.Size, err)
+		}
+	}
+
+	type extentWrite struct {
+		blockIdx int
+		fileOff  int64
+		entryOff int64
+		dataSize int64
+	}
+	type blockJob struct {
+		hash    string
+		extents []extentWrite
+	}
+
+	jobIndex := make(map[string]int, len(manifest.BlockList))
+	jobs := make([]blockJob, 0, len(manifest.BlockList))
+	var cursor int64
+	for i, entry := range manifest.BlockList {
+		if cursor >= manifest.Size {
+			break
+		}
+		h := strings.ToUpper(strings.TrimSpace(entry.Hash))
+		if err := aran.ValidateHash(h); err != nil {
+			return 0, fmt.Errorf("block %d: %w", i, err)
+		}
+		dLen := int64(entry.DataSize)
+		if dLen <= 0 {
+			dLen = int64(manifest.BlockSize)
+		}
+		if cursor+dLen > manifest.Size {
+			dLen = manifest.Size - cursor
+		}
+		ext := extentWrite{
+			blockIdx: i,
+			fileOff:  cursor,
+			entryOff: int64(entry.Offset),
+			dataSize: dLen,
+		}
+		cursor += dLen
+		if idx, exists := jobIndex[h]; exists {
+			jobs[idx].extents = append(jobs[idx].extents, ext)
+		} else {
+			jobIndex[h] = len(jobs)
+			jobs = append(jobs, blockJob{hash: h, extents: []extentWrite{ext}})
+		}
+	}
+
+	if len(jobs) == 0 || manifest.Size == 0 {
+		if err := tmp.Close(); err != nil {
+			return 0, err
+		}
+		if err := os.Rename(tmpName, outPath); err != nil {
+			_ = os.Remove(outPath)
+			if err2 := os.Rename(tmpName, outPath); err2 != nil {
+				return 0, fmt.Errorf("save output %s: %w", outPath, err2)
+			}
+		}
+		success = true
+		return 0, nil
+	}
+
+	if workers > len(jobs) {
+		workers = len(jobs)
+	}
+
+	dlCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobCh := make(chan blockJob, workers*2)
+	var writtenBytes atomic.Int64
+	var firstErr error
+	var errOnce sync.Once
+	setErr := func(e error) {
+		errOnce.Do(func() {
+			firstErr = e
+			cancel()
+		})
+	}
+
+	startTime := time.Now()
+	var progDone chan struct{}
+	if progress != nil {
+		progDone = make(chan struct{})
+		go func() {
+			defer close(progDone)
+			ticker := time.NewTicker(350 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-dlCtx.Done():
+					return
+				case <-ticker.C:
+					w := writtenBytes.Load()
+					elapsed := time.Since(startTime).Seconds()
+					speedMB := 0.0
+					if elapsed > 0.05 {
+						speedMB = float64(w) / (1024 * 1024) / elapsed
 					}
-					lastPrint = time.Now()
+					if manifest.Size > 0 {
+						pct := float64(w) * 100 / float64(manifest.Size)
+						fmt.Fprintf(progress, "\r下载进度: %.1f%% (%.2f / %.2f MB | %.2f MB/s | %d 线程)   ",
+							pct, float64(w)/(1024*1024), float64(manifest.Size)/(1024*1024), speedMB, workers)
+					} else {
+						fmt.Fprintf(progress, "\r已下载: %.2f MB (%.2f MB/s | %d 线程)   ",
+							float64(w)/(1024*1024), speedMB, workers)
+					}
 				}
 			}
-			if rErr == io.EOF {
-				break
+		}()
+	}
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobCh {
+				if dlCtx.Err() != nil {
+					return
+				}
+				ciphertext, err := fetcher.FetchBlock(dlCtx, job.hash)
+				if err != nil {
+					setErr(fmt.Errorf("block %d (%s): %w", job.extents[0].blockIdx, job.hash, err))
+					return
+				}
+				if aran.BlockHash(ciphertext) != job.hash {
+					setErr(fmt.Errorf("block %d (%s): %w", job.extents[0].blockIdx, job.hash, aran.ErrBlockIntegrity))
+					return
+				}
+				plain, err := aran.DecryptBlockWithBlockSize(ciphertext, manifest.Method, resolvedKey, manifest.BlockSize, 0)
+				if err != nil {
+					setErr(fmt.Errorf("block %d (%s): decrypt: %w", job.extents[0].blockIdx, job.hash, err))
+					return
+				}
+				for _, ext := range job.extents {
+					if ext.entryOff < 0 || ext.dataSize < 0 || ext.entryOff+ext.dataSize > int64(len(plain)) {
+						setErr(fmt.Errorf("block %d (%s): decrypted frame length %d smaller than extent %d@%d",
+							ext.blockIdx, job.hash, len(plain), ext.dataSize, ext.entryOff))
+						return
+					}
+					if ext.dataSize == 0 {
+						continue
+					}
+					slice := plain[ext.entryOff : ext.entryOff+ext.dataSize]
+					if _, err := tmp.WriteAt(slice, ext.fileOff); err != nil {
+						setErr(fmt.Errorf("write block %d at offset %d: %w", ext.blockIdx, ext.fileOff, err))
+						return
+					}
+					writtenBytes.Add(ext.dataSize)
+				}
 			}
-			if rErr != nil {
-				return written, rErr
-			}
+		}()
+	}
+
+FeedLoop:
+	for _, job := range jobs {
+		select {
+		case <-dlCtx.Done():
+			break FeedLoop
+		case jobCh <- job:
 		}
-		if progress != nil && written > 0 {
-			fmt.Fprintf(progress, "\r下载完成: %.2f MB                    \n", float64(written)/(1024*1024))
+	}
+	close(jobCh)
+	wg.Wait()
+	cancel()
+	if progDone != nil {
+		<-progDone
+	}
+
+	if firstErr != nil {
+		return writtenBytes.Load(), firstErr
+	}
+	if ctx.Err() != nil {
+		return writtenBytes.Load(), ctx.Err()
+	}
+
+	finalWritten := writtenBytes.Load()
+	if finalWritten != manifest.Size {
+		return finalWritten, fmt.Errorf("downloaded size mismatch: got %d bytes, expected %d", finalWritten, manifest.Size)
+	}
+	if err := tmp.Close(); err != nil {
+		return finalWritten, err
+	}
+	if err := os.Rename(tmpName, outPath); err != nil {
+		_ = os.Remove(outPath)
+		if err2 := os.Rename(tmpName, outPath); err2 != nil {
+			return finalWritten, fmt.Errorf("save output %s: %w", outPath, err2)
 		}
-		return written, nil
-	})
-	return written, err
+	}
+	success = true
+	if progress != nil && finalWritten > 0 {
+		elapsed := time.Since(startTime).Seconds()
+		speedMB := 0.0
+		if elapsed > 0.01 {
+			speedMB = float64(finalWritten) / (1024 * 1024) / elapsed
+		}
+		fmt.Fprintf(progress, "\r下载完成: %.2f MB (平均 %.2f MB/s | %d 线程)                    \n",
+			float64(finalWritten)/(1024*1024), speedMB, workers)
+	}
+	return finalWritten, nil
 }
 
 func writeFileAtomic(outPath string, writeFn func(w io.Writer) (int64, error)) error {

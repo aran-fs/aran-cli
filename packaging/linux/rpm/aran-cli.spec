@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           aran-cli
-Version:        0.7.0
+Version:        0.7.1
 Release:        1%{?dist}
 Summary:        Local cache client for Aran MetaServer (WebDAV, SMB2, NFSv3, P2P)
 
@@ -47,6 +47,9 @@ ln -sf aran-cli %{buildroot}%{_bindir}/aran-client
 %{_bindir}/aran-client
 
 %changelog
+* Thu Dec 10 2026 Aran Maintainers <maintainers@aran.ivjn.us> - 0.7.1-1
+- Default 4-thread parallel concurrency across fetch, download, upload, warm, cache fill, autonomy, compact/unpack, and verify
+
 * Thu Dec 10 2026 Aran Maintainers <maintainers@aran.ivjn.us> - 0.7.0-1
 - Add best-effort cache, regional autonomy (mTLS), domain acceleration & collaboration, single-share SMB2/3 with mDNS, and default cdn.ivjn.cn/meta
 

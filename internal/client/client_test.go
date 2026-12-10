@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1217,6 +1218,88 @@ func TestBuildCDNBlockSources(t *testing.T) {
 	expSrcs := buildCDNBlockSources("https://mirror.example.com", "./demo.mp4.Aran", nil)
 	if len(expSrcs) != 2 || expSrcs[0].Endpoint != "https://mirror.example.com" || expSrcs[1].Endpoint != "https://mirror.example.com/meta" {
 		t.Fatalf("unexpected explicit CDN sources: %+v", expSrcs)
+	}
+}
+
+func TestFetchFromCDNParallelDefault4Threads(t *testing.T) {
+	// Create an 8-block file (with 1 repeated block to verify deduplicated parallel WriteAt).
+	const blockSize = 4096
+	var plain bytes.Buffer
+	var entries []aran.BlockEntry
+	blocks := make(map[string][]byte)
+	var repeatedBlock []byte
+	for i := 0; i < 8; i++ {
+		var blk []byte
+		if i == 1 || i == 5 {
+			if repeatedBlock == nil {
+				repeatedBlock = bytes.Repeat([]byte("R"), blockSize)
+			}
+			blk = repeatedBlock
+		} else {
+			blk = bytes.Repeat([]byte{byte('A' + i)}, blockSize)
+		}
+		plain.Write(blk)
+		h := aran.BlockHash(blk)
+		blocks[h] = blk
+		entries = append(entries, aran.BlockEntry{Hash: h, DataSize: len(blk)})
+	}
+	_, rawManifest, err := aran.BuildManifest(entries, blockSize, "NONE", int64(plain.Len()), "", nil)
+	if err != nil {
+		t.Fatalf("BuildManifest: %v", err)
+	}
+
+	var curInFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var totalGets atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/demo.bin.Aran" {
+			_, _ = w.Write(rawManifest)
+			return
+		}
+		h := strings.ToUpper(strings.TrimPrefix(r.URL.Path, "/meta/"))
+		data, ok := blocks[h]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		totalGets.Add(1)
+		n := curInFlight.Add(1)
+		for {
+			prev := maxInFlight.Load()
+			if n <= prev || maxInFlight.CompareAndSwap(prev, n) {
+				break
+			}
+		}
+		time.Sleep(35 * time.Millisecond)
+		curInFlight.Add(-1)
+		_, _ = w.Write(data)
+	}))
+	defer srv.Close()
+
+	outPath := filepath.Join(t.TempDir(), "demo.bin")
+	res, err := FetchFromCDN(context.Background(), FetchOptions{
+		Source:   srv.URL + "/demo.bin.Aran",
+		OutputPath: outPath,
+		CacheDir: "-",
+	})
+	if err != nil {
+		t.Fatalf("FetchFromCDN: %v", err)
+	}
+	if res.Bytes != int64(plain.Len()) {
+		t.Fatalf("downloaded %d bytes, want %d", res.Bytes, plain.Len())
+	}
+	got, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if !bytes.Equal(got, plain.Bytes()) {
+		t.Fatalf("decrypted content mismatch")
+	}
+	if totalGets.Load() != 7 {
+		t.Fatalf("expected 7 unique block HTTP GETs (block 1 & 5 deduped), got %d", totalGets.Load())
+	}
+	if maxInFlight.Load() < 2 || maxInFlight.Load() > 4 {
+		t.Fatalf("expected default 4-thread parallel fetches (2..4 concurrent), got maxInFlight=%d", maxInFlight.Load())
 	}
 }
 

@@ -115,6 +115,7 @@ func NewLocalServer(opts LocalServerOptions) (*LocalServer, error) {
 	cc := bundle.Config
 	if cc == nil {
 		cc = protocol.DefaultClientConfig([16]byte{})
+		cc.PrefetchAhead = DefaultDownloadConcurrency
 	}
 
 	vault := strings.TrimSpace(opts.Vault)
