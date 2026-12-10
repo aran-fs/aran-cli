@@ -1,4 +1,4 @@
-name: Release (GitHub + npm + PyPI)
+name: Release (GitHub + npm + PyPI + Homebrew)
 
 on:
   push:
@@ -11,7 +11,7 @@ on:
         required: false
         default: ""
       existing_release_tag:
-        description: "Reuse binaries from an existing GitHub Release tag (e.g. v0.6.3) to publish PyPI only"
+        description: "Reuse binaries from an existing GitHub Release tag (e.g. v0.6.3) to publish PyPI/Homebrew only"
         required: false
         default: ""
       publish_npm:
@@ -20,6 +20,10 @@ on:
         default: true
       publish_pypi:
         description: "Publish platform wheels to PyPI for uvx (OIDC Trusted Publishing)"
+        type: boolean
+        default: true
+      publish_homebrew:
+        description: "Update aran-fs/homebrew-tap Formula/aran-cli.rb (requires HOMEBREW_TAP_TOKEN secret)"
         type: boolean
         default: true
 
@@ -197,3 +201,79 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: python/dist/
+
+  publish-homebrew:
+    needs: [build-binaries, release-and-publish]
+    if: >-
+      always() &&
+      (
+        (github.event_name == 'push' && needs.build-binaries.result == 'success' && needs.release-and-publish.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish_homebrew && (
+          inputs.existing_release_tag != '' ||
+          (needs.build-binaries.result == 'success' && needs.release-and-publish.result == 'success')
+        ))
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Resolve version & tag
+        id: ver
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.existing_release_tag }}" ]; then
+            TAG="${{ inputs.existing_release_tag }}"
+            VER="${{ inputs.version }}"
+            if [ -z "$VER" ]; then VER="${TAG#v}"; fi
+          elif [ -n "${{ inputs.version }}" ]; then
+            VER="${{ inputs.version }}"
+            TAG="v${VER#v}"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VER="${VER#v}"
+          if [ -z "$VER" ]; then echo "Could not resolve version" >&2; exit 1; fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Download SHA256SUMS.txt from GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p prebuilt
+          gh release download "${{ steps.ver.outputs.tag }}" --pattern "SHA256SUMS.txt" --dir prebuilt
+      - name: Generate Formula/aran-cli.rb
+        run: |
+          python3 homebrew/scripts/generate_formula.py \
+            --version "${{ steps.ver.outputs.version }}" \
+            --checksums prebuilt/SHA256SUMS.txt \
+            --out homebrew/Formula/aran-cli.rb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: homebrew-formula
+          path: homebrew/Formula/aran-cli.rb
+      - name: Push Formula to aran-fs/homebrew-tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_TOKEN secret is not configured; skipped direct push to aran-fs/homebrew-tap (the tap's sync.yml workflow will sync automatically)."
+            exit 0
+          fi
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/aran-fs/homebrew-tap.git" tap-repo
+          mkdir -p tap-repo/Formula
+          cp homebrew/Formula/aran-cli.rb tap-repo/Formula/aran-cli.rb
+          cd tap-repo
+          if git diff --quiet Formula/aran-cli.rb; then
+            echo "Formula/aran-cli.rb is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/aran-cli.rb
+          git commit -m "chore(aran-cli): update formula to v${{ steps.ver.outputs.version }}"
+          git push origin HEAD:main
