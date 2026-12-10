@@ -619,20 +619,8 @@ func WarmSource(ctx context.Context, opts WarmSourceOptions) (*WarmResult, error
 			APIKey:        strings.TrimSpace(opts.APIKey),
 		})
 	}
-	cdn := strings.TrimSpace(opts.CDNEndpoint)
-	if cdn == "" && len(sources) == 0 {
-		if urlInfo != nil {
-			cdn = urlInfo.BlockBase
-		} else {
-			cdn = DefaultCDNEndpoint
-		}
-	}
-	if cdn != "" {
-		sources = append(sources, BlockSourceInfo{
-			Name:     "cdn",
-			Kind:     protocol.BlockSourceCDN,
-			Endpoint: cdn,
-		})
+	if len(sources) == 0 || strings.TrimSpace(opts.CDNEndpoint) != "" {
+		sources = append(sources, buildCDNBlockSources(opts.CDNEndpoint, fetchSrc, urlInfo)...)
 	}
 
 	bundle := &ConfigBundle{

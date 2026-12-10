@@ -18,7 +18,10 @@ import (
 	"github.com/aran-fs/aran-core/protocol"
 )
 
-const DefaultCDNEndpoint = "https://cdn.ivjn.us"
+const (
+	DefaultCDNEndpoint         = "https://cdn.ivjn.cn/meta"
+	DefaultCDNFallbackEndpoint = "https://cdn.ivjn.us/meta"
+)
 
 var (
 	aranSchemeRe     = regexp.MustCompile(`(?i)(?:web\+|web%2b)?aran(?::\/\/|%3a%2f%2f)`)
@@ -110,11 +113,64 @@ func ParseAranURL(raw string) (*AranURLInfo, error) {
 	}, nil
 }
 
+// buildCDNBlockSources resolves ordered CDN block endpoints for standalone `fetch` and `warm` commands:
+//   - Explicit --cdn: tries <cdn>/<HASH> first, and also <cdn>/meta/<HASH> as fallback if <cdn> does not already end in /meta.
+//   - Implicit (no --cdn):
+//     1) aran:// link -> https://<host>/meta (then https://<host>)
+//     2) http(s):// manifest URL -> <scheme>://<host>/meta (then <scheme>://<host>)
+//     3) Default CDN mirrors -> https://cdn.ivjn.cn/meta, then https://cdn.ivjn.us/meta
+func buildCDNBlockSources(explicitCDN, manifestURL string, urlInfo *AranURLInfo) []BlockSourceInfo {
+	var out []BlockSourceInfo
+	seen := make(map[string]struct{})
+	add := func(name, ep string, priority int) {
+		ep = strings.TrimRight(strings.TrimSpace(ep), "/")
+		if ep == "" {
+			return
+		}
+		key := strings.ToLower(ep)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, BlockSourceInfo{
+			Name:     name,
+			Kind:     protocol.BlockSourceCDN,
+			Endpoint: ep,
+			Priority: priority,
+		})
+	}
+
+	if cdn := strings.TrimRight(strings.TrimSpace(explicitCDN), "/"); cdn != "" {
+		add("cli-cdn", cdn, 20)
+		if !strings.HasSuffix(strings.ToLower(cdn), "/meta") {
+			add("cli-cdn-meta", cdn+"/meta", 25)
+		}
+		return out
+	}
+
+	if urlInfo != nil && strings.TrimSpace(urlInfo.BlockBase) != "" {
+		add("aran-origin-meta", urlInfo.BlockBase, 20)
+		if u, err := url.Parse(urlInfo.BlockBase); err == nil && u.Scheme != "" && u.Host != "" {
+			add("aran-origin-root", u.Scheme+"://"+u.Host, 25)
+		}
+	} else if strings.HasPrefix(manifestURL, "http://") || strings.HasPrefix(manifestURL, "https://") {
+		if u, err := url.Parse(manifestURL); err == nil && u.Scheme != "" && u.Host != "" {
+			origin := u.Scheme + "://" + u.Host
+			add("url-origin-meta", origin+"/meta", 20)
+			add("url-origin-root", origin, 25)
+		}
+	}
+
+	add("default-cdn-cn", DefaultCDNEndpoint, 30)
+	add("default-cdn-us", DefaultCDNFallbackEndpoint, 35)
+	return out
+}
+
 // FetchOptions configures standalone .Aran decryption & download from a CDN or BlockServer (no login required).
 type FetchOptions struct {
 	Source        string // local .Aran file path, http(s):// URL, or aran:// / web+aran:// URL
 	OutputPath    string // destination local file path; auto-derived if empty
-	CDNEndpoint   string // CDN base URL (default https://cdn.ivjn.us -> <base>/<HASH>)
+	CDNEndpoint   string // CDN base URL (default: infer <origin>/meta from URL, else https://cdn.ivjn.cn/meta)
 	BlockServer   string // optional BlockServer base URL (<base>/v1/blocks/<HASH> or /meta/<HASH>)
 	PublicMeta    bool   // use BlockServer /meta/<HASH> when BlockServer is set
 	APIKey        string // optional Bearer token for BlockServer
@@ -165,7 +221,7 @@ func resolveFetchSecret(keyOverride, passwordOverride, kemPrivOverride, urlKey, 
 	return aran.ResolveKey(keyBytes, manifest, passBytes)
 }
 
-// FetchFromCDN downloads and decrypts a .Aran file using a CDN (e.g. https://cdn.ivjn.us), BlockServer, or aran:// link.
+// FetchFromCDN downloads and decrypts a .Aran file using a CDN (default https://cdn.ivjn.cn/meta), BlockServer, or aran:// link.
 func FetchFromCDN(ctx context.Context, opts FetchOptions) (*FetchResult, error) {
 	start := time.Now()
 	src := strings.TrimSpace(opts.Source)
@@ -279,21 +335,8 @@ func FetchFromCDN(ctx context.Context, opts FetchOptions) (*FetchResult, error) 
 			Priority:      10,
 		})
 	}
-	cdn := strings.TrimSpace(opts.CDNEndpoint)
-	if cdn == "" && len(sources) == 0 {
-		if urlInfo != nil {
-			cdn = urlInfo.BlockBase
-		} else {
-			cdn = DefaultCDNEndpoint
-		}
-	}
-	if cdn != "" {
-		sources = append(sources, BlockSourceInfo{
-			Name:     "cli-cdn",
-			Kind:     protocol.BlockSourceCDN,
-			Endpoint: strings.TrimRight(cdn, "/"),
-			Priority: 20,
-		})
+	if len(sources) == 0 || strings.TrimSpace(opts.CDNEndpoint) != "" {
+		sources = append(sources, buildCDNBlockSources(opts.CDNEndpoint, fetchSrc, urlInfo)...)
 	}
 
 	cacheDir := opts.CacheDir

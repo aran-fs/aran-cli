@@ -33,7 +33,7 @@ Cross-platform local caching client for **Aran MetaServer** (`aran-client`), pow
   - **macOS**: Native `mount_webdav` / built-in NFSv3 / built-in SMB2/3 + native Apple Silicon menu bar tray.
   - **Linux**: Built-in NFSv3 / `davfs2` / `gio` / optional `rclone`.
 - **Direct CLI file & offline tools**:
-  - `fetch`: Decrypt & download `.Aran` files directly from `https://cdn.ivjn.us`, custom HTTP mirrors, BlockServer, or `aran://` links (supports `--kem-private-key` / `--kem-private-key-file` / `--password-file` / env vars).
+  - `fetch`: Decrypt & download `.Aran` files directly from `https://cdn.ivjn.cn/meta` (fallback `https://cdn.ivjn.us/meta`), custom HTTP mirrors, BlockServer, or `aran://` links (supports `--kem-private-key` / `--kem-private-key-file` / `--password-file` / env vars).
   - `keygen` / `encrypt` / `inspect` / `verify`: Offline FIPS 203 `ML-KEM-768/1024` key generation (`0600` private key file), local `AES-GCM-DET` encrypted pool creation, manifest inspection, and SHA-1 integrity verification.
   - `ls` / `upload` / `download`: List, encrypt + deduplicate upload (including Vault ML-KEM defaults and `--method AES-GCM-DET`), and cached download against MetaServer after logging in.
 - **Multi-protocol local server**: Local WebDAV (decrypted `/` & raw `/raw/` + Range 206), built-in SMB2/3, built-in NFSv3, P2P UDP swarm acceleration & seeding, and local Web UI (`/_ui/` with per-upload cipher selector).
@@ -84,8 +84,8 @@ npx aran-cli inspect ./secret.zip.Aran
 npx aran-cli verify ./secret.zip.Aran
 
 # Decrypt from local manifest, HTTPS URL, or aran:// link (out-of-band ML-KEM key)
-npx aran-cli fetch ./secret.zip.Aran --cdn https://cdn.ivjn.us --kem-private-key-file ./kem.priv -o ./secret.zip
-npx aran-cli-slim fetch aran://cdn.ivjn.us/path/to/demo.mp4.Aran -o ./demo.mp4
+npx aran-cli fetch ./secret.zip.Aran --cdn https://cdn.ivjn.cn/meta --kem-private-key-file ./kem.priv -o ./secret.zip
+npx aran-cli-slim fetch aran://cdn.ivjn.cn/path/to/demo.mp4.Aran -o ./demo.mp4
 ```
 
 ### 2. Login, list, upload & download files on MetaServer

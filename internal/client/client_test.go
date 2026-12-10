@@ -1191,5 +1191,35 @@ func TestPolishURLRedactionDynamicCacheAndRawPutCap(t *testing.T) {
 	}
 }
 
+func TestBuildCDNBlockSources(t *testing.T) {
+	// 1. HTTPS manifest URL without explicit --cdn infers <origin>/meta first, then <origin>, then defaults.
+	srcs := buildCDNBlockSources("", "https://cdn.ivjn.cn/pronhub2.mp4.Aran", nil)
+	if len(srcs) < 3 {
+		t.Fatalf("expected >=3 sources, got %+v", srcs)
+	}
+	if srcs[0].Endpoint != "https://cdn.ivjn.cn/meta" {
+		t.Fatalf("first endpoint = %q, want https://cdn.ivjn.cn/meta", srcs[0].Endpoint)
+	}
+	if srcs[1].Endpoint != "https://cdn.ivjn.cn" {
+		t.Fatalf("second endpoint = %q, want https://cdn.ivjn.cn", srcs[1].Endpoint)
+	}
+	if srcs[2].Endpoint != "https://cdn.ivjn.us/meta" {
+		t.Fatalf("third endpoint = %q, want https://cdn.ivjn.us/meta", srcs[2].Endpoint)
+	}
+
+	// 2. Local .Aran file without --cdn defaults to https://cdn.ivjn.cn/meta then https://cdn.ivjn.us/meta.
+	localSrcs := buildCDNBlockSources("", "./demo.mp4.Aran", nil)
+	if len(localSrcs) != 2 || localSrcs[0].Endpoint != DefaultCDNEndpoint || localSrcs[1].Endpoint != DefaultCDNFallbackEndpoint {
+		t.Fatalf("unexpected local default CDN sources: %+v", localSrcs)
+	}
+
+	// 3. Explicit --cdn without /meta tries <cdn> first then <cdn>/meta fallback.
+	expSrcs := buildCDNBlockSources("https://mirror.example.com", "./demo.mp4.Aran", nil)
+	if len(expSrcs) != 2 || expSrcs[0].Endpoint != "https://mirror.example.com" || expSrcs[1].Endpoint != "https://mirror.example.com/meta" {
+		t.Fatalf("unexpected explicit CDN sources: %+v", expSrcs)
+	}
+}
+
+
 
 

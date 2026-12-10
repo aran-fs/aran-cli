@@ -131,7 +131,7 @@ func printUsage() {
   aran-client winfsp  status | install [--yes]
   aran-client cache   stats | clear | policy [--enabled true|false] [--target 80] [--strategy head|usage|random] [--head-blocks 1] [--interval 10] [--concurrency 2] | fill [--target 80] [--strategy head|usage|random] [--vault ...]
   aran-client autonomy status | set [--enabled true|false] [--accel true|false] [--collab true|false] [--async-upload true|false] [--mode account|region_id] [--region-id <id>] [--generate-id] [--secret <key>] [--replicas 2|3] [--strict true|false] [--listen 0.0.0.0:19451] [--beacon-port 19450] [--peers ip:port,...] [--fallback true|false] | gen-id | heal
-  aran-client fetch   <url|aran://|file.Aran> [--cdn https://cdn.ivjn.us] [-o <output>] [--key ...] [--password ...|--password-file ...] [--kem-private-key ...|--kem-private-key-file ...] [--raw]
+  aran-client fetch   <url|aran://|file.Aran> [--cdn https://cdn.ivjn.cn/meta] [-o <output>] [--key ...] [--password ...|--password-file ...] [--kem-private-key ...|--kem-private-key-file ...] [--raw]
   aran-client ls      [remote-path] [--vault ...] [--json]
   aran-client upload  <local-file-or-dir> [remote-path] [--vault ...] [--method AES|AES-GCM|AES-GCM-DET|SM4|NONE] [--block-size 1MB] [--pack] [--strategy hybrid|ffd|stream] [--recursive=true] [--key ...] [--password ...|--password-file ...] [--kem-public-key ...|--kem-public-key-file ...] [--kem ml-kem-768|ml-kem-1024] [--raw] [--json]
   aran-client download <remote-path> [local-file] [--vault ...] [--key ...] [--password ...|--password-file ...] [--kem-private-key ...|--kem-private-key-file ...] [--raw]
@@ -1681,7 +1681,7 @@ func resolveSecretInput(directVal, filePath, envVar string, trimWhitespace bool)
 
 func cmdFetch(args []string) error {
 	fs := flag.NewFlagSet("fetch", flag.ContinueOnError)
-	cdn := fs.String("cdn", client.DefaultCDNEndpoint, "CDN 块源地址（默认 https://cdn.ivjn.us）")
+	cdn := fs.String("cdn", "", "可选 CDN 块源地址（留空自动推导来源 /meta，默认 "+client.DefaultCDNEndpoint+"）")
 	blockServer := fs.String("blockserver", "", "可选 BlockServer 地址（替代/优先于 CDN）")
 	publicMeta := fs.Bool("public-meta", false, "BlockServer 使用公开 /meta/<hash> 路径")
 	apiKey := fs.String("api-key", "", "可选 BlockServer API Key")
@@ -1701,20 +1701,10 @@ func cmdFetch(args []string) error {
 	}
 
 	if fs.NArg() < 1 {
-		return errors.New("用法: aran-cli fetch <url|aran://|file.Aran> [--cdn https://cdn.ivjn.us] [-o <output>]")
+		return errors.New("用法: aran-cli fetch <url|aran://|file.Aran> [--cdn https://cdn.ivjn.cn/meta] [-o <output>]")
 	}
-	cdnExplicit := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "cdn" {
-			cdnExplicit = true
-		}
-	})
 	src := fs.Arg(0)
-	cdnVal := *cdn
-	if !cdnExplicit && client.IsAranURL(src) {
-		// Let FetchFromCDN infer https://<host>/meta from the aran:// link when --cdn was not explicitly passed.
-		cdnVal = ""
-	}
+	cdnVal := strings.TrimSpace(*cdn)
 
 	resolvedKey, err := resolveSecretInput(*key, "", "ARAN_KEY", false)
 	if err != nil {
@@ -2266,7 +2256,7 @@ func cmdWarm(args []string) error {
 	recursive := fs.Bool("recursive", true, "目录是否递归包含子目录")
 	mode := fs.String("mode", client.WarmModeLocal, "预热模式 (local=本地缓存 | cdn=仅边缘HEAD | both=两者)")
 	concurrency := fs.Int("concurrency", 4, "并发预热块工作协程数 (1-16)")
-	cdn := fs.String("cdn", "", "可选 CDN 基址（离线/URL 模式默认 https://cdn.ivjn.us）")
+	cdn := fs.String("cdn", "", "可选 CDN 基址（离线/URL 模式自动推导 /meta 或默认 "+client.DefaultCDNEndpoint+"）")
 	blockServer := fs.String("blockserver", "", "可选 BlockServer 地址")
 	publicMeta := fs.Bool("public-meta", false, "BlockServer 使用公开 /meta/<hash> 路径")
 	apiKey := fs.String("api-key", "", "可选 BlockServer API Key")
