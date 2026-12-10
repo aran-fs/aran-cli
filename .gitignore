@@ -16,6 +16,13 @@ coverage.html
 *.tgz
 node_modules/
 
+# Python / PyPI wheels
+/python/dist/
+/python/aran_cli/_version.py
+__pycache__/
+*.py[cod]
+*.whl
+
 # OS / IDE
 .DS_Store
 Thumbs.db

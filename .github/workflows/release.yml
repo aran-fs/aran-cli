@@ -1,4 +1,4 @@
-name: Release (GitHub + npm)
+name: Release (GitHub + npm + PyPI)
 
 on:
   push:
@@ -7,10 +7,19 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version without leading v (e.g. 0.6.0)"
-        required: true
+        description: "Release version without leading v (e.g. 0.7.0; optional if existing_release_tag is set)"
+        required: false
+        default: ""
+      existing_release_tag:
+        description: "Reuse binaries from an existing GitHub Release tag (e.g. v0.6.3) to publish PyPI only"
+        required: false
+        default: ""
       publish_npm:
-        description: "Publish packages to npmjs.org (requires NPM_TOKEN secret)"
+        description: "Publish packages to npmjs.org (OIDC Trusted Publishing)"
+        type: boolean
+        default: true
+      publish_pypi:
+        description: "Publish platform wheels to PyPI for uvx (OIDC Trusted Publishing)"
         type: boolean
         default: true
 
@@ -20,6 +29,7 @@ permissions:
 
 jobs:
   build-binaries:
+    if: ${{ github.event_name == 'push' || inputs.existing_release_tag == '' }}
     strategy:
       matrix:
         include:
@@ -69,6 +79,7 @@ jobs:
           mkdir -p dist-bin
           VER="${{ inputs.version }}"
           if [ -z "$VER" ]; then VER="${GITHUB_REF_NAME#v}"; fi
+          if [ -z "$VER" ]; then echo "Missing version input" >&2; exit 1; fi
           go build -trimpath -ldflags="-s -w -X main.version=${VER}" -o "dist-bin/${{ matrix.out }}" ./cmd/aran-cli
       - uses: actions/upload-artifact@v4
         with:
@@ -76,6 +87,7 @@ jobs:
           path: dist-bin/${{ matrix.out }}
 
   release-and-publish:
+    if: ${{ github.event_name == 'push' || inputs.existing_release_tag == '' }}
     needs: build-binaries
     runs-on: ubuntu-latest
     steps:
@@ -112,3 +124,76 @@ jobs:
         run: |
           npm --version
           node npm/scripts/publish.mjs --provenance
+
+  publish-pypi:
+    needs: [build-binaries, release-and-publish]
+    if: >-
+      always() &&
+      (
+        (github.event_name == 'push' && needs.build-binaries.result == 'success' && needs.release-and-publish.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish_pypi && (
+          inputs.existing_release_tag != '' ||
+          (needs.build-binaries.result == 'success' && needs.release-and-publish.result == 'success')
+        ))
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - name: Resolve version
+        id: ver
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.existing_release_tag }}" ]; then
+            TAG="${{ inputs.existing_release_tag }}"
+            VER="${{ inputs.version }}"
+            if [ -z "$VER" ]; then VER="${TAG#v}"; fi
+          elif [ -n "${{ inputs.version }}" ]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          VER="${VER#v}"
+          if [ -z "$VER" ]; then echo "Could not resolve version" >&2; exit 1; fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+      - name: Download newly built binaries
+        if: ${{ github.event_name == 'push' || inputs.existing_release_tag == '' }}
+        uses: actions/download-artifact@v4
+        with:
+          path: prebuilt
+          merge-multiple: true
+      - name: Download binaries from existing GitHub Release
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.existing_release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p prebuilt
+          gh release download "${{ inputs.existing_release_tag }}" --dir prebuilt
+      - name: Build 6 platform wheels for PyPI / uvx
+        shell: bash
+        run: |
+          CHECKSUM_ARG=()
+          if [ -f prebuilt/SHA256SUMS.txt ]; then
+            CHECKSUM_ARG=(--checksums prebuilt/SHA256SUMS.txt)
+          fi
+          python3 python/scripts/build_wheels.py \
+            --version "${{ steps.ver.outputs.version }}" \
+            --prebuilt-dir prebuilt \
+            "${CHECKSUM_ARG[@]}" \
+            --out-dir python/dist
+      - name: Verify wheels & uvx smoke test on Linux
+        run: |
+          python3 python/scripts/verify_wheels.py \
+            --dist-dir python/dist \
+            --version "${{ steps.ver.outputs.version }}" \
+            --require-uvx
+      - name: Publish wheels to PyPI (OIDC Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: python/dist/

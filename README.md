@@ -8,6 +8,7 @@
 
 [![npm aran-cli](https://img.shields.io/npm/v/aran-cli?label=aran-cli)](https://www.npmjs.com/package/aran-cli)
 [![npm aran-cli-slim](https://img.shields.io/npm/v/aran-cli-slim?label=aran-cli-slim)](https://www.npmjs.com/package/aran-cli-slim)
+[![PyPI aran-cli](https://img.shields.io/pypi/v/aran-cli?label=pypi%20%7C%20uvx)](https://pypi.org/project/aran-cli/)
 [![CI](https://github.com/aran-fs/aran-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/aran-fs/aran-cli/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -15,13 +16,14 @@
 
 > Official Website: **https://aran.ivjn.us** · Core Library: **[aran-fs/aran-core](https://github.com/aran-fs/aran-core)** · Cloud Console: **https://meta.ivjn.us**
 
-Cross-platform local caching client for **Aran MetaServer** (`aran-client`), powered by [aran-core](https://github.com/aran-fs/aran-core) and distributed via **`npx aran-cli`** (all-in-one offline package) and **`npx aran-cli-slim`** (4.5 KB on-demand GitHub Releases launcher) with zero dependencies, zero `postinstall` scripts, and no external `rclone` requirement.
+Cross-platform local caching client for **Aran MetaServer** (`aran-client`), powered by [aran-core](https://github.com/aran-fs/aran-core) and distributed via **`uvx aran-cli`** (per-platform Python wheels on PyPI), **`npx aran-cli`** (all-in-one offline npm package), and **`npx aran-cli-slim`** (4.5 KB on-demand GitHub Releases launcher) with zero dependencies, zero `postinstall` scripts, and no external `rclone` requirement.
 
 ## Highlights
 
-- **Two `npx` packages, zero runtime dependencies**:
-  - **`aran-cli`** (~23 MB): Self-contained single npm package bundling all 6 platform binaries (`win32`/`darwin`/`linux` × `x64`/`arm64`) — works purely through npm / npmmirror without GitHub access.
-  - **`aran-cli-slim`** (~4.5 KB): Lightweight launcher that downloads only your platform's binary on first run from GitHub Releases with **fail-closed `SHA256SUMS.txt` verification** and local caching (supports `ARAN_DOWNLOAD_BASE_URL` mirrors).
+- **Zero-dependency `uvx` (PyPI) & `npx` (npm) distribution**:
+  - **`uvx aran-cli`** (~4–5 MB per platform): Native platform-specific wheels on PyPI (`win_amd64`, `win_arm64`, `macosx_11_0_arm64`, `macosx_10_15_x86_64`, `manylinux`/`musllinux` `x86_64` & `aarch64`) — `uvx` downloads only your platform's binary.
+  - **`npx aran-cli`** (~23 MB): Self-contained single npm package bundling all 6 platform binaries (`win32`/`darwin`/`linux` × `x64`/`arm64`) — works purely through npm / npmmirror without GitHub access.
+  - **`npx aran-cli-slim`** (~4.5 KB): Lightweight launcher that downloads only your platform's binary on first run from GitHub Releases with **fail-closed `SHA256SUMS.txt` verification** and local caching (supports `ARAN_DOWNLOAD_BASE_URL` mirrors).
 - **Native mounting without `rclone`**:
   - **Windows**: Native WinFsp direct mount (`go-winfsp`, no 50 MB WebClient limit, smooth GB-scale video seeking) + guided WinFsp installer.
   - **macOS**: Native `mount_webdav` / built-in NFSv3 / built-in SMB2/3 + native Apple Silicon menu bar tray.
@@ -34,7 +36,17 @@ Cross-platform local caching client for **Aran MetaServer** (`aran-client`), pow
 
 ---
 
-## Quick Start (`npx`, Node.js >= 18)
+## Quick Start (`uvx` or `npx`)
+
+```bash
+# Run directly with uvx (PyPI platform wheel — no Node.js required)
+uvx aran-cli --version
+
+# Or install globally as a uv tool (provides `aran-cli` and `aran-client`)
+uv tool install aran-cli
+```
+
+You can use `uvx aran-cli` interchangeably with `npx aran-cli` in all examples below.
 
 ### 1. Download, decrypt, or manage offline archives (no login required)
 
@@ -108,6 +120,10 @@ node npm/scripts/build.mjs
 
 # End-to-end offline npm pack + install + npx smoke test (both aran-cli & aran-cli-slim)
 node npm/scripts/verify.mjs
+
+# Build & verify current-platform Python wheel for uvx
+python python/scripts/build_wheels.py --only-current
+python python/scripts/verify_wheels.py --require-uvx
 ```
 
 ## Small-File & Tail Packing (`pack` / `compact` / `unpack`)

@@ -31,3 +31,20 @@ jobs:
           node-version: "22"
       - run: node npm/scripts/build.mjs --only-current
       - run: node npm/scripts/verify.mjs
+
+  verify-uvx:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v5
+      - run: python python/scripts/build_wheels.py --only-current
+      - run: python python/scripts/verify_wheels.py --require-uvx
