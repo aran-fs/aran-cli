@@ -1,3 +1,11 @@
+aran-cli (0.7.0-1) unstable; urgency=medium
+
+  * Add best-effort cache (head/usage/random), regional block autonomy (mTLS,
+    multi-replica), default-on domain acceleration & collaboration, single-share
+    SMB2/3 with mDNS discovery, and default https://cdn.ivjn.cn/meta resolution.
+
+ -- Aran Maintainers <maintainers@aran.ivjn.us>  Thu, 10 Dec 2026 08:40:00 +0000
+
 aran-cli (0.6.3-1) unstable; urgency=medium
 
   * Initial Debian packaging for aran-cli.
