@@ -13,6 +13,10 @@ import (
 var errEOF = io.EOF
 
 func osErrToStatus(err error) uint32 {
+	var ntErr *wire.NTError
+	if errors.As(err, &ntErr) {
+		return ntErr.Status
+	}
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return wire.StatusObjectNameNotFound
@@ -20,6 +24,8 @@ func osErrToStatus(err error) uint32 {
 		return wire.StatusObjectNameCollision
 	case errors.Is(err, fs.ErrPermission):
 		return wire.StatusAccessDenied
+	case errors.Is(err, os.ErrInvalid):
+		return wire.StatusInvalidParameter
 	case errors.Is(err, os.ErrClosed):
 		return wire.StatusInvalidHandle
 	case errors.Is(err, io.EOF):

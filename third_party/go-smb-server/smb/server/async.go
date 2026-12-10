@@ -59,16 +59,23 @@ func (c *conn) buildAsyncInterim(hdr *wire.Header, asyncID uint64) []byte {
 	resp := *hdr
 	resp.Flags = wire.FlagServerToRedir | wire.FlagAsyncCommand
 	resp.Status = wire.StatusPending
+	resp.NextCommand = 0
 	resp.AsyncId = asyncID
 	resp.Credit = 0
-	return resp.Append(nil)
+	resp.Signature = [16]byte{}
+	out := resp.Append(nil)
+	var e wire.ErrorResponse
+	return e.Append(out)
 }
 
 func finalizeAsync(hdr *wire.Header, asyncID uint64, status uint32, body []byte) []byte {
 	resp := *hdr
 	resp.Flags = wire.FlagServerToRedir | wire.FlagAsyncCommand
 	resp.Status = status
+	resp.NextCommand = 0
 	resp.AsyncId = asyncID
+	resp.Credit = 1
+	resp.Signature = [16]byte{}
 	out := resp.Append(nil)
 	return append(out, body...)
 }

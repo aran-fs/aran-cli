@@ -41,6 +41,7 @@ type OpenOptions struct {
 	Path        string
 	Disposition uint32
 	CreateDir   bool
+	NonDir      bool
 	Append      bool
 }
 
@@ -69,6 +70,12 @@ type Backend interface {
 
 type Remover interface {
 	Remove(ctx context.Context, path string) error
+}
+
+// HandleRemover allows a Handle to delete the exact target it opened (preserving
+// resolved casing, vault, and view even if server configuration changes before Close).
+type HandleRemover interface {
+	RemoveHandle(ctx context.Context) error
 }
 
 type SetInfoer interface {

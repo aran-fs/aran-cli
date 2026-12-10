@@ -21,6 +21,7 @@ import (
 	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/ntlmssp"
 	smbserver "github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/server"
 	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/vfs"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/wire"
 
 	"github.com/aran-fs/aran-core/aran"
 	"github.com/aran-fs/aran-core/protocol"
@@ -40,24 +41,27 @@ type SMBStatus struct {
 	ListenAddr  string   `json:"listen_addr,omitempty"`
 	Shares      []string `json:"shares,omitempty"`
 	AuthMode    string   `json:"auth_mode,omitempty"` // ntlm | guest
+	MDNSService string   `json:"mdns_service,omitempty"`
 	ConnectHint string   `json:"connect_hint,omitempty"`
 	LastError   string   `json:"last_error,omitempty"`
 }
 
-// SMBServer exposes a LocalServer's decrypted & raw .Aran trees over SMB2/3 (Samba).
+// SMBServer exposes a LocalServer's decrypted root "/" and raw "/raw" (.Aran) trees over SMB2/3 (Samba).
 type SMBServer struct {
 	local  *LocalServer
 	addr   string
 	user   string
 	pass   string
 	srv    *smbserver.Server
+	mdns   *smbMDNSAdvertiser
 	cancel context.CancelFunc
 	doneCh chan struct{}
 
-	mu      sync.RWMutex
-	running bool
-	shares  []string
-	lastErr string
+	mu          sync.RWMutex
+	running     bool
+	shares      []string
+	mdnsService string
+	lastErr     string
 }
 
 func NewSMBServer(local *LocalServer, listenAddr, user, pass string) *SMBServer {
@@ -75,33 +79,37 @@ func NewSMBServer(local *LocalServer, listenAddr, user, pass string) *SMBServer 
 }
 
 func (s *SMBServer) Start() error {
-	// Pre-check that the TCP address is bindable so callers get immediate error feedback.
-	probe, err := net.Listen("tcp", s.addr)
+	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
 		s.mu.Lock()
 		s.lastErr = err.Error()
 		s.mu.Unlock()
 		return fmt.Errorf("smb listen %s: %w", s.addr, err)
 	}
-	actualAddr := probe.Addr().String()
-	_ = probe.Close()
+	actualAddr := ln.Addr().String()
 
-	decBackend := &smbAranBackend{
-		srv:     s.local,
-		dav:     &localWebDAVFS{srv: s.local, rawMode: false},
-		rawMode: false,
+	davDec := &localWebDAVFS{srv: s.local, rawMode: false}
+	davRaw := &localWebDAVFS{srv: s.local, rawMode: true}
+
+	// Single visible share "aran": unified "/" (decrypted root) + "/raw" (raw .Aran files), matching WebDAV.
+	unifiedBackend := &smbAranBackend{
+		srv:      s.local,
+		davDec:   davDec,
+		davRaw:   davRaw,
+		forceRaw: false,
 	}
+	// Legacy hidden share "aran-raw" for backward compatibility without duplicating shares in Explorer/VLC/OPlayer.
 	rawBackend := &smbAranBackend{
-		srv:     s.local,
-		dav:     &localWebDAVFS{srv: s.local, rawMode: true},
-		rawMode: true,
+		srv:      s.local,
+		davDec:   davDec,
+		davRaw:   davRaw,
+		forceRaw: true,
 	}
 
 	shares := []vfs.Share{
-		vfs.NewDiskShare("aran", decBackend),
-		vfs.NewDiskShare("aran-raw", rawBackend),
+		vfs.NewDiskShare("aran", unifiedBackend),
 	}
-	shareNames := []string{"aran", "aran-raw"}
+	shareNames := []string{"aran"}
 
 	var authFactory auth.Factory
 	if s.user != "" && s.pass != "" {
@@ -110,13 +118,19 @@ func (s *SMBServer) Start() error {
 		authFactory = ntlmssp.NewGuestServer("ARAN")
 	}
 
+	smbLogger := slog.New(slog.NewTextHandler(&smbLogWriter{}, &slog.HandlerOptions{
+		Level: slog.LevelWarn,
+	}))
+
 	srv, err := smbserver.New(
 		smbserver.WithAddr(actualAddr),
 		smbserver.WithShares(shares...),
+		smbserver.WithHiddenShares(vfs.NewDiskShare("aran-raw", rawBackend)),
 		smbserver.WithAuth(authFactory),
-		smbserver.WithLogger(slog.New(slog.NewTextHandler(io.Discard, nil))),
+		smbserver.WithLogger(smbLogger),
 	)
 	if err != nil {
+		_ = ln.Close()
 		s.mu.Lock()
 		s.lastErr = err.Error()
 		s.mu.Unlock()
@@ -127,15 +141,25 @@ func (s *SMBServer) Start() error {
 	s.srv = srv
 	s.cancel = cancel
 	s.addr = actualAddr
+
+	var mdnsSvc string
+	if adv, advErr := startSMBMDNS(actualAddr); advErr == nil && adv != nil {
+		s.mdns = adv
+		mdnsSvc = adv.ServiceName()
+	} else if advErr != nil {
+		log.Printf("[aran-client] SMB mDNS discovery disabled: %v", advErr)
+	}
+
 	s.mu.Lock()
 	s.running = true
 	s.shares = shareNames
+	s.mdnsService = mdnsSvc
 	s.lastErr = ""
 	s.mu.Unlock()
 
 	go func() {
 		defer close(s.doneCh)
-		err := srv.ListenAndServe(ctx)
+		err := srv.Serve(ctx, ln)
 		s.mu.Lock()
 		s.running = false
 		if err != nil && ctx.Err() == nil {
@@ -145,16 +169,33 @@ func (s *SMBServer) Start() error {
 		s.mu.Unlock()
 	}()
 
-	// Brief yield so ListenAndServe binds the port
-	time.Sleep(40 * time.Millisecond)
-	log.Printf("[aran-client] SMB2/3 (Samba) server listening on %s (shares=%v auth=%s)",
-		actualAddr, shareNames, s.authMode())
+	if mdnsSvc != "" {
+		log.Printf("[aran-client] SMB2/3 (Samba) server listening on %s (shares=%v auth=%s mdns=%s)",
+			actualAddr, shareNames, s.authMode(), mdnsSvc)
+	} else {
+		log.Printf("[aran-client] SMB2/3 (Samba) server listening on %s (shares=%v auth=%s)",
+			actualAddr, shareNames, s.authMode())
+	}
 	return nil
+}
+
+type smbLogWriter struct{}
+
+func (w *smbLogWriter) Write(p []byte) (int, error) {
+	msg := strings.TrimSpace(string(p))
+	if msg != "" {
+		log.Printf("[aran-smb] %s", msg)
+	}
+	return len(p), nil
 }
 
 func (s *SMBServer) Close() {
 	if s == nil {
 		return
+	}
+	if s.mdns != nil {
+		s.mdns.Close()
+		s.mdns = nil
 	}
 	if s.cancel != nil {
 		s.cancel()
@@ -182,6 +223,7 @@ func (s *SMBServer) Status() SMBStatus {
 	s.mu.RLock()
 	running := s.running
 	lastErr := s.lastErr
+	mdnsSvc := s.mdnsService
 	shares := append([]string(nil), s.shares...)
 	s.mu.RUnlock()
 
@@ -191,6 +233,7 @@ func (s *SMBServer) Status() SMBStatus {
 		ListenAddr:  s.addr,
 		Shares:      shares,
 		AuthMode:    s.authMode(),
+		MDNSService: mdnsSvc,
 		ConnectHint: smbConnectHint(s.addr, s.user),
 		LastError:   lastErr,
 	}
@@ -202,7 +245,11 @@ func smbConnectHint(listenAddr, user string) string {
 		return "smb://" + listenAddr + "/aran"
 	}
 	if host == "" || host == "0.0.0.0" || host == "::" {
-		host = "127.0.0.1"
+		if lanIP := firstLANIPv4(); lanIP != "" {
+			host = lanIP
+		} else {
+			host = "127.0.0.1"
+		}
 	}
 	if port == "445" {
 		if runtime.GOOS == "windows" {
@@ -217,7 +264,7 @@ func smbConnectHint(listenAddr, user string) string {
 		}
 		return fmt.Sprintf("sudo mount -t cifs //%s/aran /mnt/aran -o port=%s,vers=3.0,%s", host, port, authOpt)
 	}
-	return fmt.Sprintf("smb://%s:%s/aran  (注：Windows 资源管理器直连需监听 :445)", host, port)
+	return fmt.Sprintf("smb://%s:%s/aran  (根目录 / 为解密视图，/raw 为原始 .Aran；Windows 资源管理器直连需监听 :445)", host, port)
 }
 
 type smbSingleUserCreds struct {
@@ -235,9 +282,10 @@ func (c *smbSingleUserCreds) LookupNTOWFv2(_ context.Context, domain, user strin
 // --- SMB2/3 VFS Backend Implementation ---
 
 type smbAranBackend struct {
-	srv     *LocalServer
-	dav     *localWebDAVFS
-	rawMode bool
+	srv      *LocalServer
+	davDec   *localWebDAVFS
+	davRaw   *localWebDAVFS
+	forceRaw bool
 }
 
 var (
@@ -245,6 +293,13 @@ var (
 	_ vfs.Mkdirer = (*smbAranBackend)(nil)
 	_ vfs.Remover = (*smbAranBackend)(nil)
 )
+
+type smbRoute struct {
+	rawMode          bool
+	isVirtualRawRoot bool
+	dav              *localWebDAVFS
+	subPath          string // normalized path within the chosen dav view ("/" or "/foo/bar")
+}
 
 func cleanSMBPath(p string) string {
 	s := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
@@ -257,9 +312,70 @@ func cleanSMBPath(p string) string {
 	return path.Clean(s)
 }
 
-func (b *smbAranBackend) lookupCaseAware(ctx context.Context, rawPath string) (*TreeNode, error) {
+func (b *smbAranBackend) currentMode() string {
+	if b.forceRaw {
+		return "raw"
+	}
+	b.srv.mu.RLock()
+	m := strings.ToLower(strings.TrimSpace(b.srv.mode))
+	b.srv.mu.RUnlock()
+	if m == "" {
+		return "both"
+	}
+	return m
+}
+
+func (b *smbAranBackend) resolveRoute(rawPath string) smbRoute {
 	p := cleanSMBPath(rawPath)
-	if n, err := b.dav.lookupNode(ctx, p); err == nil {
+	mode := b.currentMode()
+	if mode == "raw" {
+		return smbRoute{
+			rawMode: true,
+			dav:     b.davRaw,
+			subPath: p,
+		}
+	}
+	if mode == "both" {
+		if strings.EqualFold(p, "/raw") {
+			return smbRoute{
+				rawMode:          true,
+				isVirtualRawRoot: true,
+				dav:              b.davRaw,
+				subPath:          "/",
+			}
+		}
+		if len(p) > 5 && strings.EqualFold(p[:5], "/raw/") {
+			return smbRoute{
+				rawMode: true,
+				dav:     b.davRaw,
+				subPath: p[4:], // preserves leading "/"
+			}
+		}
+	}
+	return smbRoute{
+		rawMode: false,
+		dav:     b.davDec,
+		subPath: p,
+	}
+}
+
+func (b *smbAranBackend) capturedVault() string {
+	b.srv.mu.RLock()
+	defer b.srv.mu.RUnlock()
+	return b.srv.vaultSlug
+}
+
+func (b *smbAranBackend) lookupCaseAware(ctx context.Context, rt smbRoute) (*TreeNode, error) {
+	if rt.isVirtualRawRoot {
+		return &TreeNode{
+			Name:      "raw",
+			Path:      "/",
+			IsDir:     true,
+			UpdatedAt: time.Now().UTC(),
+		}, nil
+	}
+	p := rt.subPath
+	if n, err := rt.dav.lookupNode(ctx, p); err == nil {
 		return n, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -268,13 +384,13 @@ func (b *smbAranBackend) lookupCaseAware(ctx context.Context, rawPath string) (*
 		return nil, os.ErrNotExist
 	}
 	parent, base := protocol.SplitPath(p)
-	entries, err := b.dav.listDirCached(ctx, parent)
+	entries, err := rt.dav.listDirCached(ctx, parent)
 	if err != nil {
 		return nil, err
 	}
 	target := base
 	wantAran := false
-	if b.rawMode {
+	if rt.rawMode {
 		if stripped, ok := protocol.StripAranSuffix("/" + base); ok {
 			target = strings.TrimPrefix(stripped, "/")
 			wantAran = true
@@ -283,10 +399,10 @@ func (b *smbAranBackend) lookupCaseAware(ctx context.Context, rawPath string) (*
 	for i := range entries {
 		e := entries[i]
 		if strings.EqualFold(e.Name, target) {
-			if b.rawMode && wantAran && e.IsDir {
+			if rt.rawMode && wantAran && e.IsDir {
 				continue
 			}
-			if b.rawMode && !wantAran && !e.IsDir {
+			if rt.rawMode && !wantAran && !e.IsDir {
 				continue
 			}
 			return &e, nil
@@ -296,16 +412,30 @@ func (b *smbAranBackend) lookupCaseAware(ctx context.Context, rawPath string) (*
 }
 
 func (b *smbAranBackend) Mkdir(ctx context.Context, p string) error {
-	return b.dav.Mkdir(ctx, cleanSMBPath(p), 0o755)
+	rt := b.resolveRoute(p)
+	if rt.isVirtualRawRoot {
+		return os.ErrExist
+	}
+	return rt.dav.Mkdir(ctx, rt.subPath, 0o755)
 }
 
 func (b *smbAranBackend) Remove(ctx context.Context, p string) error {
-	return b.dav.RemoveAll(ctx, cleanSMBPath(p))
+	rt := b.resolveRoute(p)
+	if rt.isVirtualRawRoot || rt.subPath == "/" {
+		return os.ErrPermission
+	}
+	// Resolve case-aware node so Windows case-mismatched DeleteOnClose / Disposition deletes succeed.
+	if node, err := b.lookupCaseAware(ctx, rt); err == nil && node != nil && node.Path != "/" {
+		return b.davDec.RemoveAll(ctx, node.Path)
+	}
+	return rt.dav.RemoveAll(ctx, rt.subPath)
 }
 
 func (b *smbAranBackend) Open(ctx context.Context, opts vfs.OpenOptions) (vfs.Handle, error) {
-	p := cleanSMBPath(opts.Path)
-	node, lookupErr := b.lookupCaseAware(ctx, p)
+	cleaned := cleanSMBPath(opts.Path)
+	vault := b.capturedVault()
+	rt := b.resolveRoute(cleaned)
+	node, lookupErr := b.lookupCaseAware(ctx, rt)
 	exists := lookupErr == nil
 
 	if lookupErr != nil && !errors.Is(lookupErr, os.ErrNotExist) {
@@ -315,26 +445,26 @@ func (b *smbAranBackend) Open(ctx context.Context, opts vfs.OpenOptions) (vfs.Ha
 	if opts.CreateDir {
 		if exists {
 			if !node.IsDir {
-				return nil, os.ErrExist
+				return nil, wire.NewNTError(wire.StatusNotADirectory)
 			}
 			if opts.Disposition == vfs.DispositionCreate {
 				return nil, os.ErrExist
 			}
-			return &smbAranHandle{b: b, node: *node, isDir: true, path: node.Path}, nil
+			return b.newReadHandle(rt, vault, *node, cleaned, false), nil
 		}
 		if opts.Disposition == vfs.DispositionOpen || opts.Disposition == vfs.DispositionOverwrite {
 			return nil, os.ErrNotExist
 		}
-		if err := b.dav.Mkdir(ctx, p, 0o755); err != nil {
+		if err := rt.dav.Mkdir(ctx, rt.subPath, 0o755); err != nil {
 			return nil, err
 		}
 		now := time.Now().UTC()
-		return &smbAranHandle{
-			b:     b,
-			node:  TreeNode{Name: path.Base(p), Path: p, IsDir: true, UpdatedAt: now},
-			isDir: true,
-			path:  p,
-		}, nil
+		createdNode := TreeNode{Name: path.Base(rt.subPath), Path: rt.subPath, IsDir: true, UpdatedAt: now}
+		return b.newReadHandle(rt, vault, createdNode, cleaned, true), nil
+	}
+
+	if opts.NonDir && exists && node.IsDir {
+		return nil, wire.NewNTError(wire.StatusFileIsADirectory)
 	}
 
 	switch opts.Disposition {
@@ -342,105 +472,160 @@ func (b *smbAranBackend) Open(ctx context.Context, opts vfs.OpenOptions) (vfs.Ha
 		if !exists {
 			return nil, os.ErrNotExist
 		}
-		if node.IsDir {
-			return &smbAranHandle{b: b, node: *node, isDir: true, path: node.Path}, nil
-		}
-		return &smbAranHandle{b: b, node: *node, path: node.Path}, nil
+		return b.newReadHandle(rt, vault, *node, cleaned, false), nil
 
 	case vfs.DispositionCreate:
 		if exists {
 			return nil, os.ErrExist
 		}
-		return b.openWriteHandle(ctx, p, false, nil)
+		return b.openWriteHandle(ctx, rt, vault, cleaned, true, nil)
 
 	case vfs.DispositionOpenIf:
 		if exists {
-			if node.IsDir {
-				return &smbAranHandle{b: b, node: *node, isDir: true, path: node.Path}, nil
-			}
-			return &smbAranHandle{b: b, node: *node, path: node.Path}, nil
+			return b.newReadHandle(rt, vault, *node, cleaned, false), nil
 		}
-		return b.openWriteHandle(ctx, p, false, nil)
+		return b.openWriteHandle(ctx, rt, vault, cleaned, true, nil)
 
 	case vfs.DispositionOverwrite:
 		if !exists {
 			return nil, os.ErrNotExist
 		}
 		if node.IsDir {
-			return nil, os.ErrInvalid
+			return nil, wire.NewNTError(wire.StatusFileIsADirectory)
 		}
-		return b.openWriteHandle(ctx, node.Path, true, nil)
+		return b.openWriteHandle(ctx, rt, vault, cleaned, false, node)
 
 	case vfs.DispositionOverwriteIf, vfs.DispositionSupersede:
 		if exists && node.IsDir {
-			return nil, os.ErrInvalid
+			return nil, wire.NewNTError(wire.StatusFileIsADirectory)
 		}
-		targetPath := p
 		if exists {
-			targetPath = node.Path
+			return b.openWriteHandle(ctx, rt, vault, cleaned, false, node)
 		}
-		return b.openWriteHandle(ctx, targetPath, true, nil)
+		return b.openWriteHandle(ctx, rt, vault, cleaned, true, nil)
 
 	default:
 		if !exists {
 			return nil, os.ErrNotExist
 		}
-		return &smbAranHandle{b: b, node: *node, isDir: node.IsDir, path: node.Path}, nil
+		return b.newReadHandle(rt, vault, *node, cleaned, false), nil
 	}
 }
 
-func (b *smbAranBackend) openWriteHandle(_ context.Context, p string, _ bool, seed []byte) (*smbAranHandle, error) {
+func (b *smbAranBackend) newReadHandle(rt smbRoute, vault string, node TreeNode, smbPath string, created bool) *smbAranHandle {
+	return &smbAranHandle{
+		b:                b,
+		dav:              rt.dav,
+		rawMode:          rt.rawMode,
+		isVirtualRawRoot: rt.isVirtualRawRoot,
+		vault:            vault,
+		node:             node,
+		logicalPath:      node.Path,
+		smbPath:          smbPath,
+		isDir:            node.IsDir,
+		created:          created,
+	}
+}
+
+func (b *smbAranBackend) openWriteHandle(_ context.Context, rt smbRoute, vault, smbPath string, isNew bool, existing *TreeNode) (*smbAranHandle, error) {
 	if !b.srv.allowWrite {
 		return nil, os.ErrPermission
 	}
-	logical, _, err := b.dav.toLogical(p)
-	if err != nil || logical == "/" {
-		return nil, os.ErrInvalid
+	if rt.isVirtualRawRoot || rt.subPath == "/" {
+		return nil, os.ErrPermission
+	}
+	var logical string
+	if existing != nil && existing.Path != "" && existing.Path != "/" {
+		logical = existing.Path
+	} else {
+		var err error
+		logical, _, err = rt.dav.toLogical(rt.subPath)
+		if err != nil || logical == "/" {
+			return nil, os.ErrInvalid
+		}
 	}
 	tmp, err := os.CreateTemp("", "aran-smb-upload-*")
 	if err != nil {
 		return nil, err
 	}
-	if len(seed) > 0 {
-		_, _ = tmp.Write(seed)
-		_, _ = tmp.Seek(0, io.SeekStart)
-	}
 	return &smbAranHandle{
-		b:       b,
-		node:    TreeNode{Name: path.Base(logical), Path: logical, UpdatedAt: time.Now().UTC()},
-		path:    logical,
-		tmp:     tmp,
-		dirty:   true,
-		writable: true,
+		b:           b,
+		dav:         rt.dav,
+		rawMode:     rt.rawMode,
+		vault:       vault,
+		node:        TreeNode{Name: path.Base(logical), Path: logical, UpdatedAt: time.Now().UTC()},
+		logicalPath: logical,
+		smbPath:     smbPath,
+		tmp:         tmp,
+		dirty:       true,
+		writable:    true,
+		created:     isNew,
+		isNew:       isNew,
 	}, nil
 }
 
 type smbAranHandle struct {
-	mu       sync.Mutex
-	b        *smbAranBackend
-	node     TreeNode
-	path     string
-	isDir    bool
-	rawR     *bytes.Reader
-	decR     *aran.Reader
-	tmp      *os.File
-	dirty    bool
-	writable bool
-	closed   bool
+	mu               sync.Mutex
+	b                *smbAranBackend
+	dav              *localWebDAVFS
+	rawMode          bool
+	isVirtualRawRoot bool
+	vault            string
+	node             TreeNode
+	logicalPath      string
+	smbPath          string
+	isDir            bool
+	rawR             *bytes.Reader
+	decR             *aran.Reader
+	tmp              *os.File
+	dirty            bool
+	writable         bool
+	created          bool
+	isNew            bool
+	noReplace        bool
+	closed           bool
 }
 
 var (
-	_ vfs.Handle    = (*smbAranHandle)(nil)
-	_ vfs.Renamer   = (*smbAranHandle)(nil)
-	_ vfs.SetInfoer = (*smbAranHandle)(nil)
+	_ vfs.Handle        = (*smbAranHandle)(nil)
+	_ vfs.HandleRemover = (*smbAranHandle)(nil)
+	_ vfs.Renamer       = (*smbAranHandle)(nil)
+	_ vfs.SetInfoer     = (*smbAranHandle)(nil)
 )
 
+func (h *smbAranHandle) WasCreated() bool {
+	return h.created
+}
+
+func (h *smbAranHandle) RemoveHandle(ctx context.Context) error {
+	if !h.b.srv.allowWrite {
+		return os.ErrPermission
+	}
+	h.mu.Lock()
+	isVirt := h.isVirtualRawRoot
+	vault := h.vault
+	logical := h.logicalPath
+	h.mu.Unlock()
+
+	if isVirt || logical == "" || logical == "/" {
+		return os.ErrPermission
+	}
+	if err := h.b.srv.api.DeleteNode(ctx, vault, logical, true); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return os.ErrNotExist
+		}
+		return err
+	}
+	h.b.srv.InvalidateTreeCache()
+	return nil
+}
+
 func (h *smbAranHandle) ensureReaderLocked(ctx context.Context) error {
-	if h.b.rawMode {
+	if h.rawMode {
 		if h.rawR != nil {
 			return nil
 		}
-		raw, err := h.b.srv.loadManifestCached(ctx, &h.node)
+		raw, err := h.b.srv.loadManifestForVault(ctx, h.vault, &h.node)
 		if err != nil {
 			return err
 		}
@@ -451,7 +636,7 @@ func (h *smbAranHandle) ensureReaderLocked(ctx context.Context) error {
 	if h.decR != nil {
 		return nil
 	}
-	r, err := h.b.srv.openDecryptedReader(ctx, &h.node)
+	r, err := h.b.srv.openDecryptedReaderForVault(ctx, h.vault, &h.node)
 	if err != nil {
 		return err
 	}
@@ -463,21 +648,35 @@ func (h *smbAranHandle) ensureWritableLocked(ctx context.Context) error {
 	if h.tmp != nil {
 		return nil
 	}
-	if !h.b.srv.allowWrite || h.isDir {
+	if !h.b.srv.allowWrite || h.isDir || h.isVirtualRawRoot {
 		return os.ErrPermission
 	}
 	tmp, err := os.CreateTemp("", "aran-smb-rw-*")
 	if err != nil {
 		return err
 	}
-	// Seed existing file content if any
-	if err := h.ensureReaderLocked(ctx); err == nil {
-		if h.b.rawMode && h.rawR != nil {
+	// Seed existing file content from the handle's captured vault.
+	if err := h.ensureReaderLocked(ctx); err != nil {
+		if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrNotFound) {
+			name := tmp.Name()
+			_ = tmp.Close()
+			_ = os.Remove(name)
+			return err
+		}
+	} else {
+		var copyErr error
+		if h.rawMode && h.rawR != nil {
 			_, _ = h.rawR.Seek(0, io.SeekStart)
-			_, _ = io.Copy(tmp, h.rawR)
+			_, copyErr = io.Copy(tmp, h.rawR)
 		} else if h.decR != nil {
 			_, _ = h.decR.Seek(0, io.SeekStart)
-			_, _ = io.Copy(tmp, h.decR)
+			_, copyErr = io.Copy(tmp, h.decR)
+		}
+		if copyErr != nil {
+			name := tmp.Name()
+			_ = tmp.Close()
+			_ = os.Remove(name)
+			return copyErr
 		}
 	}
 	h.tmp = tmp
@@ -487,7 +686,7 @@ func (h *smbAranHandle) ensureWritableLocked(ctx context.Context) error {
 
 func (h *smbAranHandle) Read(ctx context.Context, offset int64, p []byte) (int, error) {
 	if h.isDir {
-		return 0, os.ErrInvalid
+		return 0, wire.NewNTError(wire.StatusFileIsADirectory)
 	}
 	h.mu.Lock()
 	if h.tmp != nil {
@@ -503,7 +702,7 @@ func (h *smbAranHandle) Read(ctx context.Context, offset int64, p []byte) (int, 
 	decR := h.decR
 	h.mu.Unlock()
 
-	if h.b.rawMode {
+	if h.rawMode {
 		return rawR.ReadAt(p, offset)
 	}
 	return decR.ReadAt(p, offset)
@@ -511,7 +710,7 @@ func (h *smbAranHandle) Read(ctx context.Context, offset int64, p []byte) (int, 
 
 func (h *smbAranHandle) Write(ctx context.Context, offset int64, p []byte) (int, error) {
 	if h.isDir {
-		return 0, os.ErrInvalid
+		return 0, wire.NewNTError(wire.StatusFileIsADirectory)
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -528,14 +727,35 @@ func (h *smbAranHandle) Write(ctx context.Context, offset int64, p []byte) (int,
 func (h *smbAranHandle) Stat(_ context.Context) (vfs.FileInfo, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.isVirtualRawRoot {
+		now := time.Now().UTC()
+		attr := smbAttrDirectory
+		if !h.b.srv.allowWrite {
+			attr |= smbAttrReadOnly
+		}
+		return vfs.FileInfo{
+			Name:         "raw",
+			Size:         0,
+			IsDir:        true,
+			Attributes:   attr,
+			CreationTime: now,
+			LastAccess:   now,
+			LastWrite:    now,
+			ChangeTime:   now,
+		}, nil
+	}
 	if h.tmp != nil {
 		st, err := h.tmp.Stat()
 		if err != nil {
 			return vfs.FileInfo{}, err
 		}
 		mod := st.ModTime()
+		name := path.Base(h.logicalPath)
+		if h.rawMode && !strings.HasSuffix(strings.ToLower(name), ".aran") {
+			name += ".Aran"
+		}
 		return vfs.FileInfo{
-			Name:         path.Base(h.path),
+			Name:         name,
 			Size:         st.Size(),
 			IsDir:        false,
 			Attributes:   smbAttrArchive,
@@ -545,21 +765,54 @@ func (h *smbAranHandle) Stat(_ context.Context) (vfs.FileInfo, error) {
 			ChangeTime:   mod,
 		}, nil
 	}
-	return treeNodeToSMBInfo(&h.node, h.b.rawMode, h.b.srv.allowWrite), nil
+	return treeNodeToSMBInfo(&h.node, h.rawMode, h.b.srv.allowWrite), nil
 }
 
 func (h *smbAranHandle) Enumerate(ctx context.Context, pattern string) iter.Seq2[vfs.FileInfo, error] {
 	return func(yield func(vfs.FileInfo, error) bool) {
-		if !h.isDir {
+		h.mu.Lock()
+		isDir := h.isDir
+		dirPath := h.node.Path
+		rawMode := h.rawMode
+		dav := h.dav
+		h.mu.Unlock()
+
+		if !isDir {
 			return
 		}
-		entries, err := h.b.dav.listDirCached(ctx, h.node.Path)
+		entries, err := dav.listDirCached(ctx, dirPath)
 		if err != nil {
 			yield(vfs.FileInfo{}, err)
 			return
 		}
+		injectRaw := !rawMode && !h.b.forceRaw && dirPath == "/" && h.b.currentMode() == "both"
+		if injectRaw {
+			if matchSMBPattern(pattern, "raw") {
+				now := time.Now().UTC()
+				attr := smbAttrDirectory
+				if !h.b.srv.allowWrite {
+					attr |= smbAttrReadOnly
+				}
+				rawFI := vfs.FileInfo{
+					Name:         "raw",
+					Size:         0,
+					IsDir:        true,
+					Attributes:   attr,
+					CreationTime: now,
+					LastAccess:   now,
+					LastWrite:    now,
+					ChangeTime:   now,
+				}
+				if !yield(rawFI, nil) {
+					return
+				}
+			}
+		}
 		for i := range entries {
-			fi := treeNodeToSMBInfo(&entries[i], h.b.rawMode, h.b.srv.allowWrite)
+			if injectRaw && strings.EqualFold(entries[i].Name, "raw") {
+				continue
+			}
+			fi := treeNodeToSMBInfo(&entries[i], rawMode, h.b.srv.allowWrite)
 			if !matchSMBPattern(pattern, fi.Name) {
 				continue
 			}
@@ -570,11 +823,118 @@ func (h *smbAranHandle) Enumerate(ctx context.Context, pattern string) iter.Seq2
 	}
 }
 
-func (h *smbAranHandle) Rename(ctx context.Context, newPath string, _ bool) error {
-	if !h.b.srv.allowWrite {
+func (h *smbAranHandle) existsRemoteUncached(ctx context.Context, vault, logical string) (bool, error) {
+	parent, base := protocol.SplitPath(logical)
+	entries, err := h.b.srv.api.ListTree(ctx, vault, parent, false)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	for i := range entries {
+		if strings.EqualFold(entries[i].Name, base) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (h *smbAranHandle) Rename(ctx context.Context, newPath string, replaceIfExists bool) error {
+	if !h.b.srv.allowWrite || h.isVirtualRawRoot {
 		return os.ErrPermission
 	}
-	return h.b.dav.Rename(ctx, h.path, cleanSMBPath(newPath))
+	cleanedNew := cleanSMBPath(newPath)
+	dstRoute := h.b.resolveRoute(cleanedNew)
+	if dstRoute.isVirtualRawRoot || dstRoute.subPath == "/" || dstRoute.rawMode != h.rawMode {
+		return os.ErrInvalid
+	}
+	dstLogical, _, err := dstRoute.dav.toLogical(dstRoute.subPath)
+	if err != nil || dstLogical == "/" {
+		return os.ErrInvalid
+	}
+
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
+	if !replaceIfExists && !strings.EqualFold(dstLogical, h.logicalPath) {
+		exists, checkErr := h.existsRemoteUncached(ctx, h.vault, dstLogical)
+		if checkErr != nil {
+			return checkErr
+		}
+		if exists {
+			return os.ErrExist
+		}
+	}
+
+	// If this handle created a brand-new uncommitted file:
+	// - In decrypted mode, commit & atomically MoveNode with overwrite=replaceIfExists so the server
+	//   enforces no-replace atomically even under concurrent writers.
+	// - In raw mode with empty temp file (not yet valid JSON), retarget and enforce noReplace at Close.
+	if h.isNew && h.tmp != nil {
+		st, statErr := h.tmp.Stat()
+		if !h.rawMode || (statErr == nil && st.Size() > 0) {
+			if _, err := h.tmp.Seek(0, io.SeekStart); err != nil {
+				return err
+			}
+			if err := h.b.srv.commitFileToVault(ctx, h.vault, h.logicalPath, h.rawMode, h.tmp); err != nil {
+				return err
+			}
+			if err := h.b.srv.api.MoveNode(ctx, h.vault, h.logicalPath, dstLogical, replaceIfExists); err != nil {
+				_ = h.b.srv.api.DeleteNode(ctx, h.vault, h.logicalPath, false)
+				h.b.srv.InvalidateTreeCache()
+				if errors.Is(err, ErrConflict) {
+					return os.ErrExist
+				}
+				if errors.Is(err, ErrNotFound) {
+					return os.ErrNotExist
+				}
+				return err
+			}
+			h.b.srv.InvalidateTreeCache()
+			h.isNew = false
+			h.dirty = false
+			h.noReplace = false
+			h.logicalPath = dstLogical
+			h.smbPath = cleanedNew
+			h.node.Path = dstLogical
+			h.node.Name = path.Base(dstLogical)
+			return nil
+		}
+		h.noReplace = !replaceIfExists
+		h.logicalPath = dstLogical
+		h.smbPath = cleanedNew
+		h.node.Path = dstLogical
+		h.node.Name = path.Base(dstLogical)
+		return nil
+	}
+
+	// Flush pending edits before moving the remote node so Close() won't commit to the stale path.
+	if h.tmp != nil && h.dirty {
+		if _, err := h.tmp.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		if err := h.b.srv.commitFileToVault(ctx, h.vault, h.logicalPath, h.rawMode, h.tmp); err != nil {
+			return err
+		}
+		h.dirty = false
+	}
+
+	if err := h.b.srv.api.MoveNode(ctx, h.vault, h.logicalPath, dstLogical, replaceIfExists); err != nil {
+		if errors.Is(err, ErrConflict) {
+			return os.ErrExist
+		}
+		if errors.Is(err, ErrNotFound) {
+			return os.ErrNotExist
+		}
+		return err
+	}
+	h.b.srv.InvalidateTreeCache()
+	h.logicalPath = dstLogical
+	h.smbPath = cleanedNew
+	h.node.Path = dstLogical
+	h.node.Name = path.Base(dstLogical)
+	return nil
 }
 
 func (h *smbAranHandle) SetInfo(ctx context.Context, info *vfs.SetInfoRequest) error {
@@ -606,6 +966,10 @@ func (h *smbAranHandle) Close(ctx context.Context) error {
 	h.decR = nil
 	tmp := h.tmp
 	dirty := h.dirty
+	noReplace := h.noReplace
+	logical := h.logicalPath
+	vault := h.vault
+	dav := h.dav
 	h.tmp = nil
 	h.mu.Unlock()
 
@@ -614,11 +978,28 @@ func (h *smbAranHandle) Close(ctx context.Context) error {
 	}
 	if tmp != nil {
 		if dirty {
+			if noReplace {
+				exists, checkErr := h.existsRemoteUncached(ctx, vault, logical)
+				if checkErr != nil {
+					name := tmp.Name()
+					_ = tmp.Close()
+					_ = os.Remove(name)
+					return checkErr
+				}
+				if exists {
+					name := tmp.Name()
+					_ = tmp.Close()
+					_ = os.Remove(name)
+					return os.ErrExist
+				}
+			}
 			lw := &localWriteFile{
-				fs:      h.b.dav,
-				ctx:     ctx,
-				logical: h.path,
-				tmp:     tmp,
+				fs:          dav,
+				ctx:         ctx,
+				vault:       vault,
+				logical:     logical,
+				tmp:         tmp,
+				expectedLen: -1,
 			}
 			return lw.Close()
 		}
@@ -639,11 +1020,15 @@ func treeNodeToSMBInfo(n *TreeNode, rawMode, allowWrite bool) vfs.FileInfo {
 		if n.Path == "/" {
 			name = ""
 		}
+		attr := smbAttrDirectory
+		if !allowWrite {
+			attr |= smbAttrReadOnly
+		}
 		return vfs.FileInfo{
 			Name:         name,
 			Size:         0,
 			IsDir:        true,
-			Attributes:   smbAttrDirectory,
+			Attributes:   attr,
 			CreationTime: mod,
 			LastAccess:   mod,
 			LastWrite:    mod,

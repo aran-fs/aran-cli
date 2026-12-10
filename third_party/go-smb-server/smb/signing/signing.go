@@ -121,9 +121,14 @@ func Sign(msg []byte, key []byte, algo Algorithm) error {
 	var sig [16]byte
 	switch algo {
 	case AlgoHMACSHA256:
+		orig := [16]byte(msg[48:64])
+		for i := 48; i < 64; i++ {
+			msg[i] = 0
+		}
 		mac := hmac.New(sha256.New, key)
 		mac.Write(msg)
 		copy(sig[:], mac.Sum(nil)[:16])
+		copy(msg[48:64], orig[:])
 	case AlgoAESCMAC:
 		s, err := NewSigner(key, algo)
 		if err != nil {
@@ -150,7 +155,9 @@ func Verify(msg []byte, key []byte, algo Algorithm) (bool, error) {
 	if err := Sign(msg, key, algo); err != nil {
 		return false, err
 	}
-	return constantEqual(want[:], msg[48:64]), nil
+	ok := constantEqual(want[:], msg[48:64])
+	copy(msg[48:64], want[:])
+	return ok, nil
 }
 
 func constantEqual(a, b []byte) bool {

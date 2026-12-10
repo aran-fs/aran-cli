@@ -149,3 +149,50 @@ func TestNTOWFv2KnownVector(t *testing.T) {
 		t.Fatal("NTOWFv2 collision across passwords")
 	}
 }
+
+func TestRawNTLMSSPHandshakeMatchesLibSMB2(t *testing.T) {
+	// Raw NTLMSSP NEGOTIATE_MESSAGE (no SPNEGO wrapper), as sent by libsmb2 (VLC / OPlayer / Kodi).
+	neg := make([]byte, 32)
+	copy(neg[0:8], Signature[:])
+	binary.LittleEndian.PutUint32(neg[8:12], MsgNegotiate)
+	binary.LittleEndian.PutUint32(neg[12:16], serverChallengeFlags)
+
+	// 1. Guest mode
+	guestAuth := NewGuestServer("ARAN")()
+	r1, err := guestAuth.Accept(context.Background(), neg)
+	if err != nil {
+		t.Fatalf("guest negotiate: %v", err)
+	}
+	if !isNTLMSSP(r1.OutputToken) {
+		t.Fatalf("guest challenge must be raw NTLMSSP (not SPNEGO), got prefix %x", r1.OutputToken[:min(8, len(r1.OutputToken))])
+	}
+	if binary.LittleEndian.Uint32(r1.OutputToken[8:12]) != MsgChallenge {
+		t.Fatalf("guest challenge msgType = %d, want %d", binary.LittleEndian.Uint32(r1.OutputToken[8:12]), MsgChallenge)
+	}
+	authDummy := make([]byte, 64)
+	copy(authDummy[0:8], Signature[:])
+	binary.LittleEndian.PutUint32(authDummy[8:12], MsgAuthenticate)
+	r2, err := guestAuth.Accept(context.Background(), authDummy)
+	if err != nil || r2.Identity == nil || len(r2.OutputToken) != 0 {
+		t.Fatalf("guest authenticate: err=%v id=%+v tokenLen=%d", err, r2.Identity, len(r2.OutputToken))
+	}
+
+	// 2. Authenticated NTLMv2 mode
+	const user, domain, pass = "alice", "WORKGROUP", "secret"
+	lookup := &staticLookup{keys: map[string][]byte{domain + "\\" + user: NTOWFv2(pass, user, domain)}}
+	srvAuth := NewServer(lookup, "ARAN")()
+	s1, err := srvAuth.Accept(context.Background(), neg)
+	if err != nil {
+		t.Fatalf("ntlm negotiate: %v", err)
+	}
+	if !isNTLMSSP(s1.OutputToken) {
+		t.Fatalf("ntlm challenge must be raw NTLMSSP (not SPNEGO), got prefix %x", s1.OutputToken[:min(8, len(s1.OutputToken))])
+	}
+	var srvChallenge [8]byte
+	copy(srvChallenge[:], s1.OutputToken[24:32])
+	authMsg := buildAuthenticateClient(t, pass, user, domain, srvChallenge)
+	s2, err := srvAuth.Accept(context.Background(), authMsg)
+	if err != nil || s2.Identity == nil || s2.Identity.Username != user || len(s2.OutputToken) != 0 {
+		t.Fatalf("ntlm authenticate: err=%v id=%+v tokenLen=%d", err, s2.Identity, len(s2.OutputToken))
+	}
+}

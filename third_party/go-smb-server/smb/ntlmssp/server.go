@@ -21,6 +21,7 @@ type ServerAuthenticator struct {
 	lookup CredentialLookup
 
 	stage      int
+	useSPNEGO  bool
 	challenge  [8]byte
 	targetName string
 	negotiate  []byte
@@ -39,6 +40,7 @@ func NewServer(lookup CredentialLookup, serverName string) auth.Factory {
 // while accepting any credentials (including anonymous/guest) without password verification.
 type GuestServerAuthenticator struct {
 	stage      int
+	useSPNEGO  bool
 	challenge  [8]byte
 	targetName string
 }
@@ -55,11 +57,18 @@ func (g *GuestServerAuthenticator) Accept(_ context.Context, token []byte) (auth
 		g.stage = 2
 		return auth.AcceptResult{Identity: &auth.Identity{Username: "guest"}}, nil
 	}
+	rawInput := isNTLMSSP(token)
+	if g.stage == 0 {
+		g.useSPNEGO = !rawInput
+	}
 	msg, err := UnwrapSPNEGOToken(token)
 	if err != nil {
 		// Fallback: accept as guest if client sent a non-NTLMSSP anonymous token.
 		g.stage = 2
-		acceptToken, _ := WrapSPNEGOAccept()
+		var acceptToken []byte
+		if g.useSPNEGO {
+			acceptToken, _ = WrapSPNEGOAccept()
+		}
 		return auth.AcceptResult{Identity: &auth.Identity{Username: "guest"}, OutputToken: acceptToken}, nil
 	}
 	switch g.stage {
@@ -67,7 +76,10 @@ func (g *GuestServerAuthenticator) Accept(_ context.Context, token []byte) (auth
 		if _, err := ParseNegotiateMessage(msg); err != nil {
 			// If client jumped straight to authenticate or another token, accept as guest.
 			g.stage = 2
-			acceptToken, _ := WrapSPNEGOAccept()
+			var acceptToken []byte
+			if g.useSPNEGO {
+				acceptToken, _ = WrapSPNEGOAccept()
+			}
 			return auth.AcceptResult{Identity: &auth.Identity{Username: "guest"}, OutputToken: acceptToken}, nil
 		}
 		if _, err := rand.Read(g.challenge[:]); err != nil {
@@ -84,16 +96,23 @@ func (g *GuestServerAuthenticator) Accept(_ context.Context, token []byte) (auth
 		if err != nil {
 			return auth.AcceptResult{}, err
 		}
-		out, err := WrapSPNEGOChallenge(body)
-		if err != nil {
-			return auth.AcceptResult{}, err
+		out := body
+		if g.useSPNEGO {
+			out, err = WrapSPNEGOChallenge(body)
+			if err != nil {
+				return auth.AcceptResult{}, err
+			}
 		}
 		return auth.AcceptResult{OutputToken: out}, nil
 	case 1:
 		g.stage = 2
-		acceptToken, err := WrapSPNEGOAccept()
-		if err != nil {
-			return auth.AcceptResult{}, fmt.Errorf("ntlmssp: wrap accept: %w", err)
+		var acceptToken []byte
+		if g.useSPNEGO {
+			var err error
+			acceptToken, err = WrapSPNEGOAccept()
+			if err != nil {
+				return auth.AcceptResult{}, fmt.Errorf("ntlmssp: wrap accept: %w", err)
+			}
 		}
 		return auth.AcceptResult{
 			Identity:    &auth.Identity{Username: "guest"},
@@ -105,6 +124,9 @@ func (g *GuestServerAuthenticator) Accept(_ context.Context, token []byte) (auth
 }
 
 func (s *ServerAuthenticator) Accept(ctx context.Context, token []byte) (auth.AcceptResult, error) {
+	if s.stage == 0 {
+		s.useSPNEGO = !isNTLMSSP(token)
+	}
 	msg, err := UnwrapSPNEGOToken(token)
 	if err != nil {
 		return auth.AcceptResult{}, fmt.Errorf("ntlmssp: unwrap spnego: %w", err)
@@ -140,9 +162,12 @@ func (s *ServerAuthenticator) handleNegotiate(msg []byte) (auth.AcceptResult, er
 	if err != nil {
 		return auth.AcceptResult{}, err
 	}
-	out, err := WrapSPNEGOChallenge(body)
-	if err != nil {
-		return auth.AcceptResult{}, err
+	out := body
+	if s.useSPNEGO {
+		out, err = WrapSPNEGOChallenge(body)
+		if err != nil {
+			return auth.AcceptResult{}, err
+		}
 	}
 	return auth.AcceptResult{OutputToken: out}, nil
 }
@@ -179,9 +204,12 @@ func (s *ServerAuthenticator) handleAuthenticate(ctx context.Context, msg []byte
 		Username: s.user,
 		Domain:   s.domain,
 	}
-	acceptToken, err := WrapSPNEGOAccept()
-	if err != nil {
-		return auth.AcceptResult{}, fmt.Errorf("ntlmssp: wrap accept: %w", err)
+	var acceptToken []byte
+	if s.useSPNEGO {
+		acceptToken, err = WrapSPNEGOAccept()
+		if err != nil {
+			return auth.AcceptResult{}, fmt.Errorf("ntlmssp: wrap accept: %w", err)
+		}
 	}
 	return auth.AcceptResult{Identity: ident, SessionKey: sessionKey, OutputToken: acceptToken}, nil
 }

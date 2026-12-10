@@ -17,7 +17,8 @@ const (
 )
 
 const (
-	FileDirectoryFile uint32 = 0x00000001
+	FileDirectoryFile    uint32 = 0x00000001
+	FileNonDirectoryFile uint32 = 0x00000040
 )
 
 const (
@@ -307,6 +308,7 @@ const (
 // FileInfoClass values for sets (MS-FSCC section 2.4).
 const (
 	FileDispositionInformation uint8 = 0x0D
+	FileAllocationInformation  uint8 = 0x13
 	FileEndOfFileInformation   uint8 = 0x14
 	FileRenameInformation      uint8 = 0x0A
 )

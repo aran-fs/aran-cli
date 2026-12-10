@@ -935,7 +935,7 @@
 
       <div class="card">
         <h3>SMB2/3 (Samba) 与 NFSv3 本地协议服务</h3>
-        <p class="muted" style="margin:0 0 12px">热生效开启后可直接通过 SMB（共享名 <code>aran</code> / <code>aran-raw</code>）或 NFSv3（导出 <code>/</code>）供多端与媒体播放器访问。</p>
+        <p class="muted" style="margin:0 0 12px">热生效开启后可直接通过 SMB（共享 <code>aran</code>，内含 <code>/</code> 解密根目录与 <code>/raw</code> 原始 .Aran 目录；局域网监听时自动开启 mDNS 发现）或 NFSv3（导出 <code>/</code>）供多端与媒体播放器访问。</p>
         <div class="toggle-row">
           <label class="switch-label"><input type="checkbox" id="cSMBEnabled" /> <strong>启用 SMB2/3 (Samba) 服务</strong></label>
           <label class="switch-label"><input type="checkbox" id="cNFSEnabled" /> <strong>启用 NFSv3 服务</strong></label>

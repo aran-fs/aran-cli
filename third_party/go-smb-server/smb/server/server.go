@@ -30,19 +30,21 @@ const (
 )
 
 type Server struct {
-	addr        string
-	authFactory auth.Factory
-	shares      []vfs.Share
-	shareByName map[string]vfs.Share
-	dialect     uint16
-	maxTransact uint32
-	maxRead     uint32
-	maxWrite    uint32
-	maxCredits  uint32
-	requireEnc  bool
-	log         *slog.Logger
-	guid        [16]byte
-	startTime   time.Time
+	addr         string
+	authFactory  auth.Factory
+	shares       []vfs.Share
+	hiddenShares []vfs.Share
+	shareByName  map[string]vfs.Share
+	shareAliases map[string]string
+	dialect      uint16
+	maxTransact  uint32
+	maxRead      uint32
+	maxWrite     uint32
+	maxCredits   uint32
+	requireEnc   bool
+	log          *slog.Logger
+	guid         [16]byte
+	startTime    time.Time
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -56,6 +58,19 @@ func WithAuth(f auth.Factory) Option { return func(s *Server) { s.authFactory = 
 
 func WithShares(shares ...vfs.Share) Option {
 	return func(s *Server) { s.shares = append(s.shares, shares...) }
+}
+
+func WithHiddenShares(shares ...vfs.Share) Option {
+	return func(s *Server) { s.hiddenShares = append(s.hiddenShares, shares...) }
+}
+
+func WithShareAlias(alias, target string) Option {
+	return func(s *Server) {
+		if s.shareAliases == nil {
+			s.shareAliases = make(map[string]string)
+		}
+		s.shareAliases[strings.ToLower(strings.TrimSpace(alias))] = strings.ToLower(strings.TrimSpace(target))
+	}
 }
 
 func WithLogger(l *slog.Logger) Option { return func(s *Server) { s.log = l } }
@@ -86,9 +101,20 @@ func New(opts ...Option) (*Server, error) {
 	if s.authFactory == nil {
 		s.authFactory = auth.AlwaysAllowFactory()
 	}
-	s.shareByName = make(map[string]vfs.Share, len(s.shares))
+	s.shareByName = make(map[string]vfs.Share, len(s.shares)+len(s.hiddenShares)+len(s.shareAliases))
 	for _, sh := range s.shares {
 		s.shareByName[strings.ToLower(sh.Name())] = sh
+	}
+	for _, sh := range s.hiddenShares {
+		s.shareByName[strings.ToLower(sh.Name())] = sh
+	}
+	for alias, target := range s.shareAliases {
+		if alias == "" {
+			continue
+		}
+		if sh, ok := s.shareByName[target]; ok {
+			s.shareByName[alias] = sh
+		}
 	}
 
 	if _, ok := s.shareByName["ipc$"]; !ok {
@@ -115,6 +141,10 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("server: listen %s: %w", s.addr, err)
 	}
+	return s.Serve(ctx, ln)
+}
+
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	s.mu.Lock()
 	s.listener = ln
 	s.mu.Unlock()
@@ -187,6 +217,7 @@ type openHandle struct {
 	fileId        [16]byte
 	path          string
 	deletePending bool
+	enumStarted   bool
 	enumDone      bool
 	enumOffset    int
 	enumMu        sync.Mutex
@@ -386,24 +417,50 @@ func (c *conn) drainAsync() {
 }
 
 func (c *conn) handleMessage(ctx context.Context, msg []byte) {
+	type respEntry struct {
+		start   int
+		end     int
+		sessID  uint64
+		cmd     uint16
+		preauth bool
+	}
+
 	off := 0
 	first := true
 	chainFailed := false
 	lastStatus := uint32(wire.StatusSuccess)
+	var lastSessionId uint64
+	var lastTreeId uint32
 	var lastFileId [16]byte
 	prevRespStart := -1
+	var entries []respEntry
 
 	for off+wire.HeaderSize <= len(msg) {
-		sub := msg[off:]
 		var hdr wire.Header
-		if err := hdr.Parse(sub); err != nil {
+		if err := hdr.Parse(msg[off:]); err != nil {
 			c.log.Debug("bad header in compound", "err", err)
 			return
 		}
+		nextCmd := hdr.NextCommand
+		subEnd := len(msg)
+		if nextCmd != 0 {
+			if int(nextCmd) < wire.HeaderSize || off+int(nextCmd) > len(msg) {
+				c.log.Debug("bad NextCommand in compound", "next", nextCmd)
+				return
+			}
+			subEnd = off + int(nextCmd)
+		}
+		sub := msg[off:subEnd]
+
 		related := hdr.Flags&wire.FlagRelatedOps != 0 && !first
-		if related {
-			if fo := fileIdOffset(hdr.Command); fo >= 0 && fo+16 <= len(sub) {
-				copy(sub[fo:fo+16], lastFileId[:])
+		if !related {
+			chainFailed = false
+		} else {
+			if hdr.SessionId == ^uint64(0) {
+				hdr.SessionId = lastSessionId
+			}
+			if hdr.TreeId == ^uint32(0) {
+				hdr.TreeId = lastTreeId
 			}
 		}
 
@@ -427,24 +484,10 @@ func (c *conn) handleMessage(ctx context.Context, msg []byte) {
 			}
 		}
 
-		if hdr.Command == wire.CmdChangeNotify && !chainFailed {
-			sess := c.getSession(hdr.SessionId)
-			var trCN *tree
-			if sess != nil {
-				trCN = sess.getTree(hdr.TreeId)
-			}
-			status, pending := c.handleChangeNotify(ctx, sub, &hdr, trCN)
-			if pending {
-				first = false
-				if hdr.NextCommand == 0 {
-					break
-				}
-				off += int(hdr.NextCommand)
-				continue
-			}
-			lastStatus = status
-			if status != wire.StatusSuccess && status != wire.StatusMoreProcessingRequired {
-				chainFailed = true
+		// Patch related FileId AFTER verifying the incoming signature over the unmodified sub-message.
+		if related && !chainFailed {
+			if fo := fileIdOffset(hdr.Command); fo >= 0 && fo+16 <= len(sub) {
+				copy(sub[fo:fo+16], lastFileId[:])
 			}
 		}
 
@@ -454,14 +497,60 @@ func (c *conn) handleMessage(ctx context.Context, msg []byte) {
 			}
 			delta := uint32(len(c.out) - prevRespStart)
 			binary.LittleEndian.PutUint32(c.out[prevRespStart+20:prevRespStart+24], delta)
+			entries[len(entries)-1].end = len(c.out)
 		}
 		respStart := len(c.out)
+
+		if hdr.Command == wire.CmdChangeNotify && !chainFailed {
+			sess := c.getSession(hdr.SessionId)
+			if sess == nil || !sess.authenticated {
+				c.out = append(c.out, make([]byte, wire.HeaderSize)...)
+				status := c.errBody(wire.StatusUserSessionDeleted)
+				lastStatus = status
+				chainFailed = true
+				c.encodeResponseHeader(respStart, &hdr, status, related)
+				entries = append(entries, respEntry{start: respStart, sessID: hdr.SessionId, cmd: hdr.Command})
+				prevRespStart = respStart
+				first = false
+				if nextCmd == 0 {
+					break
+				}
+				off += int(nextCmd)
+				continue
+			}
+			trCN := sess.getTree(hdr.TreeId)
+			status, pending := c.handleChangeNotify(ctx, sub, &hdr, trCN)
+			if pending {
+				entries = append(entries, respEntry{start: respStart, sessID: hdr.SessionId, cmd: hdr.Command})
+				prevRespStart = respStart
+				first = false
+				if nextCmd == 0 {
+					break
+				}
+				off += int(nextCmd)
+				continue
+			}
+			c.out = append(c.out, make([]byte, wire.HeaderSize)...)
+			status = c.errBody(status)
+			lastStatus = status
+			chainFailed = true
+			c.encodeResponseHeader(respStart, &hdr, status, related)
+			entries = append(entries, respEntry{start: respStart, sessID: hdr.SessionId, cmd: hdr.Command})
+			prevRespStart = respStart
+			first = false
+			if nextCmd == 0 {
+				break
+			}
+			off += int(nextCmd)
+			continue
+		}
+
 		c.out = append(c.out, make([]byte, wire.HeaderSize)...)
 
 		var status uint32
 		switch {
 		case chainFailed:
-			status = lastStatus
+			status = c.errBody(lastStatus)
 		case hdr.Command == wire.CmdCancel:
 			status = c.handleCancel(sub, &hdr)
 		default:
@@ -470,55 +559,78 @@ func (c *conn) handleMessage(ctx context.Context, msg []byte) {
 		lastStatus = status
 		if status != wire.StatusSuccess && status != wire.StatusMoreProcessingRequired {
 			chainFailed = true
-		}
-
-		grant := c.srv.maxCredits - c.creditBalance
-		c.creditBalance += grant
-		if grant > 0xFFFF {
-			hdr.Credit = 0xFFFF
 		} else {
-			hdr.Credit = uint16(grant)
+			lastSessionId = hdr.SessionId
+			lastTreeId = hdr.TreeId
 		}
 
-		hdr.Flags |= wire.FlagServerToRedir
-		if !first {
-			hdr.Flags |= wire.FlagRelatedOps
-		}
-		hdr.Flags &^= wire.FlagAsyncCommand
-		hdr.Status = status
-		hdr.EncodeAt(c.out[respStart:])
+		c.encodeResponseHeader(respStart, &hdr, status, related)
+		entries = append(entries, respEntry{
+			start:   respStart,
+			sessID:  hdr.SessionId,
+			cmd:     hdr.Command,
+			preauth: hdr.Command == wire.CmdNegotiate || hdr.Command == wire.CmdSessionSetup,
+		})
 
-		if hdr.Command == wire.CmdNegotiate || hdr.Command == wire.CmdSessionSetup {
-			c.updatePreauth(c.out[respStart:])
+		prevRespStart = respStart
+		first = false
+		if nextCmd == 0 {
+			break
 		}
+		off += int(nextCmd)
+	}
 
-		if sess := c.getSession(hdr.SessionId); sess != nil && sess.signingKey != nil {
-			encrypting := sess.requireEncrypt && hdr.Command != wire.CmdNegotiate && hdr.Command != wire.CmdSessionSetup
+	if len(entries) > 0 {
+		entries[len(entries)-1].end = len(c.out)
+	}
+	for _, e := range entries {
+		subResp := c.out[e.start:e.end]
+		if e.preauth {
+			c.updatePreauth(subResp)
+		}
+		if sess := c.getSession(e.sessID); sess != nil && sess.signingKey != nil {
+			encrypting := sess.requireEncrypt && e.cmd != wire.CmdNegotiate && e.cmd != wire.CmdSessionSetup
 			if !encrypting {
-				subResp := c.out[respStart:]
-				hdr.Flags |= wire.FlagSigned
-				binary.LittleEndian.PutUint32(subResp[16:20], hdr.Flags)
+				flags := binary.LittleEndian.Uint32(subResp[16:20]) | wire.FlagSigned
+				binary.LittleEndian.PutUint32(subResp[16:20], flags)
 				if err := signing.Sign(subResp, sess.signingKey, sess.signingAlgo); err != nil {
 					c.log.Debug("sign response failed", "err", err)
 				}
 			}
 		}
-
-		prevRespStart = respStart
-		first = false
-		if hdr.NextCommand == 0 {
-			break
-		}
-		off += int(hdr.NextCommand)
 	}
+}
+
+func (c *conn) encodeResponseHeader(respStart int, hdr *wire.Header, status uint32, related bool) {
+	grant := c.srv.maxCredits - c.creditBalance
+	c.creditBalance += grant
+	if grant > 0xFFFF {
+		hdr.Credit = 0xFFFF
+	} else {
+		hdr.Credit = uint16(grant)
+	}
+	hdr.Flags |= wire.FlagServerToRedir
+	if related {
+		hdr.Flags |= wire.FlagRelatedOps
+	} else {
+		hdr.Flags &^= wire.FlagRelatedOps
+	}
+	hdr.Flags &^= wire.FlagAsyncCommand
+	hdr.Flags &^= wire.FlagSigned
+	hdr.NextCommand = 0
+	hdr.Status = status
+	hdr.Signature = [16]byte{}
+	hdr.EncodeAt(c.out[respStart:])
 }
 
 func fileIdOffset(cmd uint16) int {
 	switch cmd {
-	case wire.CmdClose, wire.CmdFlush, wire.CmdQueryDirectory, wire.CmdQueryInfo, wire.CmdSetInfo:
+	case wire.CmdClose, wire.CmdFlush, wire.CmdQueryDirectory, wire.CmdLock, wire.CmdIoctl, wire.CmdChangeNotify:
 		return 64 + 8
-	case wire.CmdRead, wire.CmdWrite, wire.CmdLock, wire.CmdIoctl:
+	case wire.CmdRead, wire.CmdWrite, wire.CmdSetInfo:
 		return 64 + 16
+	case wire.CmdQueryInfo:
+		return 64 + 24
 	default:
 		return -1
 	}

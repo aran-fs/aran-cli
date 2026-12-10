@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -26,25 +27,27 @@ func NewPipeBackend() *PipeBackend {
 
 func (b *PipeBackend) Register(name string, h PipeHandler) {
 	b.mu.Lock()
-	b.handlers[name] = h
+	b.handlers[strings.ToLower(strings.TrimSpace(name))] = h
 	b.mu.Unlock()
 }
 
 func (b *PipeBackend) Open(ctx context.Context, opts OpenOptions) (Handle, error) {
 	b.mu.Lock()
-	path := opts.Path
-	path = strings.TrimPrefix(path, "\\")
-	path = strings.TrimPrefix(path, "PIPE\\")
-	handler, ok := b.handlers[path]
+	p := strings.ReplaceAll(strings.TrimSpace(opts.Path), "/", "\\")
+	p = strings.TrimLeft(p, "\\")
+	if len(p) >= 5 && strings.EqualFold(p[:5], "pipe\\") {
+		p = p[5:]
+	}
+	handler, ok := b.handlers[strings.ToLower(p)]
 	b.mu.Unlock()
 	if !ok {
-		return nil, fmt.Errorf("vfs: pipe %q not found", path)
+		return nil, fmt.Errorf("vfs: pipe %q: %w", p, os.ErrNotExist)
 	}
 	h := &pipeHandle{
 		handler: handler,
-		name:    path,
+		name:    p,
 		info: FileInfo{
-			Name:         path,
+			Name:         p,
 			CreationTime: time.Now(),
 			LastWrite:    time.Now(),
 			LastAccess:   time.Now(),
@@ -94,13 +97,17 @@ func (h *pipeHandle) Read(ctx context.Context, offset int64, p []byte) (int, err
 
 	if input != nil {
 		data = h.handler(input)
+		h.mu.Lock()
+		h.readBuf = data
+		h.readPos = 0
+		h.mu.Unlock()
 	}
 
 	if len(data) == 0 {
 		return 0, io.EOF
 	}
-	n := copy(p, data[h.readPos:])
 	h.mu.Lock()
+	n := copy(p, data[h.readPos:])
 	h.readPos += n
 	h.mu.Unlock()
 	return n, nil
@@ -164,9 +171,10 @@ var srvsvcUUID = [16]byte{
 }
 
 const (
-	srvsvcShareTypeDisk  uint32 = 0
-	srvsvcShareTypePrint uint32 = 1
-	srvsvcShareTypeIPC   uint32 = 3
+	srvsvcShareTypeDisk      uint32 = 0
+	srvsvcShareTypePrint     uint32 = 1
+	srvsvcShareTypeIPC       uint32 = 3
+	srvsvcShareTypeIPCHidden uint32 = 0x80000003
 )
 
 func SrvsvcHandler(shares [][2]string) PipeHandler {
@@ -201,35 +209,37 @@ func handleSrvsvcRPC(body []byte, shares [][2]string) []byte {
 }
 
 func buildBindAck(callID uint32) []byte {
-	b := make([]byte, 56)
+	secAddr := "\\PIPE\\srvsvc\x00"
+	secAddrLen := len(secAddr) // 13 bytes
+	// After 2-byte length + 13-byte secAddr = 15 bytes, pad 1 byte to 4-byte boundary -> 16 bytes
+	secAddrPad := (4 - ((2 + secAddrLen) & 3)) & 3
+	// Header(16) + MaxXmit(2) + MaxRecv(2) + AssocGroup(4) + SecAddrLen(2) + SecAddr + Pad + ResultList(4+24)
+	resultOff := 24 + 2 + secAddrLen + secAddrPad
+	total := resultOff + 28
+	b := make([]byte, total)
 	b[0] = 5
 	b[1] = 0
 	b[2] = 0x0C
 	b[3] = 0x03
 	b[4], b[5], b[6], b[7] = 0x10, 0x00, 0x00, 0x00
-	putLE16(b[8:10], 56)
+	putLE16(b[8:10], uint16(total))
 	putLE16(b[10:12], 0)
 	putLE32(b[12:16], callID)
 	putLE16(b[16:18], 5840)
 	putLE16(b[18:20], 5840)
 	putLE32(b[20:24], 0x000053b6)
 
-	putLE16(b[24:26], 0)
-	putLE16(b[26:28], 40)
+	putLE16(b[24:26], uint16(secAddrLen))
+	copy(b[26:26+secAddrLen], secAddr)
 
-	putLE32(b[28:32], 1)
-
-	b[32] = 0
-	b[33] = 0
-	b[34] = 0
-	b[35] = 0
-
+	putLE32(b[resultOff:resultOff+4], 1) // n_results = 1
+	// result = 0 (acceptance), reason = 0
 	tsUUID := [16]byte{
 		0x04, 0x5d, 0x88, 0x8a, 0xeb, 0x1c, 0xc9, 0x11,
 		0x9f, 0xe8, 0x08, 0x00, 0x2b, 0x10, 0x48, 0x60,
 	}
-	copy(b[36:52], tsUUID[:])
-	putLE32(b[52:56], 2)
+	copy(b[resultOff+8:resultOff+24], tsUUID[:])
+	putLE32(b[resultOff+24:resultOff+28], 2)
 
 	return b
 }
@@ -296,22 +306,28 @@ func buildNetrShareEnumResponse(shares [][2]string) []byte {
 
 	n := uint32(len(shares))
 
+	// SHARE_ENUM_STRUCT (MS-SRVS 2.2.4.38):
+	// Level = 1, Union switch = 1, Level1 pointer referent ID.
 	addU32(1)
 	addU32(1)
 	ctrRef := nextRef()
 	addU32(ctrRef)
 
-	addU32(0)
-	addU32(0)
-
+	// SHARE_INFO_1_CONTAINER (MS-SRVS 2.2.4.33):
+	// EntriesRead, Buffer pointer referent ID.
 	addU32(n)
 	bufRef := nextRef()
 	addU32(bufRef)
 
+	// Conformant array of SHARE_INFO_1 (MaxCount = n).
 	addU32(n)
-	for range shares {
+	for _, sh := range shares {
+		shareType := srvsvcShareTypeDisk
+		if strings.EqualFold(sh[0], "IPC$") {
+			shareType = srvsvcShareTypeIPCHidden
+		}
 		addU32(nextRef())
-		addU32(srvsvcShareTypeDisk)
+		addU32(shareType)
 		addU32(nextRef())
 	}
 
@@ -320,7 +336,10 @@ func buildNetrShareEnumResponse(shares [][2]string) []byte {
 		addStr(sh[1])
 	}
 
+	// [out] TotalEntries, [in, out, unique] ResumeHandle (NULL), WERROR status (ERROR_SUCCESS).
 	addU32(n)
+	addU32(0)
+	addU32(0)
 
 	return buf
 }

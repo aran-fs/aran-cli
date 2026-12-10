@@ -302,6 +302,7 @@ func (c *conn) handleCreate(ctx context.Context, msg []byte, hdr *wire.Header, t
 		Path:        name,
 		Disposition: req.CreateDisposition,
 		CreateDir:   req.CreateOptions&wire.FileDirectoryFile != 0,
+		NonDir:      req.CreateOptions&wire.FileNonDirectoryFile != 0,
 	}
 	h, err := tr.share.Backend().Open(ctx, opts)
 	if err != nil {
@@ -323,7 +324,13 @@ func (c *conn) handleCreate(ctx context.Context, msg []byte, hdr *wire.Header, t
 	switch req.CreateDisposition {
 	case wire.FileCreate:
 		action = wire.FileCreated
-	case wire.FileSupersede, wire.FileOverwriteIf:
+	case wire.FileOpenIf:
+		if cc, ok := h.(interface{ WasCreated() bool }); ok && cc.WasCreated() {
+			action = wire.FileCreated
+		}
+	case wire.FileSupersede:
+		action = wire.FileSuperseded
+	case wire.FileOverwrite, wire.FileOverwriteIf:
 		action = wire.FileOverwritten
 	}
 
@@ -359,6 +366,9 @@ func (c *conn) handleCreate(ctx context.Context, msg []byte, hdr *wire.Header, t
 }
 
 func toFileAttributes(fi vfs.FileInfo) uint32 {
+	if fi.Attributes != 0 {
+		return fi.Attributes
+	}
 	if fi.IsDir {
 		return 0x10
 	}
@@ -384,7 +394,11 @@ func (c *conn) handleClose(ctx context.Context, msg []byte, tr *tree) uint32 {
 	}
 
 	if oh.deletePending {
-		if rm, ok := tr.share.Backend().(vfs.Remover); ok {
+		if hr, ok := oh.h.(vfs.HandleRemover); ok {
+			if rmErr := hr.RemoveHandle(ctx); rmErr != nil {
+				return c.errBody(osErrToStatus(rmErr))
+			}
+		} else if rm, ok := tr.share.Backend().(vfs.Remover); ok {
 			if rmErr := rm.Remove(ctx, oh.path); rmErr != nil {
 				return c.errBody(osErrToStatus(rmErr))
 			}
@@ -457,6 +471,7 @@ func (c *conn) handleQueryDirectory(ctx context.Context, msg []byte, tr *tree) u
 	}
 
 	if req.Flags&(wire.QueryDirRestartScans|wire.QueryDirReopen) != 0 {
+		oh.enumStarted = false
 		oh.enumDone = false
 		oh.enumOffset = 0
 	}
@@ -550,7 +565,12 @@ func (c *conn) handleQueryDirectory(ctx context.Context, msg []byte, tr *tree) u
 
 	if empty {
 		c.out = c.out[:bodyStart]
+		firstScan := !oh.enumStarted
+		oh.enumStarted = true
 		oh.enumDone = true
+		if firstScan && pattern != "*" {
+			return c.errBody(wire.StatusNoSuchFile)
+		}
 		return c.errBody(wire.StatusNoMoreFiles)
 	}
 
@@ -558,6 +578,7 @@ func (c *conn) handleQueryDirectory(ctx context.Context, msg []byte, tr *tree) u
 	binary.LittleEndian.PutUint16(c.out[bodyStart:bodyStart+2], 9)
 	binary.LittleEndian.PutUint16(c.out[bodyStart+2:bodyStart+4], uint16(wire.HeaderSize+bodyFixed))
 	binary.LittleEndian.PutUint32(c.out[bodyStart+4:bodyStart+8], uint32(bufLen))
+	oh.enumStarted = true
 	if !truncated {
 		oh.enumDone = true
 	}

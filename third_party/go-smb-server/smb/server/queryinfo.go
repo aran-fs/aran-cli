@@ -234,6 +234,29 @@ func (c *conn) handleSetInfo(ctx context.Context, msg []byte, tr *tree) uint32 {
 				}
 			}
 
+		case wire.FileAllocationInformation:
+			if len(req.Buffer) < 8 {
+				return c.errBody(wire.StatusInvalidParameter)
+			}
+			allocSize := readLE64(req.Buffer[0:8])
+			if allocSize < 0 {
+				return c.errBody(wire.StatusInvalidParameter)
+			}
+			fi, err := oh.h.Stat(ctx)
+			if err != nil {
+				return c.errBody(osErrToStatus(err))
+			}
+			// Per MS-FSA 2.1.5.15.1, shrinking allocation truncates EndOfFile.
+			if !fi.IsDir && allocSize < fi.Size {
+				si, ok := oh.h.(vfs.SetInfoer)
+				if !ok {
+					return c.errBody(wire.StatusNotSupported)
+				}
+				if err := si.SetInfo(ctx, &vfs.SetInfoRequest{EndOfFile: &allocSize}); err != nil {
+					return c.errBody(osErrToStatus(err))
+				}
+			}
+
 		case wire.FileEndOfFileInformation:
 			if len(req.Buffer) < 8 {
 				return c.errBody(wire.StatusInvalidParameter)
@@ -259,6 +282,7 @@ func (c *conn) handleSetInfo(ctx context.Context, msg []byte, tr *tree) uint32 {
 				if err := rn.Rename(ctx, newName, replaceIfExist); err != nil {
 					return c.errBody(osErrToStatus(err))
 				}
+				oh.path = newName
 			} else {
 				return c.errBody(wire.StatusNotSupported)
 			}
