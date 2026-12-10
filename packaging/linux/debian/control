@@ -4,7 +4,7 @@ Priority: optional
 Maintainer: Aran Maintainers <maintainers@aran.ivjn.us>
 Build-Depends:
  debhelper-compat (= 13),
- golang-go (>= 2:1.26~) | golang-1.26-go
+ golang-1.26-go | golang-go (>= 2:1.26~)
 Standards-Version: 4.7.0
 Homepage: https://aran.ivjn.us
 Vcs-Browser: https://github.com/aran-fs/aran-cli

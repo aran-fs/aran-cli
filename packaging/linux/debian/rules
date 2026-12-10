@@ -1,6 +1,7 @@
 #!/usr/bin/make -f
 
 export DH_VERBOSE = 1
+export PATH := /usr/lib/go-1.26/bin:$(PATH)
 export CGO_ENABLED = 0
 export GOTOOLCHAIN = local
 export GOCACHE = $(CURDIR)/.gocache
