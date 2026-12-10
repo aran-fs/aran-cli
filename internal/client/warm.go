@@ -178,6 +178,7 @@ func WarmVaultWithServer(ctx context.Context, ls *LocalServer, opts WarmVaultOpt
 		fetcher = lsFetcher
 	} else {
 		fetcher = NewCachingBlockFetcher(ls.api, lsCache, vault, bundle)
+		fetcher.InheritAutonomyFrom(lsFetcher)
 		defer fetcher.Close()
 	}
 

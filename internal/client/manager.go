@@ -490,6 +490,20 @@ func (m *Manager) handleAPI(w http.ResponseWriter, r *http.Request) {
 		m.apiInstallWinFsp(w, r)
 	case sub == "/cache/purge" && r.Method == http.MethodPost:
 		m.apiPurgeCache(w, r)
+	case sub == "/cache/best-effort" && r.Method == http.MethodGet:
+		m.apiBestEffortGet(w, r)
+	case sub == "/cache/best-effort" && r.Method == http.MethodPut:
+		m.apiBestEffortPut(w, r)
+	case sub == "/cache/fill" && r.Method == http.MethodPost:
+		m.apiBestEffortFill(w, r)
+	case sub == "/cache/fill/cancel" && r.Method == http.MethodPost:
+		m.apiBestEffortCancel(w, r)
+	case sub == "/autonomy" && r.Method == http.MethodGet:
+		m.apiAutonomyGet(w, r)
+	case sub == "/autonomy" && r.Method == http.MethodPut:
+		m.apiAutonomyPut(w, r)
+	case sub == "/autonomy/heal" && r.Method == http.MethodPost:
+		m.apiAutonomyHeal(w, r)
 	case sub == "/tree" && r.Method == http.MethodGet:
 		m.apiTree(w, r)
 	case sub == "/file" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
@@ -646,8 +660,10 @@ func (m *Manager) apiStatus(w http.ResponseWriter, r *http.Request) {
 		"config":           cfg,
 		"vaults":           vaults,
 		"block_sources":    sources,
-		"cache":            cacheStats,
-		"p2p":              ls.P2PStats(),
+		"cache":             cacheStats,
+		"best_effort_cache": ls.BestEffortStatus(),
+		"autonomy":          ls.AutonomyStatus(),
+		"p2p":               ls.P2PStats(),
 		"smb":              ls.SMBStatus(),
 		"nfs":              ls.NFSStatus(),
 		"winfsp":           DetectWinFsp(),
@@ -1655,6 +1671,214 @@ func (m *Manager) apiCompactStart(w http.ResponseWriter, r *http.Request) {
 func (m *Manager) apiCompactCancel(w http.ResponseWriter, _ *http.Request) {
 	cancelled := m.cancelCompactJob(false)
 	writeLocalJSON(w, http.StatusOK, map[string]any{"ok": true, "cancelled": cancelled})
+}
+
+func (m *Manager) apiBestEffortGet(w http.ResponseWriter, _ *http.Request) {
+	ls := m.LocalServer()
+	if ls == nil {
+		writeLocalError(w, http.StatusUnauthorized, "not logged in")
+		return
+	}
+	writeLocalJSON(w, http.StatusOK, ls.BestEffortStatus())
+}
+
+func (m *Manager) apiBestEffortPut(w http.ResponseWriter, r *http.Request) {
+	ls := m.LocalServer()
+	if ls == nil {
+		writeLocalError(w, http.StatusUnauthorized, "not logged in")
+		return
+	}
+	var req BestEffortCacheConfig
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeLocalError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	if req.Strategy != "" {
+		if _, err := NormalizeBestEffortStrategy(req.Strategy); err != nil {
+			writeLocalError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	if err := ls.UpdateBestEffortConfig(req); err != nil {
+		writeLocalError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeLocalJSON(w, http.StatusOK, ls.BestEffortStatus())
+}
+
+func (m *Manager) apiBestEffortFill(w http.ResponseWriter, r *http.Request) {
+	ls := m.LocalServer()
+	if ls == nil {
+		writeLocalError(w, http.StatusUnauthorized, "not logged in")
+		return
+	}
+	var override *BestEffortCacheConfig
+	if r.Body != nil {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if len(bytes.TrimSpace(raw)) > 0 {
+			cur := ls.BestEffortStatus().Config
+			var patch struct {
+				TargetPercent *float64 `json:"target_percent"`
+				Strategy      *string  `json:"strategy"`
+				HeadBlocks    *int     `json:"head_blocks"`
+				Concurrency   *int     `json:"concurrency"`
+			}
+			if err := json.Unmarshal(raw, &patch); err != nil {
+				writeLocalError(w, http.StatusBadRequest, "invalid json")
+				return
+			}
+			if patch.TargetPercent != nil {
+				cur.TargetPercent = *patch.TargetPercent
+			}
+			if patch.Strategy != nil {
+				if _, err := NormalizeBestEffortStrategy(*patch.Strategy); err != nil {
+					writeLocalError(w, http.StatusBadRequest, err.Error())
+					return
+				}
+				cur.Strategy = *patch.Strategy
+			}
+			if patch.HeadBlocks != nil {
+				cur.HeadBlocks = *patch.HeadBlocks
+			}
+			if patch.Concurrency != nil {
+				cur.Concurrency = *patch.Concurrency
+			}
+			override = &cur
+		}
+	}
+	st, err := ls.TriggerBestEffortFill(override)
+	if err != nil {
+		writeLocalError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeLocalJSON(w, http.StatusAccepted, st)
+}
+
+func (m *Manager) apiBestEffortCancel(w http.ResponseWriter, _ *http.Request) {
+	ls := m.LocalServer()
+	if ls == nil {
+		writeLocalError(w, http.StatusUnauthorized, "not logged in")
+		return
+	}
+	cancelled := ls.CancelBestEffortFill()
+	writeLocalJSON(w, http.StatusOK, map[string]any{"ok": true, "cancelled": cancelled})
+}
+
+func (m *Manager) apiAutonomyGet(w http.ResponseWriter, _ *http.Request) {
+	ls := m.LocalServer()
+	if ls == nil {
+		writeLocalError(w, http.StatusUnauthorized, "not logged in")
+		return
+	}
+	writeLocalJSON(w, http.StatusOK, ls.AutonomyStatus())
+}
+
+func (m *Manager) apiAutonomyPut(w http.ResponseWriter, r *http.Request) {
+	ls := m.LocalServer()
+	if ls == nil {
+		writeLocalError(w, http.StatusUnauthorized, "not logged in")
+		return
+	}
+	var req struct {
+		Enabled             *bool     `json:"enabled"`
+		DomainAccel         *bool     `json:"domain_accel"`
+		DomainCollab        *bool     `json:"domain_collab"`
+		CollabAsyncUpload   *bool     `json:"collab_async_upload"`
+		IdentityMode        *string   `json:"identity_mode"`
+		RegionID            *string   `json:"region_id"`
+		Secret              *string   `json:"secret"`
+		ClearSecret         bool      `json:"clear_secret"`
+		Replicas            *int      `json:"replicas"`
+		StrictReplicas      *bool     `json:"strict_replicas"`
+		ListenAddr          *string   `json:"listen_addr"`
+		BeaconPort          *int      `json:"beacon_port"`
+		StaticPeers         *[]string `json:"static_peers"`
+		StoreDir            *string   `json:"store_dir"`
+		AllowRemoteFallback *bool     `json:"allow_remote_fallback"`
+		HealIntervalSecs    *int      `json:"heal_interval_secs"`
+		GenerateRegionID    bool      `json:"generate_region_id"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeLocalError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	// Preserve existing fields (such as custom store_dir, heal_interval_secs, secret) when omitted by the caller.
+	cfg := ls.EffectiveAutonomyConfig()
+	if req.Enabled != nil {
+		cfg.Enabled = *req.Enabled
+	}
+	if req.DomainAccel != nil {
+		cfg.DomainAccel = BoolPtr(*req.DomainAccel)
+	}
+	if req.DomainCollab != nil {
+		cfg.DomainCollab = BoolPtr(*req.DomainCollab)
+	}
+	if req.CollabAsyncUpload != nil {
+		cfg.CollabAsyncUpload = *req.CollabAsyncUpload
+	}
+	if req.IdentityMode != nil {
+		cfg.IdentityMode = *req.IdentityMode
+	}
+	if req.RegionID != nil {
+		cfg.RegionID = *req.RegionID
+	}
+	if req.ClearSecret {
+		cfg.Secret = ""
+	} else if req.Secret != nil && strings.TrimSpace(*req.Secret) != "" {
+		cfg.Secret = strings.TrimSpace(*req.Secret)
+	}
+	if req.Replicas != nil {
+		cfg.Replicas = *req.Replicas
+	}
+	if req.StrictReplicas != nil {
+		cfg.StrictReplicas = *req.StrictReplicas
+	}
+	if req.ListenAddr != nil {
+		cfg.ListenAddr = *req.ListenAddr
+	}
+	if req.BeaconPort != nil {
+		cfg.BeaconPort = *req.BeaconPort
+	}
+	if req.StaticPeers != nil {
+		cfg.StaticPeers = append([]string(nil), (*req.StaticPeers)...)
+	}
+	if req.StoreDir != nil {
+		cfg.StoreDir = strings.TrimSpace(*req.StoreDir)
+	}
+	if req.AllowRemoteFallback != nil {
+		cfg.AllowRemoteFallback = *req.AllowRemoteFallback
+	}
+	if req.HealIntervalSecs != nil {
+		cfg.HealIntervalSecs = *req.HealIntervalSecs
+	}
+	if req.GenerateRegionID {
+		cfg.IdentityMode = AutonomyIdentityRegionID
+		cfg.RegionID = GenerateRandomRegionID()
+	}
+	if err := ls.UpdateAutonomyConfig(cfg); err != nil {
+		writeLocalError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeLocalJSON(w, http.StatusOK, ls.AutonomyStatus())
+}
+
+func (m *Manager) apiAutonomyHeal(w http.ResponseWriter, r *http.Request) {
+	ls := m.LocalServer()
+	if ls == nil {
+		writeLocalError(w, http.StatusUnauthorized, "not logged in")
+		return
+	}
+	repaired, remaining, err := ls.HealAutonomyNow(r.Context())
+	if err != nil {
+		writeLocalError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeLocalJSON(w, http.StatusOK, map[string]any{
+		"ok":                      true,
+		"repaired":                repaired,
+		"under_replicated_blocks": remaining,
+		"status":                  ls.AutonomyStatus(),
+	})
 }
 
 func writeLocalJSON(w http.ResponseWriter, code int, v any) {

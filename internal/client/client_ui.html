@@ -974,6 +974,102 @@
         <div id="cacheDetail" class="muted" style="line-height:1.9"></div>
       </div>
 
+      <div class="card" id="bestEffortCard">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px">
+          <div>
+            <h3 style="margin:0">尽力缓存（Best-Effort Cache）</h3>
+            <p class="muted" style="margin:4px 0 0">后台自动或手动拉取块，使本地磁盘缓存尽可能接近上限的目标比例（默认 80%）。</p>
+          </div>
+          <span id="beBadge" class="pill">空闲</span>
+        </div>
+        <div class="toggle-row">
+          <label class="switch-label"><input type="checkbox" id="beEnabled" /> <strong>启用后台定时尽力缓存</strong></label>
+        </div>
+        <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(190px,1fr))">
+          <div class="field"><label>目标缓存占比 (%, 10-95)</label><input id="beTarget" type="number" min="10" max="95" step="1" value="80" /></div>
+          <div class="field"><label>缓存填充策略</label>
+            <select id="beStrategy">
+              <option value="head">首包优先 (head) — 优先每个文件开头块</option>
+              <option value="usage">使用优先 (usage) — 按访问热度和频次优先</option>
+              <option value="random">随机填充 (random) — 随机抽样文件填充</option>
+            </select>
+          </div>
+          <div class="field"><label>首包优先预缓块数 (1-64)</label><input id="beHeadBlocks" type="number" min="1" max="64" value="1" /></div>
+          <div class="field"><label>后台巡检周期（分钟）</label><input id="beInterval" type="number" min="1" max="1440" value="10" /></div>
+          <div class="field"><label>并发拉块数 (1-16)</label><input id="beConc" type="number" min="1" max="16" value="2" /></div>
+        </div>
+        <div class="bar" style="margin:10px 0 8px"><i id="beProgressBar" style="width:0%"></i></div>
+        <div id="beLiveDetail" class="muted" style="line-height:1.85;margin-bottom:12px">等待状态刷新…</div>
+        <div class="row" style="justify-content:flex-end">
+          <button class="sec sm" type="button" onclick="saveBestEffort()">保存策略</button>
+          <button id="btnBeFill" class="sm" type="button" onclick="triggerBestEffortFill()">立即尽力缓存</button>
+          <button id="btnBeCancel" class="danger sm hidden" type="button" onclick="cancelBestEffortFill()">取消填充</button>
+        </div>
+      </div>
+
+      <div class="card" id="autonomyCard">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px">
+          <div>
+            <h3 style="margin:0">自治域加速 · 自治域协同 · 区域自治</h3>
+            <p class="muted" style="margin:4px 0 0"><strong>自治域加速</strong>（默认开）复用局域网同域客户端缓存；<strong>自治域协同</strong>（默认开）让上传中/未上传块在客户端间立即可用；开启<strong>纯区域自治</strong>后块仅保存在多客户端（双备份/三备份），绝不上传 BlockServer。</p>
+          </div>
+          <span id="autoBadge" class="pill">未开启</span>
+        </div>
+        <div class="toggle-row">
+          <label class="switch-label"><input type="checkbox" id="autoDomainAccel" checked /> <strong>自治域加速</strong>（复用局域网同伴缓存）</label>
+          <label class="switch-label"><input type="checkbox" id="autoDomainCollab" checked /> <strong>自治域协同</strong>（未上传块客户端间立即可用）</label>
+          <label class="switch-label"><input type="checkbox" id="autoCollabAsync" /> 协同后台异步上传（暂存即返回，后台补传云端）</label>
+        </div>
+        <div class="toggle-row">
+          <label class="switch-label"><input type="checkbox" id="autoEnabled" /> <strong>启用纯区域自治（不上传 BlockServer）</strong></label>
+          <label class="switch-label"><input type="checkbox" id="autoStrict" /> 严格副本模式（在线同伴不足时拒绝写入）</label>
+          <label class="switch-label"><input type="checkbox" id="autoFallback" /> 同伴缺失时允许远端只读回退</label>
+        </div>
+        <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr))">
+          <div class="field"><label>P2P 分组识别方式</label>
+            <select id="autoMode" onchange="toggleAutoModeUI()">
+              <option value="account">按登录账号自动分组 (account)</option>
+              <option value="region_id">按区域自治 ID 分组 (region_id)</option>
+            </select>
+          </div>
+          <div class="field" id="autoRegionField"><label>区域自治 ID（可手动指定或随机生成）</label>
+            <div class="row" style="gap:6px">
+              <input id="autoRegionID" placeholder="例如 reg-a1b2c3d4e5f67890" style="flex:1" />
+              <button class="sec sm" type="button" onclick="generateRegionID()">随机生成</button>
+            </div>
+          </div>
+          <div class="field"><label>冗余副本数（备份策略）</label>
+            <select id="autoReplicas">
+              <option value="1">1 — 单副本（仅本地持久化）</option>
+              <option value="2">2 — 双备份（本机 + 1 个同伴）</option>
+              <option value="3">3 — 三备份（本机 + 2 个同伴）</option>
+              <option value="4">4 — 四备份</option>
+              <option value="5">5 — 五备份</option>
+            </select>
+          </div>
+          <div class="field"><label>自治 P2P 监听地址</label><input id="autoListen" placeholder="0.0.0.0:19451" /></div>
+          <div class="field"><label>局域网发现 UDP 端口 (-1 禁用)</label><input id="autoBeaconPort" type="number" min="-1" max="65535" value="19450" /></div>
+          <div class="field"><label>静态同伴地址（逗号分隔 ip:port）</label><input id="autoPeers" placeholder="192.168.1.20:19451, 192.168.1.21:19451" /></div>
+          <div class="field"><label>集群共享密钥（可选，留空保持不变）</label><input id="autoSecret" type="password" placeholder="用于 mTLS 与信标认证（推荐跨网段配置）" /></div>
+          <div class="field"><label>持久化块存储目录（留空自动）</label><input id="autoStoreDir" placeholder="留空使用默认自治块目录" /></div>
+          <div class="field"><label>副本自愈巡检周期（秒）</label><input id="autoHealSecs" type="number" min="5" max="3600" value="30" /></div>
+        </div>
+        <div class="toggle-row" style="margin-top:6px;margin-bottom:4px">
+          <label class="switch-label"><input type="checkbox" id="autoClearSecret" /> 清空已保存的集群共享密钥</label>
+        </div>
+        <div id="autoLiveDetail" class="muted" style="line-height:1.85;margin:10px 0">未启用区域自治。</div>
+        <div id="autoPeerWrap" class="table-wrap hidden" style="margin:8px 0 12px">
+          <table>
+            <thead><tr><th>Peer ID</th><th>自治节点地址</th><th>来源</th><th>持有块数</th><th>占用空间</th><th>最近心跳</th></tr></thead>
+            <tbody id="autoPeerRows"></tbody>
+          </table>
+        </div>
+        <div class="row" style="justify-content:flex-end">
+          <button class="sec sm" type="button" onclick="healAutonomyNow()">立即检查并补齐副本</button>
+          <button class="sm" type="button" onclick="saveAutonomy()">保存并热生效</button>
+        </div>
+      </div>
+
       <div class="card">
         <div class="row" style="justify-content:space-between;margin-bottom:8px">
           <h3 style="margin:0">P2P UDP 节点实时状态</h3>
@@ -1011,6 +1107,10 @@ let loginMode = 'pass';
 let cfgLoaded = false;
 let cfgBaseVersion = 0;
 let cfgDirty = false;
+let beLoaded = false;
+let beDirty = false;
+let autoLoaded = false;
+let autoDirty = false;
 let localMountBusy = false;
 let lastModalTrigger = null;
 let warmPollTimer = null;
@@ -1131,6 +1231,10 @@ async function doLogin(){
     cfgLoaded = false;
     cfgDirty = false;
     cfgBaseVersion = 0;
+    beLoaded = false;
+    beDirty = false;
+    autoLoaded = false;
+    autoDirty = false;
     renderStatus();
     await loadTree('/', true);
     toast('登录并同步配置成功');
@@ -1146,6 +1250,10 @@ async function doLogout(){
   cfgLoaded = false;
   cfgDirty = false;
   cfgBaseVersion = 0;
+  beLoaded = false;
+  beDirty = false;
+  autoLoaded = false;
+  autoDirty = false;
   curEntries = [];
   await pollStatus();
 }
@@ -1206,6 +1314,10 @@ function reloadConfigForm(){
 
 document.getElementById('tab-config').addEventListener('input', ()=>{ cfgDirty = true; });
 document.getElementById('tab-config').addEventListener('change', ()=>{ cfgDirty = true; });
+document.getElementById('bestEffortCard').addEventListener('input', ()=>{ beDirty = true; });
+document.getElementById('bestEffortCard').addEventListener('change', ()=>{ beDirty = true; });
+document.getElementById('autonomyCard').addEventListener('input', ()=>{ autoDirty = true; });
+document.getElementById('autonomyCard').addEventListener('change', ()=>{ autoDirty = true; });
 
 async function pollStatus(){
   try{
@@ -1414,6 +1526,8 @@ function renderStatus(){
     `缓存目录：<code>${esc(c.disk_dir||'-')}</code><br>`+
     `内存 LRU：<strong>${fmtBytes(c.mem_bytes)}</strong> / ${fmtBytes(c.mem_max_bytes)}（${c.mem_items||0} 块，命中 ${c.mem_hits||0} / 未命中 ${c.mem_misses||0}）<br>`+
     `磁盘 LRU：<strong>${fmtBytes(c.disk_bytes)}</strong> / ${diskLimitDesc}（命中 ${c.disk_hits||0} / 未命中 ${c.disk_misses||0}）`;
+  renderBestEffortStatus(st.best_effort_cache);
+  renderAutonomyStatus(st.autonomy);
   const srcs = st.block_sources || [];
   document.getElementById('srcRows').innerHTML = srcs.length ? srcs.map(s=>`<tr>
     <td><strong>${esc(s.name)}</strong></td>
@@ -2047,6 +2161,233 @@ async function purgeCache(target){
   await api('/_api/cache/purge', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({target})});
   await pollStatus();
   toast('已清空缓存: '+target);
+}
+
+function populateBestEffortForm(cfg){
+  beLoaded = true;
+  beDirty = false;
+  document.getElementById('beEnabled').checked = !!cfg.enabled;
+  document.getElementById('beTarget').value = cfg.target_percent || 80;
+  document.getElementById('beStrategy').value = cfg.strategy || 'head';
+  document.getElementById('beHeadBlocks').value = cfg.head_blocks || 1;
+  document.getElementById('beInterval').value = cfg.interval_minutes || 10;
+  document.getElementById('beConc').value = cfg.concurrency || 2;
+}
+
+function renderBestEffortStatus(be){
+  if(!be) return;
+  const cfg = be.config || {};
+  if(!beLoaded || !beDirty) populateBestEffortForm(cfg);
+
+  const badge = document.getElementById('beBadge');
+  const btnFill = document.getElementById('btnBeFill');
+  const btnCancel = document.getElementById('btnBeCancel');
+  if(be.running){
+    badge.className = 'pill warn';
+    badge.textContent = be.phase === 'scanning' ? '扫描中…' : '填充中…';
+    btnFill.disabled = true;
+    btnCancel.classList.remove('hidden');
+  } else if(be.phase === 'failed'){
+    badge.className = 'pill warn';
+    badge.textContent = '上次失败';
+    btnFill.disabled = false;
+    btnCancel.classList.add('hidden');
+  } else if(cfg.enabled){
+    badge.className = 'pill ok';
+    badge.textContent = `自动巡检 (${cfg.target_percent||80}%)`;
+    btnFill.disabled = false;
+    btnCancel.classList.add('hidden');
+  } else {
+    badge.className = 'pill';
+    badge.textContent = be.phase === 'done' ? '已完成' : '空闲';
+    btnFill.disabled = false;
+    btnCancel.classList.add('hidden');
+  }
+
+  const pct = Math.min(100, Math.max(0, Number(be.fill_percent || 0)));
+  document.getElementById('beProgressBar').style.width = pct.toFixed(1) + '%';
+  const stratNames = {head:'首包优先', usage:'使用优先', random:'随机填充'};
+  document.getElementById('beLiveDetail').innerHTML =
+    `当前缓存：<strong>${fmtBytes(be.current_bytes)}</strong> / 目标 <strong>${fmtBytes(be.target_bytes)}</strong>`+
+    `（总上限 ${fmtBytes(be.budget_bytes)}，占比 <strong>${pct.toFixed(1)}%</strong>） · 策略：<code>${esc(stratNames[cfg.strategy]||cfg.strategy||'head')}</code><br>`+
+    `扫描文件：<strong>${be.files_scanned||0}</strong> · 本轮新拉取：<strong>${be.blocks_fetched||0}</strong> 块 (${fmtBytes(be.bytes_fetched)})`+
+    ` · 已缓存跳过：<strong>${be.blocks_already_cached||0}</strong> · 失败：<strong>${be.blocks_failed||0}</strong>`+
+    (be.current_path ? `<br>正在处理：<code>${esc(be.current_path)}</code>` : '')+
+    (be.finished_at && !be.running ? ` · 最近完成：${fmtTime(be.finished_at)}` : '')+
+    (be.last_error ? `<div class="err">错误：${esc(be.last_error)}</div>` : '');
+}
+
+async function saveBestEffort(){
+  try{
+    const body = {
+      enabled: document.getElementById('beEnabled').checked,
+      target_percent: Number(document.getElementById('beTarget').value || 80),
+      strategy: document.getElementById('beStrategy').value,
+      head_blocks: Number(document.getElementById('beHeadBlocks').value || 1),
+      interval_minutes: Number(document.getElementById('beInterval').value || 10),
+      concurrency: Number(document.getElementById('beConc').value || 2),
+    };
+    const res = await api('/_api/cache/best-effort', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    beDirty = false;
+    renderBestEffortStatus(res);
+    toast('尽力缓存策略已保存并生效');
+  }catch(e){ toast('保存失败: '+e.message, true); }
+}
+
+async function triggerBestEffortFill(){
+  try{
+    const body = {
+      target_percent: Number(document.getElementById('beTarget').value || 80),
+      strategy: document.getElementById('beStrategy').value,
+      head_blocks: Number(document.getElementById('beHeadBlocks').value || 1),
+      concurrency: Number(document.getElementById('beConc').value || 2),
+    };
+    const res = await api('/_api/cache/fill', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    renderBestEffortStatus(res);
+    toast('已启动尽力缓存填充');
+    setTimeout(pollStatus, 1200);
+  }catch(e){ toast('启动失败: '+e.message, true); }
+}
+
+async function cancelBestEffortFill(){
+  try{
+    await api('/_api/cache/fill/cancel', {method:'POST'});
+    await pollStatus();
+    toast('已取消尽力缓存任务');
+  }catch(e){ toast('取消失败: '+e.message, true); }
+}
+
+function toggleAutoModeUI(){
+  const mode = document.getElementById('autoMode').value;
+  document.getElementById('autoRegionField').style.opacity = mode === 'region_id' ? '1' : '0.55';
+}
+
+function populateAutonomyForm(a){
+  autoLoaded = true;
+  autoDirty = false;
+  const cfg = a.config || a || {};
+  document.getElementById('autoEnabled').checked = !!cfg.enabled;
+  document.getElementById('autoDomainAccel').checked = cfg.domain_accel !== false;
+  document.getElementById('autoDomainCollab').checked = cfg.domain_collab !== false;
+  document.getElementById('autoCollabAsync').checked = !!cfg.collab_async_upload;
+  document.getElementById('autoStrict').checked = !!cfg.strict_replicas;
+  document.getElementById('autoFallback').checked = !!cfg.allow_remote_fallback;
+  document.getElementById('autoMode').value = cfg.identity_mode || 'account';
+  document.getElementById('autoRegionID').value = cfg.region_id || '';
+  document.getElementById('autoReplicas').value = String(cfg.replicas || 2);
+  document.getElementById('autoListen').value = cfg.listen_addr || '0.0.0.0:19451';
+  document.getElementById('autoBeaconPort').value = cfg.beacon_port ?? 19450;
+  document.getElementById('autoPeers').value = (cfg.static_peers || []).join(', ');
+  const secIn = document.getElementById('autoSecret');
+  secIn.value = '';
+  secIn.placeholder = a.has_secret ? '已配置独立密钥（留空保持不变）' : '可选（留空由区域ID/账号派生 mTLS）';
+  document.getElementById('autoClearSecret').checked = false;
+  document.getElementById('autoStoreDir').value = cfg.store_dir || '';
+  document.getElementById('autoHealSecs').value = cfg.heal_interval_secs || 30;
+  toggleAutoModeUI();
+}
+
+function renderAutonomyStatus(a){
+  if(!a) return;
+  if(!autoLoaded || !autoDirty) populateAutonomyForm(a);
+  const badge = document.getElementById('autoBadge');
+  const detail = document.getElementById('autoLiveDetail');
+  const wrap = document.getElementById('autoPeerWrap');
+  const rows = document.getElementById('autoPeerRows');
+
+  if(a.running){
+    const repLabel = a.replicas === 2 ? '双备份' : (a.replicas === 3 ? '三备份' : `${a.replicas} 副本`);
+    if(a.enabled){
+      badge.className = (a.under_replicated_blocks > 0) ? 'pill warn' : 'pill ok';
+      badge.textContent = `区域自治中 · ${repLabel} · ${a.online_peers||0} 同伴`;
+    } else {
+      const modes = [];
+      if(a.domain_accel_enabled) modes.push('加速');
+      if(a.domain_collab_enabled) modes.push('协同');
+      badge.className = 'pill ok';
+      badge.textContent = `自治域${modes.join('+')} · ${a.online_peers||0} 同伴`;
+    }
+    detail.innerHTML =
+      `自治分组：<code>${esc(a.group||'-')}</code> · 识别方式：<strong>${a.identity_mode==='region_id'?'区域自治 ID':'登录账号'}</strong>`+
+      (a.region_id ? ` (<code>${esc(a.region_id)}</code>)` : '')+`<br>`+
+      `本机 Peer ID：<code>${esc(a.peer_id||'-')}</code> · 监听：<code>${esc(a.listen_addr||'-')}</code>`+
+      (a.store_dir ? ` · 持久化目录：<code>${esc(a.store_dir)}</code>` : '')+`<br>`+
+      `自治域加速：<strong>${a.domain_accel_enabled?'开启':'关闭'}</strong>（命中同伴缓存 <strong>${a.accel_hits_from_peers||0}</strong> 块 / ${fmtBytes(a.accel_bytes_from_peers)} · 对外提供 <strong>${a.accel_served_to_peers||0}</strong> 块）<br>`+
+      `自治域协同：<strong>${a.domain_collab_enabled?'开启':'关闭'}</strong>（本机待传暂存 <strong>${a.collab_staged_blocks||0}</strong> 块 / ${fmtBytes(a.collab_staged_bytes)} · 协同直取 <strong>${a.collab_hits_from_peers||0}</strong> 块 · 协同共享 <strong>${a.collab_served_to_peers||0}</strong> 块）`+
+      (a.enabled ? `<br>纯区域自治存储：<strong>${a.local_blocks||0}</strong> 块 (${fmtBytes(a.local_bytes)}) · 待补齐副本：<strong>${a.under_replicated_blocks||0}</strong> 块 · 复制出 <strong>${a.replicated_blocks||0}</strong> 块 (${fmtBytes(a.replicated_bytes)})` : '')+
+      (a.last_heal_at ? ` · 最近自愈：${fmtTime(a.last_heal_at)}` : '')+
+      (a.last_error ? `<div class="err">错误：${esc(a.last_error)}</div>` : '');
+    const peers = a.peers || [];
+    if(peers.length){
+      wrap.classList.remove('hidden');
+      rows.innerHTML = peers.map(p=>`<tr>
+        <td><code>${esc(p.peer_id)}</code></td>
+        <td><code>${esc(p.endpoint)}</code></td>
+        <td><span class="pill blue">${esc(p.source||'lan')}</span></td>
+        <td>${p.blocks||0}</td>
+        <td>${fmtBytes(p.bytes)}</td>
+        <td class="muted">${fmtTime(p.last_seen)}</td>
+      </tr>`).join('');
+    } else {
+      wrap.classList.add('hidden');
+    }
+  } else if(a.enabled){
+    badge.className = 'pill warn';
+    badge.textContent = '启动异常';
+    detail.innerHTML = `<span class="err">区域自治启动失败：${esc(a.last_error||'未知错误')}</span>`;
+    wrap.classList.add('hidden');
+  } else {
+    badge.className = 'pill';
+    badge.textContent = '未开启';
+    detail.textContent = '未启用区域自治。开启后客户端上传的加密块将只在多客户端 P2P 网络中按副本数保存，不再上传到 BlockServer。';
+    wrap.classList.add('hidden');
+  }
+}
+
+function generateRegionID(){
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, b=>b.toString(16).padStart(2,'0')).join('');
+  document.getElementById('autoMode').value = 'region_id';
+  document.getElementById('autoRegionID').value = 'reg-' + hex;
+  autoDirty = true;
+  toggleAutoModeUI();
+  toast('已生成新的区域自治 ID，请点击“保存并热生效”');
+}
+
+async function saveAutonomy(){
+  try{
+    const body = {
+      enabled: document.getElementById('autoEnabled').checked,
+      domain_accel: document.getElementById('autoDomainAccel').checked,
+      domain_collab: document.getElementById('autoDomainCollab').checked,
+      collab_async_upload: document.getElementById('autoCollabAsync').checked,
+      identity_mode: document.getElementById('autoMode').value,
+      region_id: document.getElementById('autoRegionID').value.trim(),
+      replicas: Number(document.getElementById('autoReplicas').value || 2),
+      strict_replicas: document.getElementById('autoStrict').checked,
+      allow_remote_fallback: document.getElementById('autoFallback').checked,
+      listen_addr: document.getElementById('autoListen').value.trim() || '0.0.0.0:19451',
+      beacon_port: Number(document.getElementById('autoBeaconPort').value),
+      static_peers: document.getElementById('autoPeers').value.split(',').map(s=>s.trim()).filter(Boolean),
+      store_dir: document.getElementById('autoStoreDir').value.trim(),
+      heal_interval_secs: Number(document.getElementById('autoHealSecs').value || 30),
+      ...(document.getElementById('autoClearSecret').checked ? {clear_secret: true} : (document.getElementById('autoSecret').value.trim() ? {secret: document.getElementById('autoSecret').value.trim()} : {})),
+    };
+    const res = await api('/_api/autonomy', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    autoDirty = false;
+    populateAutonomyForm(res);
+    renderAutonomyStatus(res);
+    toast(res.enabled ? `区域自治已热生效 (分组 ${res.group})` : '区域自治已关闭');
+  }catch(e){ toast('保存失败: '+e.message, true); }
+}
+
+async function healAutonomyNow(){
+  try{
+    const res = await api('/_api/autonomy/heal', {method:'POST'});
+    if(res.status) renderAutonomyStatus(res.status);
+    toast(`副本巡检完成：补齐 ${res.repaired||0} 块，仍不足 ${res.under_replicated_blocks||0} 块`);
+  }catch(e){ toast('自愈检查失败: '+e.message, true); }
 }
 
 (async()=>{

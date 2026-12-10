@@ -67,6 +67,8 @@ func main() {
 		err = cmdWinFsp(args)
 	case "cache":
 		err = cmdCache(args)
+	case "autonomy":
+		err = cmdAutonomy(args)
 	case "fetch":
 		err = cmdFetch(args)
 	case "ls", "list":
@@ -127,7 +129,8 @@ func printUsage() {
   aran-client mount   [--mount Z:|~/Aran|~/aran] [--driver auto|winfsp|webclient|native|rclone|davfs2|gio] [--raw] [--print-only]
   aran-client unmount [--mount ...]
   aran-client winfsp  status | install [--yes]
-  aran-client cache   stats | clear
+  aran-client cache   stats | clear | policy [--enabled true|false] [--target 80] [--strategy head|usage|random] [--head-blocks 1] [--interval 10] [--concurrency 2] | fill [--target 80] [--strategy head|usage|random] [--vault ...]
+  aran-client autonomy status | set [--enabled true|false] [--accel true|false] [--collab true|false] [--async-upload true|false] [--mode account|region_id] [--region-id <id>] [--generate-id] [--secret <key>] [--replicas 2|3] [--strict true|false] [--listen 0.0.0.0:19451] [--beacon-port 19450] [--peers ip:port,...] [--fallback true|false] | gen-id | heal
   aran-client fetch   <url|aran://|file.Aran> [--cdn https://cdn.ivjn.us] [-o <output>] [--key ...] [--password ...|--password-file ...] [--kem-private-key ...|--kem-private-key-file ...] [--raw]
   aran-client ls      [remote-path] [--vault ...] [--json]
   aran-client upload  <local-file-or-dir> [remote-path] [--vault ...] [--method AES|AES-GCM|AES-GCM-DET|SM4|NONE] [--block-size 1MB] [--pack] [--strategy hybrid|ffd|stream] [--recursive=true] [--key ...] [--password ...|--password-file ...] [--kem-public-key ...|--kem-public-key-file ...] [--kem ml-kem-768|ml-kem-1024] [--raw] [--json]
@@ -234,16 +237,23 @@ func startManagerHTTP(ctx context.Context, prof *client.Profile, profilePath, li
 	}
 	boundAddr := ln.Addr().String()
 
+	if strings.TrimSpace(profilePath) == "" {
+		if dp, err := client.DefaultProfilePath(); err == nil {
+			profilePath = dp
+		}
+	}
+
 	mgr := client.NewManager(client.LocalServerOptions{
-		ProfilePath: profilePath,
-		Profile:     prof,
-		Vault:       vault,
-		Mode:        mode,
-		CacheDir:    cacheDir,
-		CacheMem:    cacheMem,
-		CacheDisk:   cacheDisk,
-		BasicUser:   authUser,
-		BasicPass:   authPass,
+		ProfilePath:    profilePath,
+		PersistProfile: true,
+		Profile:        prof,
+		Vault:          vault,
+		Mode:           mode,
+		CacheDir:       cacheDir,
+		CacheMem:       cacheMem,
+		CacheDisk:      cacheDisk,
+		BasicUser:      authUser,
+		BasicPass:      authPass,
 	}, boundAddr)
 	mgr.StartSync(ctx)
 
@@ -926,30 +936,665 @@ func cmdWinFsp(args []string) error {
 
 func cmdCache(args []string) error {
 	if len(args) < 1 {
-		return errors.New("用法: aran-client cache stats | clear")
+		return errors.New("用法: aran-client cache stats | clear | policy | fill")
 	}
-	baseDir := client.DefaultCacheDir()
-	prof, profErr := client.LoadProfile("")
-	if profErr == nil && prof.Bundle != nil && prof.Bundle.Config != nil && prof.Bundle.Config.CacheDir != "" {
-		baseDir = prof.Bundle.Config.CacheDir
-	}
-	dir := baseDir
-	if profErr == nil {
-		dir = client.ScopedCacheDirForProfile(baseDir, prof)
-	}
-	cache := arancache.NewTieredCache(0, dir, 1)
-	switch args[0] {
-	case "stats":
-		st := cache.Stats()
-		fmt.Printf("缓存目录: %s\n", filepath.Clean(dir))
-		fmt.Printf("磁盘占用: %.2f MiB (%d bytes)\n", float64(st.DiskBytes)/(1024*1024), st.DiskBytes)
-		return nil
-	case "clear":
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "stats", "clear":
+		fs := flag.NewFlagSet("cache "+sub, flag.ContinueOnError)
+		profilePath := fs.String("profile", "", "配置文件路径")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		baseDir := client.DefaultCacheDir()
+		prof, profErr := client.LoadProfile(*profilePath)
+		if profErr != nil && strings.TrimSpace(*profilePath) != "" {
+			return fmt.Errorf("加载指定配置文件 %s 失败: %w", *profilePath, profErr)
+		}
+		if profErr == nil && prof.Bundle != nil && prof.Bundle.Config != nil && prof.Bundle.Config.CacheDir != "" {
+			baseDir = prof.Bundle.Config.CacheDir
+		}
+		dir := baseDir
+		if profErr == nil {
+			dir = client.ScopedCacheDirForProfile(baseDir, prof)
+		}
+		cache := arancache.NewTieredCache(0, dir, 1)
+		if sub == "stats" {
+			st := cache.Stats()
+			fmt.Printf("缓存目录: %s\n", filepath.Clean(dir))
+			fmt.Printf("磁盘占用: %.2f MiB (%d bytes)\n", float64(st.DiskBytes)/(1024*1024), st.DiskBytes)
+			if profErr == nil {
+				be := prof.EffectiveBestEffortCache()
+				fmt.Printf("尽力缓存: enabled=%v target=%.0f%% strategy=%s head_blocks=%d interval=%dm concurrency=%d\n",
+					be.Enabled, be.TargetPercent, be.Strategy, be.HeadBlocks, be.IntervalMinutes, be.Concurrency)
+			}
+			return nil
+		}
 		cache.Purge("disk")
 		fmt.Printf("已清空本地磁盘缓存: %s\n", filepath.Clean(dir))
 		return nil
+
+	case "policy":
+		fs := flag.NewFlagSet("cache policy", flag.ContinueOnError)
+		profilePath := fs.String("profile", "", "配置文件路径")
+		enabledStr := fs.String("enabled", "", "是否启用后台定时尽力缓存 (true|false)")
+		targetPct := fs.Float64("target", -1, "尽力缓存目标占比 (10-95, 默认 80)")
+		strategy := fs.String("strategy", "", "缓存策略: head(首包优先) | usage(使用优先) | random(随机)")
+		headBlocks := fs.Int("head-blocks", -1, "首包优先策略每个文件预缓存块数 (1-64)")
+		intervalMin := fs.Int("interval", -1, "后台定时检查周期（分钟，1-1440）")
+		concurrency := fs.Int("concurrency", -1, "并发拉块协程数 (1-16)")
+		asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+		if err := parseInterspersedFlags(fs, rest); err != nil {
+			return err
+		}
+		prof, err := client.LoadProfile(*profilePath)
+		if err != nil {
+			return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", err)
+		}
+		cfg := prof.EffectiveBestEffortCache()
+		changed := false
+		if *enabledStr != "" {
+			cfg.Enabled = strings.EqualFold(*enabledStr, "true")
+			changed = true
+		}
+		if *targetPct > 0 {
+			cfg.TargetPercent = *targetPct
+			changed = true
+		}
+		if strings.TrimSpace(*strategy) != "" {
+			norm, err := client.NormalizeBestEffortStrategy(*strategy)
+			if err != nil {
+				return err
+			}
+			cfg.Strategy = norm
+			changed = true
+		}
+		if *headBlocks > 0 {
+			cfg.HeadBlocks = *headBlocks
+			changed = true
+		}
+		if *intervalMin > 0 {
+			cfg.IntervalMinutes = *intervalMin
+			changed = true
+		}
+		if *concurrency > 0 {
+			cfg.Concurrency = *concurrency
+			changed = true
+		}
+		cfg.Normalize()
+		if changed {
+			prof.BestEffortCache = &cfg
+			if err := client.SaveProfile(*profilePath, prof); err != nil {
+				return fmt.Errorf("保存本地配置失败: %w", err)
+			}
+		}
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(cfg)
+		}
+		if changed {
+			fmt.Println("已更新尽力缓存策略并保存到本地配置（若后台常驻服务正在运行，可通过 Web UI 或重启生效）:")
+		}
+		fmt.Printf("启用后台尽力缓存: %v\n", cfg.Enabled)
+		fmt.Printf("目标缓存占用:     %.0f%%\n", cfg.TargetPercent)
+		fmt.Printf("填充策略:         %s\n", cfg.Strategy)
+		fmt.Printf("首包预缓块数:     %d\n", cfg.HeadBlocks)
+		fmt.Printf("巡检周期:         %d 分钟\n", cfg.IntervalMinutes)
+		fmt.Printf("并发度:           %d\n", cfg.Concurrency)
+		return nil
+
+	case "fill":
+		fs := flag.NewFlagSet("cache fill", flag.ContinueOnError)
+		profilePath := fs.String("profile", "", "配置文件路径")
+		vault := fs.String("vault", "", "仓库名（默认使用配置中的 default_vault）")
+		targetPct := fs.Float64("target", -1, "目标缓存上限占比 (10-95, 默认沿用策略 80%)")
+		strategy := fs.String("strategy", "", "缓存策略: head(首包优先) | usage(使用优先) | random(随机)")
+		headBlocks := fs.Int("head-blocks", -1, "首包优先策略每个文件预缓存块数")
+		concurrency := fs.Int("concurrency", -1, "并发拉块协程数")
+		cacheDir := fs.String("cache-dir", "", "覆盖本地磁盘缓存目录")
+		cacheDisk := fs.String("cache-disk", "", "覆盖磁盘缓存上限 (如 4GB 或 80%)")
+		asJSON := fs.Bool("json", false, "以 JSON 格式输出结果")
+		if err := parseInterspersedFlags(fs, rest); err != nil {
+			return err
+		}
+		prof, err := client.LoadProfile(*profilePath)
+		if err != nil {
+			return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", err)
+		}
+		cfg := prof.EffectiveBestEffortCache()
+		if *targetPct > 0 {
+			cfg.TargetPercent = *targetPct
+		}
+		if strings.TrimSpace(*strategy) != "" {
+			norm, err := client.NormalizeBestEffortStrategy(*strategy)
+			if err != nil {
+				return err
+			}
+			cfg.Strategy = norm
+		}
+		if *headBlocks > 0 {
+			cfg.HeadBlocks = *headBlocks
+		}
+		if *concurrency > 0 {
+			cfg.Concurrency = *concurrency
+		}
+		cfg.Normalize()
+
+		// For one-shot CLI fill, disable background loop on LocalServer.
+		profCopy := *prof
+		bgOff := cfg
+		bgOff.Enabled = false
+		profCopy.BestEffortCache = &bgOff
+		if profCopy.Autonomy != nil && profCopy.Autonomy.Enabled {
+			ac := *profCopy.Autonomy
+			ac.ListenAddr = "127.0.0.1:0"
+			profCopy.Autonomy = &ac
+		}
+
+		ls, err := client.NewLocalServer(client.LocalServerOptions{
+			Profile:          &profCopy,
+			DisableProtocols: true,
+			Vault:            *vault,
+			CacheDir:         *cacheDir,
+			CacheDisk:        *cacheDisk,
+		})
+		if err != nil {
+			return err
+		}
+		defer ls.Close()
+
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if !*asJSON {
+			fmt.Printf("开始尽力缓存填充: strategy=%s target=%.0f%% head_blocks=%d concurrency=%d ...\n",
+				cfg.Strategy, cfg.TargetPercent, cfg.HeadBlocks, cfg.Concurrency)
+		}
+		st, runErr := ls.RunBestEffortFillSync(ctx, &cfg)
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(st)
+			return runErr
+		}
+		fmt.Printf("尽力缓存完成 [%s]: 当前 %.2f MiB / 目标 %.2f MiB (上限 %.2f MiB, 占比 %.1f%%)\n",
+			st.Phase,
+			float64(st.CurrentBytes)/(1024*1024),
+			float64(st.TargetBytes)/(1024*1024),
+			float64(st.BudgetBytes)/(1024*1024),
+			st.FillPercent)
+		fmt.Printf("扫描文件: %d | 新拉取块: %d (%.2f MiB) | 已命中跳过: %d | 失败: %d\n",
+			st.FilesScanned, st.BlocksFetched, float64(st.BytesFetched)/(1024*1024), st.BlocksAlreadyCached, st.BlocksFailed)
+		return runErr
+
 	default:
-		return fmt.Errorf("未知 cache 子命令: %s", args[0])
+		return fmt.Errorf("未知 cache 子命令: %s（支持 stats | clear | policy | fill）", sub)
+	}
+}
+
+func cmdAutonomy(args []string) error {
+	if len(args) < 1 {
+		return errors.New("用法: aran-client autonomy status | set | gen-id | heal")
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "gen-id":
+		fmt.Println(client.GenerateRandomRegionID())
+		return nil
+
+	case "status":
+		fs := flag.NewFlagSet("autonomy status", flag.ContinueOnError)
+		profilePath := fs.String("profile", "", "配置文件路径")
+		listen := fs.String("listen", "", "可选：查询正在运行的本地服务地址 (如 127.0.0.1:18080)")
+		auth := fs.String("auth", "", "可选：常驻服务的 Basic Auth 凭据 (user:pass，也可设 ARAN_AUTH)")
+		asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+		if err := parseInterspersedFlags(fs, rest); err != nil {
+			return err
+		}
+		prof, err := client.LoadProfile(*profilePath)
+		if err != nil {
+			return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", err)
+		}
+		cfg := prof.EffectiveAutonomy()
+		expectedGroup, _, _ := client.ResolveAutonomyIdentity(prof, cfg)
+		explicitListen := strings.TrimSpace(*listen) != ""
+		addr := strings.TrimSpace(*listen)
+		if addr == "" && prof.Bundle != nil && prof.Bundle.Config != nil {
+			addr = prof.Bundle.Config.WebDAVListen
+		}
+		if addr == "" {
+			addr = "127.0.0.1:18080"
+		}
+		liveAuth := strings.TrimSpace(*auth)
+		if liveAuth == "" {
+			liveAuth = strings.TrimSpace(os.Getenv("ARAN_AUTH"))
+		}
+		liveSt, ok, authErr := fetchLiveAutonomyStatus(addr, liveAuth)
+		if authErr != nil {
+			return authErr
+		}
+		if ok {
+			if !explicitListen && expectedGroup != "" && liveSt.Group != "" && liveSt.Group != expectedGroup {
+				// Running daemon belongs to a different account/region profile; do not mix its telemetry.
+				ok = false
+			}
+		}
+		if ok {
+			if *asJSON {
+				enc := json.NewEncoder(os.Stdout)
+				enc.SetIndent("", "  ")
+				return enc.Encode(liveSt)
+			}
+			printAutonomyStatus(liveSt, true)
+			return nil
+		}
+
+		group, _, idErr := client.ResolveAutonomyIdentity(prof, cfg)
+		baseDir := client.DefaultCacheDir()
+		if prof.Bundle != nil && prof.Bundle.Config != nil && prof.Bundle.Config.CacheDir != "" {
+			baseDir = prof.Bundle.Config.CacheDir
+		}
+		storeDir := cfg.StoreDir
+		if storeDir == "" && group != "" {
+			storeDir = filepath.Join(baseDir, "autonomy", group)
+		}
+		var blocks, totalBytes int64
+		if storeDir != "" {
+			if st, sErr := client.NewAutonomyStore(storeDir); sErr == nil {
+				blocks, totalBytes = st.Stats()
+			}
+		}
+		hasSecret := strings.TrimSpace(cfg.Secret) != ""
+		cfgClean := cfg
+		cfgClean.Secret = ""
+		st := client.AutonomyStatus{
+			Config:              cfgClean,
+			Enabled:             cfg.Enabled,
+			DomainAccelEnabled:  cfg.IsDomainAccelEnabled(),
+			DomainCollabEnabled: cfg.IsDomainCollabEnabled(),
+			CollabAsyncUpload:   cfg.CollabAsyncUpload,
+			Running:             false,
+			IdentityMode:        cfg.IdentityMode,
+			RegionID:            cfg.RegionID,
+			HasSecret:           hasSecret,
+			Group:               group,
+			ListenAddr:          cfg.ListenAddr,
+			StoreDir:            storeDir,
+			Replicas:            cfg.Replicas,
+			StrictReplicas:      cfg.StrictReplicas,
+			AllowRemoteFallback: cfg.AllowRemoteFallback,
+			LocalBlocks:         blocks,
+			LocalBytes:          totalBytes,
+		}
+		if idErr != nil {
+			st.LastError = idErr.Error()
+		}
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(st)
+		}
+		printAutonomyStatus(st, false)
+		return nil
+
+	case "set":
+		fs := flag.NewFlagSet("autonomy set", flag.ContinueOnError)
+		profilePath := fs.String("profile", "", "配置文件路径")
+		enabledStr := fs.String("enabled", "", "是否启用纯区域自治——不上传 BlockServer (true|false)")
+		accelStr := fs.String("accel", "", "是否启用自治域加速——复用局域网同伴缓存 (true|false, 默认 true)")
+		collabStr := fs.String("collab", "", "是否启用自治域协同——未上传块客户端间立即可用 (true|false, 默认 true)")
+		asyncUploadStr := fs.String("async-upload", "", "是否启用协同后台异步上传 (true|false, 默认 false)")
+		mode := fs.String("mode", "", "P2P 分组识别方式: account(按登录账号) | region_id(区域自治ID)")
+		regionID := fs.String("region-id", "", "手动指定区域自治 ID（隐含 --mode region_id）")
+		genID := fs.Bool("generate-id", false, "自动随机生成新的区域自治 ID（隐含 --mode region_id）")
+		secret := fs.String("secret", "", "可选：独立集群共享认证密钥（mTLS + 信标认证；传 '-' 清空）")
+		replicas := fs.Int("replicas", -1, "块冗余副本数: 1(单副本) | 2(双备份) | 3(三备份) [1-5]")
+		strictStr := fs.String("strict", "", "节点不足是否严格拒绝写入 (true|false)")
+		listenAddr := fs.String("listen", "", "区域自治节点监听地址 (默认 0.0.0.0:19451)")
+		beaconPort := fs.Int("beacon-port", -2, "局域网 UDP 发现端口 (默认 19450; -1 禁用)")
+		peers := fs.String("peers", "", "静态同伴地址列表 (逗号分隔 ip:port; 传 '-' 清空)")
+		fallbackStr := fs.String("fallback", "", "同伴缺失时是否允许回退远端只读拉取 (true|false)")
+		storeDir := fs.String("store-dir", "", "本地持久化块存储目录 (传 '-' 恢复默认)")
+		healInterval := fs.Int("heal-interval", -1, "后台副本自愈巡检秒数 (10-3600)")
+		asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+		if err := parseInterspersedFlags(fs, rest); err != nil {
+			return err
+		}
+		prof, err := client.LoadProfile(*profilePath)
+		if err != nil {
+			return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", err)
+		}
+		cfg := prof.EffectiveAutonomy()
+		if *enabledStr != "" {
+			cfg.Enabled = strings.EqualFold(*enabledStr, "true")
+		}
+		if *accelStr != "" {
+			cfg.DomainAccel = client.BoolPtr(strings.EqualFold(*accelStr, "true"))
+		}
+		if *collabStr != "" {
+			cfg.DomainCollab = client.BoolPtr(strings.EqualFold(*collabStr, "true"))
+		}
+		if *asyncUploadStr != "" {
+			cfg.CollabAsyncUpload = strings.EqualFold(*asyncUploadStr, "true")
+		}
+		if *mode != "" {
+			switch strings.ToLower(strings.TrimSpace(*mode)) {
+			case client.AutonomyIdentityAccount, "acct":
+				cfg.IdentityMode = client.AutonomyIdentityAccount
+			case client.AutonomyIdentityRegionID, "region", "id":
+				cfg.IdentityMode = client.AutonomyIdentityRegionID
+			default:
+				return fmt.Errorf("不支持的 --mode %q（仅支持 account 或 region_id）", *mode)
+			}
+		}
+		if *genID {
+			cfg.IdentityMode = client.AutonomyIdentityRegionID
+			cfg.RegionID = client.GenerateRandomRegionID()
+		} else if strings.TrimSpace(*regionID) != "" {
+			cfg.IdentityMode = client.AutonomyIdentityRegionID
+			cfg.RegionID = strings.TrimSpace(*regionID)
+		}
+		if *secret != "" {
+			if *secret == "-" {
+				cfg.Secret = ""
+			} else {
+				cfg.Secret = strings.TrimSpace(*secret)
+			}
+		}
+		if *replicas > 0 {
+			cfg.Replicas = *replicas
+		}
+		if *strictStr != "" {
+			cfg.StrictReplicas = strings.EqualFold(*strictStr, "true")
+		}
+		if strings.TrimSpace(*listenAddr) != "" {
+			cfg.ListenAddr = strings.TrimSpace(*listenAddr)
+		}
+		if *beaconPort >= -1 {
+			cfg.BeaconPort = *beaconPort
+		}
+		if *peers != "" {
+			if *peers == "-" {
+				cfg.StaticPeers = nil
+			} else {
+				var list []string
+				for _, p := range strings.Split(*peers, ",") {
+					if p = strings.TrimSpace(p); p != "" {
+						list = append(list, p)
+					}
+				}
+				cfg.StaticPeers = list
+			}
+		}
+		if *fallbackStr != "" {
+			cfg.AllowRemoteFallback = strings.EqualFold(*fallbackStr, "true")
+		}
+		if *storeDir != "" {
+			if *storeDir == "-" {
+				cfg.StoreDir = ""
+			} else {
+				cfg.StoreDir = strings.TrimSpace(*storeDir)
+			}
+		}
+		if *healInterval > 0 {
+			cfg.HealIntervalSecs = *healInterval
+		}
+		cfg.Normalize()
+
+		if cfg.Enabled && cfg.IdentityMode == client.AutonomyIdentityRegionID && strings.TrimSpace(cfg.RegionID) == "" {
+			cfg.RegionID = client.GenerateRandomRegionID()
+		}
+		group, _, idErr := client.ResolveAutonomyIdentity(prof, cfg)
+		if cfg.Enabled && idErr != nil {
+			return idErr
+		}
+		prof.Autonomy = &cfg
+		if err := client.SaveProfile(*profilePath, prof); err != nil {
+			return fmt.Errorf("保存本地配置失败: %w", err)
+		}
+		if *asJSON {
+			hasSecret := strings.TrimSpace(cfg.Secret) != ""
+			cfgOut := cfg
+			cfgOut.Secret = ""
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(map[string]any{
+				"config":     cfgOut,
+				"has_secret": hasSecret,
+				"group":      group,
+			})
+		}
+		fmt.Println("已保存自治域配置到本地 profile.json:")
+		fmt.Printf("自治域加速:     %v (复用局域网同伴缓存)\n", cfg.IsDomainAccelEnabled())
+		fmt.Printf("自治域协同:     %v (未上传块客户端间立即可用, 异步上传=%v)\n", cfg.IsDomainCollabEnabled(), cfg.CollabAsyncUpload)
+		fmt.Printf("纯区域自治:     %v (不上传 BlockServer)\n", cfg.Enabled)
+		fmt.Printf("分组识别方式:   %s\n", cfg.IdentityMode)
+		if cfg.RegionID != "" {
+			fmt.Printf("区域自治 ID:    %s\n", cfg.RegionID)
+		}
+		fmt.Printf("P2P 自治分组:   %s\n", group)
+		fmt.Printf("块副本数:       %d (严格副本=%v)\n", cfg.Replicas, cfg.StrictReplicas)
+		fmt.Printf("自治监听地址:   %s (局域网发现端口=%d)\n", cfg.ListenAddr, cfg.BeaconPort)
+		if len(cfg.StaticPeers) > 0 {
+			fmt.Printf("静态同伴节点:   %s\n", strings.Join(cfg.StaticPeers, ", "))
+		}
+		fmt.Printf("远端只读回退:   %v\n", cfg.AllowRemoteFallback)
+		return nil
+
+	case "heal":
+		fs := flag.NewFlagSet("autonomy heal", flag.ContinueOnError)
+		profilePath := fs.String("profile", "", "配置文件路径")
+		listen := fs.String("listen", "", "可选：正在运行的本地服务地址 (如 127.0.0.1:18080)")
+		auth := fs.String("auth", "", "可选：常驻服务的 Basic Auth 凭据 (user:pass，也可设 ARAN_AUTH)")
+		waitSecs := fs.Int("wait", 4, "离线模式下等待局域网同伴发现的秒数")
+		asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+		if err := parseInterspersedFlags(fs, rest); err != nil {
+			return err
+		}
+		prof, err := client.LoadProfile(*profilePath)
+		if err != nil {
+			return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", err)
+		}
+		cfg := prof.EffectiveAutonomy()
+		expectedGroup, _, _ := client.ResolveAutonomyIdentity(prof, cfg)
+		explicitListen := strings.TrimSpace(*listen) != ""
+		addr := strings.TrimSpace(*listen)
+		if addr == "" && prof.Bundle != nil && prof.Bundle.Config != nil {
+			addr = prof.Bundle.Config.WebDAVListen
+		}
+		if addr == "" {
+			addr = "127.0.0.1:18080"
+		}
+		liveAuth := strings.TrimSpace(*auth)
+		if liveAuth == "" {
+			liveAuth = strings.TrimSpace(os.Getenv("ARAN_AUTH"))
+		}
+		// Verify daemon identity BEFORE issuing a mutating heal request so --profile never heals the wrong cluster.
+		liveSt, liveOK, statusAuthErr := fetchLiveAutonomyStatus(addr, liveAuth)
+		if statusAuthErr != nil {
+			return statusAuthErr
+		}
+		if liveOK && expectedGroup != "" && liveSt.Group != "" && liveSt.Group != expectedGroup {
+			if explicitListen {
+				return fmt.Errorf("目标常驻服务 (%s) 运行的是不同自治分组 (%s != %s)，已拒绝跨账号执行 heal", addr, liveSt.Group, expectedGroup)
+			}
+			liveOK = false
+		}
+		if liveOK {
+			res, ok, authErr := triggerLiveAutonomyHeal(addr, liveAuth)
+			if authErr != nil {
+				return authErr
+			}
+			if ok {
+				if *asJSON {
+					enc := json.NewEncoder(os.Stdout)
+					enc.SetIndent("", "  ")
+					return enc.Encode(res)
+				}
+				fmt.Printf("已通过常驻服务完成副本巡检: 补齐 %v 块, 仍不足副本 %v 块\n", res["repaired"], res["under_replicated_blocks"])
+				return nil
+			}
+		}
+
+		if !cfg.Enabled {
+			return errors.New("区域自治未启用，请先执行 aran-cli autonomy set --enabled true")
+		}
+		cfg.ListenAddr = "127.0.0.1:0"
+		baseDir := client.DefaultCacheDir()
+		if prof.Bundle != nil && prof.Bundle.Config != nil && prof.Bundle.Config.CacheDir != "" {
+			baseDir = prof.Bundle.Config.CacheDir
+		}
+		node, err := client.NewAutonomyPeerNode(prof, cfg, baseDir, nil, nil)
+		if err != nil {
+			return err
+		}
+		if err := node.Start(); err != nil {
+			return err
+		}
+		defer node.Close()
+
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if *waitSecs > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Duration(*waitSecs) * time.Second):
+			}
+		}
+		repaired, remaining, err := node.HealNow(ctx)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(map[string]any{
+				"repaired":                repaired,
+				"under_replicated_blocks": remaining,
+				"status":                  node.Status(),
+			})
+		}
+		st := node.Status()
+		fmt.Printf("副本自愈完成: 在线同伴 %d 个 | 补齐 %d 块 | 仍不足副本 %d 块\n", st.OnlinePeers, repaired, remaining)
+		return nil
+
+	default:
+		return fmt.Errorf("未知 autonomy 子命令: %s（支持 status | set | gen-id | heal）", sub)
+	}
+}
+
+func applyLiveBasicAuth(req *http.Request, auth string) {
+	if auth == "" {
+		return
+	}
+	user, pass, ok := strings.Cut(auth, ":")
+	if ok {
+		req.SetBasicAuth(user, pass)
+	}
+}
+
+func buildLiveEndpointURL(listenAddr, apiPath string) string {
+	base := strings.TrimRight(strings.TrimSpace(listenAddr), "/")
+	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+		base = "http://" + base
+	}
+	return base + apiPath
+}
+
+func fetchLiveAutonomyStatus(listenAddr, auth string) (client.AutonomyStatus, bool, error) {
+	u := buildLiveEndpointURL(listenAddr, "/_api/autonomy")
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return client.AutonomyStatus{}, false, nil
+	}
+	applyLiveBasicAuth(req, auth)
+	hc := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return client.AutonomyStatus{}, false, nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return client.AutonomyStatus{}, false, fmt.Errorf("常驻服务 (%s) 启用了 Basic Auth，请传 --auth user:pass 或设置 ARAN_AUTH", listenAddr)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return client.AutonomyStatus{}, false, nil
+	}
+	var st client.AutonomyStatus
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		return client.AutonomyStatus{}, false, nil
+	}
+	return st, true, nil
+}
+
+func triggerLiveAutonomyHeal(listenAddr, auth string) (map[string]any, bool, error) {
+	u := buildLiveEndpointURL(listenAddr, "/_api/autonomy/heal")
+	req, err := http.NewRequest(http.MethodPost, u, nil)
+	if err != nil {
+		return nil, false, nil
+	}
+	req.Header.Set("Content-Type", "application/json")
+	applyLiveBasicAuth(req, auth)
+	hc := &http.Client{Timeout: 60 * time.Second}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, false, nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, false, fmt.Errorf("常驻服务 (%s) 启用了 Basic Auth，请传 --auth user:pass 或设置 ARAN_AUTH", listenAddr)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, nil
+	}
+	var out map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, false, nil
+	}
+	return out, true, nil
+}
+
+func printAutonomyStatus(st client.AutonomyStatus, live bool) {
+	source := "本地离线配置"
+	if live {
+		source = "常驻服务实时状态"
+	}
+	fmt.Printf("自治域与区域自治状态 (%s)\n", source)
+	fmt.Printf("  自治域加速:     %v (复用局域网同伴缓存)\n", st.DomainAccelEnabled)
+	fmt.Printf("  自治域协同:     %v (未上传块跨端立即可用, 异步上传=%v)\n", st.DomainCollabEnabled, st.CollabAsyncUpload)
+	fmt.Printf("  纯区域自治:     %v (运行中=%v)\n", st.Enabled, st.Running)
+	fmt.Printf("  分组识别方式:   %s\n", st.IdentityMode)
+	if st.RegionID != "" {
+		fmt.Printf("  区域自治 ID:    %s\n", st.RegionID)
+	}
+	fmt.Printf("  P2P 自治分组:   %s\n", st.Group)
+	if st.PeerID != "" {
+		fmt.Printf("  本机 Peer ID:   %s\n", st.PeerID)
+	}
+	fmt.Printf("  监听地址:       %s\n", st.ListenAddr)
+	fmt.Printf("  块副本策略:     %d 副本 (严格模式=%v, 远端只读回退=%v)\n", st.Replicas, st.StrictReplicas, st.AllowRemoteFallback)
+	if st.StoreDir != "" {
+		fmt.Printf("  本地持久化块:   %d 块 (%.2f MiB) @ %s\n", st.LocalBlocks, float64(st.LocalBytes)/(1024*1024), st.StoreDir)
+	}
+	if live {
+		fmt.Printf("  在线同伴节点:   %d 个 | 待补齐副本块: %d | 本机待传暂存块: %d (%.2f MiB)\n",
+			st.OnlinePeers, st.UnderReplicatedBlocks, st.CollabStagedBlocks, float64(st.CollabStagedBytes)/(1024*1024))
+		fmt.Printf("  加速与协同统计: 缓存加速命中 %d 块 (提供 %d) | 未上传块协同直取 %d 块 (提供 %d)\n",
+			st.AccelHitsFromPeers, st.AccelServedToPeers, st.CollabHitsFromPeers, st.CollabServedToPeers)
+		fmt.Printf("  自治复制统计:   复制出 %d 块 (%.2f MiB) | 从同伴拉取 %d 块 | 向同伴提供 %d 块\n",
+			st.ReplicatedBlocks, float64(st.ReplicatedBytes)/(1024*1024), st.FetchedFromPeers, st.ServedToPeers)
+		for _, p := range st.Peers {
+			fmt.Printf("    - %s (%s) [%s] 块=%d 空间=%.2f MiB\n",
+				p.PeerID, p.Endpoint, p.Source, p.Blocks, float64(p.Bytes)/(1024*1024))
+		}
+	}
+	if st.LastError != "" {
+		fmt.Printf("  最近错误:       %s\n", st.LastError)
 	}
 }
 

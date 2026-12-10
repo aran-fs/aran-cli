@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -56,14 +57,225 @@ type ConfigBundle struct {
 	ProxyFallback bool                `json:"proxy_fallback"`
 }
 
+const (
+	BestEffortStrategyHead   = "head"   // 首包优先：优先缓存每个文件的首块，再填满其余块
+	BestEffortStrategyUsage  = "usage"  // 使用优先：按文件访问频次与最近使用热度优先缓存
+	BestEffortStrategyRandom = "random" // 随机：随机选取文件填充缓存至目标比例
+
+	AutonomyIdentityAccount  = "account"   // 按登录账号（server + tenant）自动推导 P2P 自治分组
+	AutonomyIdentityRegionID = "region_id" // 按区域自治 ID（随机生成或手动指定）识别 P2P 分组
+)
+
+// BestEffortCacheConfig configures proactive best-effort disk caching up to a target % of the disk cache limit.
+type BestEffortCacheConfig struct {
+	Enabled         bool    `json:"enabled"`
+	TargetPercent   float64 `json:"target_percent"`             // default 80 (range 10..95)
+	Strategy        string  `json:"strategy"`                   // head | usage | random (default head)
+	HeadBlocks      int     `json:"head_blocks,omitempty"`      // blocks per file prioritized in head mode (default 1)
+	IntervalMinutes int     `json:"interval_minutes,omitempty"` // background scan interval in minutes (default 10)
+	Concurrency     int     `json:"concurrency,omitempty"`      // worker concurrency (default 2, max 8)
+}
+
+// DefaultBestEffortCacheConfig returns defaults (80% target, head-first strategy).
+func DefaultBestEffortCacheConfig() BestEffortCacheConfig {
+	return BestEffortCacheConfig{
+		Enabled:         false,
+		TargetPercent:   80,
+		Strategy:        BestEffortStrategyHead,
+		HeadBlocks:      1,
+		IntervalMinutes: 10,
+		Concurrency:     2,
+	}
+}
+
+// Normalize clamps and validates BestEffortCacheConfig fields.
+func (c *BestEffortCacheConfig) Normalize() {
+	if c == nil {
+		return
+	}
+	if c.TargetPercent <= 0 {
+		c.TargetPercent = 80
+	}
+	if c.TargetPercent < 10 {
+		c.TargetPercent = 10
+	}
+	if c.TargetPercent > 95 {
+		c.TargetPercent = 95
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Strategy)) {
+	case "", "head", "first", "first_block", "first-block":
+		c.Strategy = BestEffortStrategyHead
+	case "usage", "hot", "lfu", "lru", "freq":
+		c.Strategy = BestEffortStrategyUsage
+	case "random", "rand":
+		c.Strategy = BestEffortStrategyRandom
+	default:
+		c.Strategy = BestEffortStrategyHead
+	}
+	if c.HeadBlocks <= 0 {
+		c.HeadBlocks = 1
+	}
+	if c.HeadBlocks > 16 {
+		c.HeadBlocks = 16
+	}
+	if c.IntervalMinutes <= 0 {
+		c.IntervalMinutes = 10
+	}
+	if c.IntervalMinutes > 1440 {
+		c.IntervalMinutes = 1440
+	}
+	if c.Concurrency <= 0 {
+		c.Concurrency = 2
+	}
+	if c.Concurrency > 8 {
+		c.Concurrency = 8
+	}
+}
+
+// AutonomyConfig configures Regional Block Autonomy, Autonomy Domain Acceleration,
+// and Autonomy Domain Collaboration across multiple clients under an account or Region ID.
+//   - Enabled (default false): pure regional autonomy — uploaded blocks stay strictly across client peers
+//     (never uploaded to BlockServer) and are replicated to Replicas (2=双备份, 3=三备份).
+//   - DomainAccel (default true): LAN clients in the same autonomy domain share & reuse each other's
+//     local block caches (RAM/disk LRU + persistent blocks) before falling back to WAN BlockServer/CDN.
+//   - DomainCollab (default true): blocks being uploaded (or pending/failed upload) are staged locally
+//     and immediately usable by other clients in the same autonomy domain before BlockServer upload completes.
+type AutonomyConfig struct {
+	Enabled             bool     `json:"enabled"`
+	DomainAccel         *bool    `json:"domain_accel,omitempty"`          // 自治域加速（默认 true）：优先复用局域网同域客户端缓存
+	DomainCollab        *bool    `json:"domain_collab,omitempty"`         // 自治域协同（默认 true）：上传中/未上传块在客户端间立即可用
+	CollabAsyncUpload   bool     `json:"collab_async_upload,omitempty"`   // 可选：协同暂存后立即返回，后台异步补传至 BlockServer
+	IdentityMode        string   `json:"identity_mode"`                   // account | region_id (default account)
+	RegionID            string   `json:"region_id,omitempty"`             // custom or randomly generated regional autonomy ID
+	Secret              string   `json:"secret,omitempty"`                // optional dedicated shared cluster secret for mTLS + beacon auth
+	Replicas            int      `json:"replicas"`                        // 1, 2 (双备份), 3 (三备份), max 5 (default 2)
+	StrictReplicas      bool     `json:"strict_replicas,omitempty"`       // if true, fail writes when < Replicas peers confirm
+	ListenAddr          string   `json:"listen_addr,omitempty"`           // peer block exchange TCP address (default 0.0.0.0:19451)
+	BeaconPort          int      `json:"beacon_port,omitempty"`           // LAN UDP multicast/broadcast discovery port (default 19450, -1=disable)
+	StaticPeers         []string `json:"static_peers,omitempty"`          // optional manual peer endpoints (ip:port) for cross-subnet/WAN
+	StoreDir            string   `json:"store_dir,omitempty"`             // optional custom persistent autonomy block dir
+	AllowRemoteFallback bool     `json:"allow_remote_fallback,omitempty"` // allow reading legacy blocks from BlockServer/CDN (writes NEVER upload)
+	HealIntervalSecs    int      `json:"heal_interval_secs,omitempty"`    // background replica check/repair interval (default 30)
+}
+
+func BoolPtr(v bool) *bool { return &v }
+
+// IsDomainAccelEnabled reports whether Autonomy Domain Acceleration (LAN peer cache reuse) is enabled (default true).
+func (c AutonomyConfig) IsDomainAccelEnabled() bool {
+	if c.DomainAccel == nil {
+		return true
+	}
+	return *c.DomainAccel
+}
+
+// IsDomainCollabEnabled reports whether Autonomy Domain Collaboration (un-uploaded block sharing) is enabled (default true).
+func (c AutonomyConfig) IsDomainCollabEnabled() bool {
+	if c.DomainCollab == nil {
+		return true
+	}
+	return *c.DomainCollab
+}
+
+// NeedsDomainMesh reports whether any autonomy-domain capability requires the peer mTLS mesh node.
+func (c AutonomyConfig) NeedsDomainMesh() bool {
+	return c.Enabled || c.IsDomainAccelEnabled() || c.IsDomainCollabEnabled()
+}
+
+// DefaultAutonomyConfig returns defaults:
+// DomainAccel=true, DomainCollab=true, pure block autonomy Enabled=false (2x replication / 双备份).
+func DefaultAutonomyConfig() AutonomyConfig {
+	return AutonomyConfig{
+		Enabled:             false,
+		DomainAccel:         BoolPtr(true),
+		DomainCollab:        BoolPtr(true),
+		CollabAsyncUpload:   false,
+		IdentityMode:        AutonomyIdentityAccount,
+		Replicas:            2,
+		StrictReplicas:      false,
+		ListenAddr:          "0.0.0.0:19451",
+		BeaconPort:          19450,
+		AllowRemoteFallback: true,
+		HealIntervalSecs:    30,
+	}
+}
+
+// Normalize clamps and validates AutonomyConfig fields.
+func (c *AutonomyConfig) Normalize() {
+	if c == nil {
+		return
+	}
+	if c.DomainAccel == nil {
+		c.DomainAccel = BoolPtr(true)
+	}
+	if c.DomainCollab == nil {
+		c.DomainCollab = BoolPtr(true)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.IdentityMode)) {
+	case "region_id", "region", "custom", "id":
+		c.IdentityMode = AutonomyIdentityRegionID
+	default:
+		c.IdentityMode = AutonomyIdentityAccount
+	}
+	c.RegionID = strings.TrimSpace(c.RegionID)
+	c.Secret = strings.TrimSpace(c.Secret)
+	if c.Replicas <= 0 {
+		c.Replicas = 2
+	}
+	if c.Replicas > 5 {
+		c.Replicas = 5
+	}
+	if strings.TrimSpace(c.ListenAddr) == "" {
+		c.ListenAddr = "0.0.0.0:19451"
+	}
+	if c.BeaconPort == 0 {
+		c.BeaconPort = 19450
+	}
+	if c.HealIntervalSecs <= 0 {
+		c.HealIntervalSecs = 30
+	}
+	if c.HealIntervalSecs < 5 {
+		c.HealIntervalSecs = 5
+	}
+	if c.HealIntervalSecs > 3600 {
+		c.HealIntervalSecs = 3600
+	}
+	cleanPeers := make([]string, 0, len(c.StaticPeers))
+	for _, p := range c.StaticPeers {
+		if s := strings.TrimSpace(p); s != "" {
+			cleanPeers = append(cleanPeers, s)
+		}
+	}
+	c.StaticPeers = cleanPeers
+}
+
 // Profile is persisted locally on the user's machine (0600 permissions).
 type Profile struct {
-	ServerURL  string        `json:"server_url"`
-	Token      string        `json:"token"`
-	Email      string        `json:"email,omitempty"`
-	TenantSlug string        `json:"tenant_slug,omitempty"`
-	UpdatedAt  time.Time     `json:"updated_at"`
-	Bundle     *ConfigBundle `json:"bundle,omitempty"`
+	ServerURL       string                 `json:"server_url"`
+	Token           string                 `json:"token"`
+	Email           string                 `json:"email,omitempty"`
+	TenantSlug      string                 `json:"tenant_slug,omitempty"`
+	UpdatedAt       time.Time              `json:"updated_at"`
+	Bundle          *ConfigBundle          `json:"bundle,omitempty"`
+	BestEffortCache *BestEffortCacheConfig `json:"best_effort_cache,omitempty"`
+	Autonomy        *AutonomyConfig        `json:"autonomy,omitempty"`
+}
+
+func (p *Profile) EffectiveBestEffortCache() BestEffortCacheConfig {
+	cfg := DefaultBestEffortCacheConfig()
+	if p != nil && p.BestEffortCache != nil {
+		cfg = *p.BestEffortCache
+	}
+	cfg.Normalize()
+	return cfg
+}
+
+func (p *Profile) EffectiveAutonomy() AutonomyConfig {
+	cfg := DefaultAutonomyConfig()
+	if p != nil && p.Autonomy != nil {
+		cfg = *p.Autonomy
+	}
+	cfg.Normalize()
+	return cfg
 }
 
 func DefaultProfilePath() (string, error) {
@@ -112,7 +324,8 @@ func SaveProfile(path string, p *Profile) error {
 			return err
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	p.UpdatedAt = time.Now().UTC()
@@ -120,11 +333,30 @@ func SaveProfile(path string, p *Profile) error {
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	tmp := f.Name()
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 func DeleteProfile(path string) error {

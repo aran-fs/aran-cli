@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -41,6 +42,16 @@ type CachingBlockFetcher struct {
 	p2pRaceHTTP bool
 	p2pSig      string
 	p2pLastErr  string
+	lastBundle  *ConfigBundle
+
+	autonomyNode   *AutonomyPeerNode
+	autonomyShared bool // true when sharing a parent fetcher's AutonomyPeerNode (do not close on Close)
+	autonomyCfg    AutonomyConfig
+	autonomySig    string
+	autonomyErr    string
+	collabCancel   context.CancelFunc
+	collabFlushCh  chan struct{}
+	collabWg       sync.WaitGroup
 }
 
 func NewCachingBlockFetcher(api *APIClient, cache *arancache.TieredCache, vaultSlug string, bundle *ConfigBundle) *CachingBlockFetcher {
@@ -80,8 +91,10 @@ func (f *CachingBlockFetcher) UpdateBundle(b *ConfigBundle) {
 	}
 	f.proxyOK = b.ProxyFallback
 	f.sources = append([]BlockSourceInfo(nil), b.BlockSources...)
+	f.lastBundle = b
 
 	cfg := b.Config
+	// Legacy UDP P2P is strictly opt-in via cfg.P2PEnabled and never serves unauthenticated autonomy/staging stores.
 	if cfg == nil || !cfg.P2PEnabled {
 		old := f.p2pNode
 		f.p2pNode = nil
@@ -97,9 +110,34 @@ func (f *CachingBlockFetcher) UpdateBundle(b *ConfigBundle) {
 	}
 
 	f.p2pEnabled = true
-	f.p2pRaceHTTP = cfg.P2PRaceHTTP
+	if cfg != nil {
+		f.p2pRaceHTTP = cfg.P2PRaceHTTP
+	} else {
+		f.p2pRaceHTTP = false
+	}
 
-	discURL := strings.TrimRight(strings.TrimSpace(cfg.P2PDiscovery), "/")
+	var discURL, p2pToken string
+	var p2pPort, timeoutSecs int
+	var serveRate int64
+	serveEnabled := true
+	var peers []string
+	group := "default"
+	if cfg != nil {
+		discURL = strings.TrimRight(strings.TrimSpace(cfg.P2PDiscovery), "/")
+		p2pToken = cfg.P2PToken
+		p2pPort = cfg.P2PPort
+		timeoutSecs = cfg.P2PTimeoutSecs
+		serveRate = cfg.P2PServeRateBPS
+		serveEnabled = cfg.P2PServeEnabled
+		if g := strings.TrimSpace(cfg.P2PGroup); g != "" {
+			group = g
+		}
+		for _, p := range cfg.P2PPeers {
+			if s := strings.TrimSpace(p); s != "" {
+				peers = append(peers, s)
+			}
+		}
+	}
 	if discURL == "" {
 		for _, src := range b.BlockSources {
 			if src.Kind == protocol.BlockSourceBlockServer && strings.TrimSpace(src.Endpoint) != "" {
@@ -108,28 +146,16 @@ func (f *CachingBlockFetcher) UpdateBundle(b *ConfigBundle) {
 			}
 		}
 	}
-	group := strings.TrimSpace(cfg.P2PGroup)
-	if group == "" {
-		group = "default"
-	}
-	timeoutSecs := cfg.P2PTimeoutSecs
 	if timeoutSecs <= 0 {
 		timeoutSecs = 15
 	}
-	serveRate := cfg.P2PServeRateBPS
 	if serveRate <= 0 {
 		serveRate = 4 * 1024 * 1024
 	}
-	peers := make([]string, 0, len(cfg.P2PPeers))
-	for _, p := range cfg.P2PPeers {
-		if s := strings.TrimSpace(p); s != "" {
-			peers = append(peers, s)
-		}
-	}
 
 	sig := fmt.Sprintf("1|%s|%s|%s|%d|%s|%v|%d|%d",
-		group, discURL, cfg.P2PToken, cfg.P2PPort, strings.Join(peers, ","),
-		cfg.P2PServeEnabled, serveRate, timeoutSecs)
+		group, discURL, p2pToken, p2pPort, strings.Join(peers, ","),
+		serveEnabled, serveRate, timeoutSecs)
 
 	if sig == f.p2pSig && f.p2pNode != nil {
 		f.mu.Unlock()
@@ -155,10 +181,10 @@ func (f *CachingBlockFetcher) UpdateBundle(b *ConfigBundle) {
 	node := p2p.NewNode(p2p.Options{
 		Group:        group,
 		DiscoveryURL: discURL,
-		Token:        cfg.P2PToken,
-		Port:         cfg.P2PPort,
+		Token:        p2pToken,
+		Port:         p2pPort,
 		StaticPeers:  peers,
-		ServeEnabled: cfg.P2PServeEnabled,
+		ServeEnabled: serveEnabled,
 		ServeRateBPS: serveRate,
 		Timeout:      time.Duration(timeoutSecs) * time.Second,
 		LocalStore:   store,
@@ -186,7 +212,249 @@ func (f *CachingBlockFetcher) UpdateBundle(b *ConfigBundle) {
 	f.mu.Unlock()
 }
 
-// Close permanently shuts down the P2P UDP node (if running) and prevents in-flight
+// ReconcileAutonomy starts, updates, or stops the Regional Autonomy peer cluster node
+// and aligns the P2P UDP node's group & block store with it.
+func (f *CachingBlockFetcher) ReconcileAutonomy(prof *Profile, cfg AutonomyConfig, cacheBaseDir string) error {
+	cfg.Normalize()
+	f.reconcileMu.Lock()
+
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		f.reconcileMu.Unlock()
+		return nil
+	}
+	if !cfg.NeedsDomainMesh() {
+		old := f.autonomyNode
+		oldCollabCancel := f.collabCancel
+		f.autonomyNode = nil
+		f.collabCancel = nil
+		f.autonomyCfg = cfg
+		f.autonomySig = ""
+		f.autonomyErr = ""
+		b := f.lastBundle
+		f.mu.Unlock()
+		if oldCollabCancel != nil {
+			oldCollabCancel()
+			f.collabWg.Wait()
+		}
+		if old != nil {
+			old.Close()
+		}
+		f.reconcileMu.Unlock()
+		if b != nil {
+			f.UpdateBundle(b)
+		}
+		return nil
+	}
+
+	group, authSecret, idErr := ResolveAutonomyIdentity(prof, cfg)
+	if idErr != nil {
+		// If no node is currently running, record the desired config & error so fail-closed checks
+		// enforce cfg.Enabled; if an active node is already running, preserve it undisturbed.
+		if f.autonomyNode == nil {
+			f.autonomyCfg = cfg
+		}
+		f.autonomyErr = idErr.Error()
+		f.mu.Unlock()
+		f.reconcileMu.Unlock()
+		return idErr
+	}
+
+	sig := fmt.Sprintf("3|%v|%v|%v|%v|%s|%s|%s|%d|%v|%s|%d|%s|%s|%v|%d",
+		cfg.Enabled, cfg.IsDomainAccelEnabled(), cfg.IsDomainCollabEnabled(), cfg.CollabAsyncUpload,
+		group, authSecret, cfg.IdentityMode, cfg.Replicas, cfg.StrictReplicas, cfg.ListenAddr, cfg.BeaconPort,
+		strings.Join(cfg.StaticPeers, ","), cfg.StoreDir, cfg.AllowRemoteFallback, cfg.HealIntervalSecs)
+
+	if sig == f.autonomySig && f.autonomyNode != nil {
+		f.mu.Unlock()
+		f.reconcileMu.Unlock()
+		return nil
+	}
+
+	prevNode := f.autonomyNode
+	prevCfg := f.autonomyCfg
+	prevSig := f.autonomySig
+	prevCollabCancel := f.collabCancel
+	sameListenAddr := prevNode != nil && strings.EqualFold(strings.TrimSpace(prevCfg.ListenAddr), strings.TrimSpace(cfg.ListenAddr))
+	f.mu.Unlock()
+
+	p2pAddrFn := func() string {
+		f.mu.RLock()
+		p := f.p2pNode
+		f.mu.RUnlock()
+		if p != nil {
+			return p.ListenAddr()
+		}
+		return ""
+	}
+
+	// If the listen address changed (or no previous node exists), build and start the replacement FIRST
+	// so a bind/store failure leaves the existing active node completely undisturbed.
+	var node *AutonomyPeerNode
+	var err error
+	if !sameListenAddr {
+		node, err = NewAutonomyPeerNode(prof, cfg, cacheBaseDir, f.cache, p2pAddrFn)
+		if err == nil {
+			err = node.Start()
+		}
+		if err != nil {
+			f.mu.Lock()
+			if f.autonomyNode == nil {
+				f.autonomyCfg = cfg
+			}
+			f.autonomyErr = err.Error()
+			f.mu.Unlock()
+			f.reconcileMu.Unlock()
+			return err
+		}
+		// New node is up: stop previous background uploader and previous node.
+		if prevCollabCancel != nil {
+			prevCollabCancel()
+			f.collabWg.Wait()
+		}
+		if prevNode != nil {
+			prevNode.Close()
+		}
+	} else {
+		// Same listen address: release the port first, start replacement, and restore previous node if start fails.
+		if prevCollabCancel != nil {
+			prevCollabCancel()
+			f.collabWg.Wait()
+		}
+		if prevNode != nil {
+			prevNode.Close()
+		}
+		node, err = NewAutonomyPeerNode(prof, cfg, cacheBaseDir, f.cache, p2pAddrFn)
+		if err == nil {
+			err = node.Start()
+		}
+		if err != nil {
+			// Best-effort restore of previous node so an erroring edit does not take an active vault offline.
+			var restored *AutonomyPeerNode
+			if rNode, rErr := NewAutonomyPeerNode(prof, prevCfg, cacheBaseDir, f.cache, p2pAddrFn); rErr == nil {
+				if rNode.Start() == nil {
+					restored = rNode
+				}
+			}
+			f.mu.Lock()
+			if restored != nil {
+				f.autonomyNode = restored
+				f.autonomyCfg = prevCfg
+				f.autonomySig = prevSig
+				if !prevCfg.Enabled && prevCfg.IsDomainCollabEnabled() && restored.Staging() != nil {
+					cCtx, cCancel := context.WithCancel(context.Background())
+					f.collabCancel = cCancel
+					if f.collabFlushCh == nil {
+						f.collabFlushCh = make(chan struct{}, 1)
+					}
+					flushCh := f.collabFlushCh
+					f.collabWg.Add(1)
+					go f.collabFlushLoop(cCtx, restored, flushCh)
+				}
+			} else {
+				f.autonomyNode = nil
+				f.autonomySig = ""
+			}
+			f.autonomyErr = err.Error()
+			f.mu.Unlock()
+			f.reconcileMu.Unlock()
+			return err
+		}
+	}
+
+	f.mu.Lock()
+	if f.closed {
+		f.mu.Unlock()
+		if node != nil {
+			node.Close()
+		}
+		f.reconcileMu.Unlock()
+		return nil
+	}
+	f.autonomyNode = node
+	f.autonomyCfg = cfg
+	f.autonomySig = sig
+	f.autonomyErr = ""
+	if !cfg.Enabled && cfg.IsDomainCollabEnabled() && node.Staging() != nil {
+		cCtx, cCancel := context.WithCancel(context.Background())
+		f.collabCancel = cCancel
+		if f.collabFlushCh == nil {
+			f.collabFlushCh = make(chan struct{}, 1)
+		}
+		flushCh := f.collabFlushCh
+		f.collabWg.Add(1)
+		go f.collabFlushLoop(cCtx, node, flushCh)
+	}
+	f.mu.Unlock()
+	f.reconcileMu.Unlock()
+	return nil
+}
+
+// AutonomyStatus returns live Regional Autonomy telemetry.
+func (f *CachingBlockFetcher) AutonomyStatus() AutonomyStatus {
+	f.mu.RLock()
+	node := f.autonomyNode
+	cfg := f.autonomyCfg
+	lastErr := f.autonomyErr
+	f.mu.RUnlock()
+	if node != nil {
+		st := node.Status()
+		if lastErr != "" && st.LastError == "" {
+			st.LastError = lastErr
+		}
+		return st
+	}
+	cfg.Normalize()
+	hasSecret := strings.TrimSpace(cfg.Secret) != ""
+	cfg.Secret = ""
+	return AutonomyStatus{
+		Config:              cfg,
+		Enabled:             cfg.Enabled,
+		DomainAccelEnabled:  cfg.IsDomainAccelEnabled(),
+		DomainCollabEnabled: cfg.IsDomainCollabEnabled(),
+		CollabAsyncUpload:   cfg.CollabAsyncUpload,
+		Running:             false,
+		IdentityMode:        cfg.IdentityMode,
+		RegionID:            cfg.RegionID,
+		HasSecret:           hasSecret,
+		ListenAddr:          cfg.ListenAddr,
+		StoreDir:            cfg.StoreDir,
+		Replicas:            cfg.Replicas,
+		StrictReplicas:      cfg.StrictReplicas,
+		AllowRemoteFallback: cfg.AllowRemoteFallback,
+		LastError:           lastErr,
+	}
+}
+
+func (f *CachingBlockFetcher) AutonomyNode() *AutonomyPeerNode {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.autonomyNode
+}
+
+// InheritAutonomyFrom attaches a parent fetcher's active autonomy policy & shared peer node
+// (used for non-default vault compaction/warm fetchers so they never bypass pure autonomy
+// and never close the parent's peer listener).
+func (f *CachingBlockFetcher) InheritAutonomyFrom(parent *CachingBlockFetcher) {
+	if f == nil || parent == nil {
+		return
+	}
+	parent.mu.RLock()
+	node := parent.autonomyNode
+	cfg := parent.autonomyCfg
+	errStr := parent.autonomyErr
+	parent.mu.RUnlock()
+
+	f.mu.Lock()
+	f.autonomyNode = node
+	f.autonomyShared = true
+	f.autonomyCfg = cfg
+	f.autonomyErr = errStr
+	f.mu.Unlock()
+}
+
+// Close permanently shuts down the P2P UDP node and Regional Autonomy node (if owned) and prevents in-flight
 // config updates from restarting P2P after logout or account replacement.
 func (f *CachingBlockFetcher) Close() {
 	f.reconcileMu.Lock()
@@ -194,12 +462,25 @@ func (f *CachingBlockFetcher) Close() {
 
 	f.mu.Lock()
 	f.closed = true
-	old := f.p2pNode
+	oldP2P := f.p2pNode
 	f.p2pNode = nil
 	f.p2pSig = ""
+	oldAuto := f.autonomyNode
+	sharedAuto := f.autonomyShared
+	oldCollabCancel := f.collabCancel
+	f.autonomyNode = nil
+	f.collabCancel = nil
+	f.autonomySig = ""
 	f.mu.Unlock()
-	if old != nil {
-		old.Close()
+	if oldCollabCancel != nil {
+		oldCollabCancel()
+		f.collabWg.Wait()
+	}
+	if oldAuto != nil && !sharedAuto {
+		oldAuto.Close()
+	}
+	if oldP2P != nil {
+		oldP2P.Close()
 	}
 }
 
@@ -244,6 +525,25 @@ func (f *CachingBlockFetcher) FetchBlock(ctx context.Context, hash string) ([]by
 		}
 	}
 
+	// 1b. Local persistent Regional Autonomy store or collaborative StagingStore (un-uploaded blocks)
+	f.mu.RLock()
+	autoFast := f.autonomyNode
+	f.mu.RUnlock()
+	if autoFast != nil {
+		if data, ok := autoFast.Store().Get(hash); ok {
+			if f.cache != nil {
+				f.cache.Put(hash, data)
+			}
+			return data, nil
+		}
+		if data, ok := autoFast.Staging().Get(hash); ok {
+			if f.cache != nil {
+				f.cache.Put(hash, data)
+			}
+			return data, nil
+		}
+	}
+
 	v, err, _ := f.sf.Do(hash, func() (any, error) {
 		if f.cache != nil {
 			if data, ok := f.cache.Get(hash); ok {
@@ -258,35 +558,78 @@ func (f *CachingBlockFetcher) FetchBlock(ctx context.Context, hash string) ([]by
 		vault := f.vaultSlug
 		p2pNode := f.p2pNode
 		raceHTTP := f.p2pRaceHTTP
+		autoNode := f.autonomyNode
+		autoCfg := f.autonomyCfg
+		autoErr := f.autonomyErr
 		f.mu.RUnlock()
 
 		var data []byte
 		var err error
 
-		switch {
-		case p2pNode != nil && raceHTTP:
-			data, err = f.fetchRaceP2PAndHTTP(ctx, p2pNode, hash, direct, proxyOK, sources, vault)
-		case p2pNode != nil:
-			data, err = p2pNode.FetchBlock(ctx, hash)
-			if err == nil && aran.BlockHash(data) == hash {
-				p2pNode.RecordWin(true)
-			} else if ctx.Err() != nil {
-				return nil, ctx.Err()
+		if autoCfg.Enabled {
+			// Regional Autonomy read path: local store -> peer cluster (+ P2P UDP) -> optional legacy HTTP fallback.
+			if autoNode != nil {
+				if localData, ok := autoNode.Store().Get(hash); ok {
+					data = localData
+				} else {
+					data, err = f.fetchFromAutonomySwarm(ctx, autoNode, p2pNode, hash)
+				}
 			} else {
-				p2pErr := err
-				data, err = f.fetchHTTP(ctx, hash, direct, proxyOK, sources, vault)
-				if err == nil {
-					p2pNode.RecordWin(false)
-				} else if p2pErr != nil {
-					err = fmt.Errorf("p2p (%v) and http (%w)", p2pErr, err)
+				err = autonomyUnavailableError(autoErr)
+			}
+			if err != nil && ctx.Err() == nil && autoCfg.AllowRemoteFallback {
+				httpData, httpErr := f.fetchHTTP(ctx, hash, direct, proxyOK, sources, vault)
+				if httpErr == nil {
+					data, err = httpData, nil
 				}
 			}
-		default:
-			data, err = f.fetchHTTP(ctx, hash, direct, proxyOK, sources, vault)
+		} else {
+			// Domain Acceleration (peer cache reuse) & Domain Collaboration (un-uploaded staged block sharing):
+			// Check online LAN peers in the same autonomy domain BEFORE hitting remote BlockServer/CDN.
+			if autoNode != nil && (autoCfg.IsDomainAccelEnabled() || autoCfg.IsDomainCollabEnabled()) && autoNode.HasOnlinePeers() {
+				lanCtx, lanCancel := context.WithTimeout(ctx, 2*time.Second)
+				lanData, _, lanErr := autoNode.FetchBlockWithSource(lanCtx, hash)
+				lanCancel()
+				if lanErr == nil && len(lanData) > 0 {
+					data, err = lanData, nil
+				}
+			}
+			if data == nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				switch {
+				case p2pNode != nil && raceHTTP:
+					data, err = f.fetchRaceP2PAndHTTP(ctx, p2pNode, hash, direct, proxyOK, sources, vault)
+				case p2pNode != nil:
+					data, err = p2pNode.FetchBlock(ctx, hash)
+					if err == nil && aran.BlockHash(data) == hash {
+						p2pNode.RecordWin(true)
+					} else if ctx.Err() != nil {
+						return nil, ctx.Err()
+					} else {
+						p2pErr := err
+						data, err = f.fetchHTTP(ctx, hash, direct, proxyOK, sources, vault)
+						if err == nil {
+							p2pNode.RecordWin(false)
+						} else if p2pErr != nil {
+							err = fmt.Errorf("p2p (%v) and http (%w)", p2pErr, err)
+						}
+					}
+				default:
+					data, err = f.fetchHTTP(ctx, hash, direct, proxyOK, sources, vault)
+				}
+			}
 		}
 
 		if err != nil {
 			return nil, err
+		}
+		if data == nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, fmt.Errorf("block %s fetch returned empty result", hash)
 		}
 		if f.cache != nil {
 			f.cache.Put(hash, data)
@@ -297,6 +640,11 @@ func (f *CachingBlockFetcher) FetchBlock(ctx context.Context, hash string) ([]by
 		return nil, err
 	}
 	return v.([]byte), nil
+}
+
+func (f *CachingBlockFetcher) fetchFromAutonomySwarm(ctx context.Context, autoNode *AutonomyPeerNode, _ *p2p.Node, hash string) ([]byte, error) {
+	// Keep autonomy blocks strictly on the mTLS-authenticated peer transport.
+	return autoNode.FetchBlock(ctx, hash)
 }
 
 func (f *CachingBlockFetcher) fetchRaceP2PAndHTTP(
@@ -441,7 +789,105 @@ func (f *CachingBlockFetcher) firstDirectWritable() (BlockSourceInfo, bool) {
 	return BlockSourceInfo{}, false
 }
 
+func autonomyUnavailableError(detail string) error {
+	if strings.TrimSpace(detail) != "" {
+		return fmt.Errorf("区域自治已启用但节点当前不可用（已阻止回退至 BlockServer）: %s", detail)
+	}
+	return errors.New("区域自治已启用但节点当前不可用（已阻止回退至 BlockServer）")
+}
+
+// FetchBlockRawForFill fetches a block using the caller's context WITHOUT participating in the foreground
+// singleflight group and WITHOUT auto-inserting into TieredCache. This isolates background cache fills from
+// cancelling active WebDAV/SMB/NFS reads and lets the filler enforce disk headroom before persisting.
+func (f *CachingBlockFetcher) FetchBlockRawForFill(ctx context.Context, hash string) ([]byte, error) {
+	if err := aran.ValidateHash(hash); err != nil {
+		return nil, err
+	}
+	hash = strings.ToUpper(hash)
+
+	f.mu.RLock()
+	direct := f.directFetch
+	proxyOK := f.proxyOK
+	sources := append([]BlockSourceInfo(nil), f.sources...)
+	vault := f.vaultSlug
+	p2pNode := f.p2pNode
+	raceHTTP := f.p2pRaceHTTP
+	autoNode := f.autonomyNode
+	autoCfg := f.autonomyCfg
+	autoErr := f.autonomyErr
+	f.mu.RUnlock()
+
+	if autoCfg.Enabled {
+		if autoNode != nil {
+			if localData, ok := autoNode.Store().Get(hash); ok {
+				return localData, nil
+			}
+			data, err := f.fetchFromAutonomySwarm(ctx, autoNode, p2pNode, hash)
+			if err == nil {
+				return data, nil
+			}
+			if ctx.Err() != nil || !autoCfg.AllowRemoteFallback {
+				return nil, err
+			}
+			return f.fetchHTTP(ctx, hash, direct, proxyOK, sources, vault)
+		}
+		if !autoCfg.AllowRemoteFallback {
+			return nil, autonomyUnavailableError(autoErr)
+		}
+		return f.fetchHTTP(ctx, hash, direct, proxyOK, sources, vault)
+	}
+
+	if autoNode != nil && (autoCfg.IsDomainAccelEnabled() || autoCfg.IsDomainCollabEnabled()) {
+		if localData, ok := autoNode.Staging().Get(hash); ok {
+			return localData, nil
+		}
+		if autoNode.HasOnlinePeers() {
+			lanCtx, lanCancel := context.WithTimeout(ctx, 2*time.Second)
+			lanData, _, lanErr := autoNode.FetchBlockWithSource(lanCtx, hash)
+			lanCancel()
+			if lanErr == nil && len(lanData) > 0 {
+				return lanData, nil
+			}
+		}
+	}
+
+	switch {
+	case p2pNode != nil && raceHTTP:
+		return f.fetchRaceP2PAndHTTP(ctx, p2pNode, hash, direct, proxyOK, sources, vault)
+	case p2pNode != nil:
+		data, err := p2pNode.FetchBlock(ctx, hash)
+		if err == nil && aran.BlockHash(data) == hash {
+			p2pNode.RecordWin(true)
+			return data, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		data, httpErr := f.fetchHTTP(ctx, hash, direct, proxyOK, sources, vault)
+		if httpErr == nil {
+			p2pNode.RecordWin(false)
+			return data, nil
+		}
+		return nil, httpErr
+	default:
+		return f.fetchHTTP(ctx, hash, direct, proxyOK, sources, vault)
+	}
+}
+
 func (f *CachingBlockFetcher) CheckBlocks(ctx context.Context, hashes []string) (map[string]bool, error) {
+	f.mu.RLock()
+	autoEnabled := f.autonomyCfg.Enabled
+	autoNode := f.autonomyNode
+	autoErr := f.autonomyErr
+	f.mu.RUnlock()
+	if autoEnabled {
+		if autoNode == nil {
+			return nil, autonomyUnavailableError(autoErr)
+		}
+		// Regional Autonomy mode: check ownership strictly across local + peer cluster, never BlockServer.
+		return autoNode.CheckBlocks(ctx, hashes), nil
+	}
+
 	if src, ok := f.firstDirectWritable(); ok {
 		payload, _ := json.Marshal(map[string]any{"hashes": hashes})
 		u := strings.TrimRight(src.Endpoint, "/") + "/v1/blocks/check"
@@ -481,8 +927,61 @@ func (f *CachingBlockFetcher) CheckBlocks(ctx context.Context, hashes []string) 
 }
 
 func (f *CachingBlockFetcher) UploadBlock(ctx context.Context, ciphertext []byte) (string, error) {
+	f.mu.RLock()
+	autoCfg := f.autonomyCfg
+	autoNode := f.autonomyNode
+	autoErr := f.autonomyErr
+	vault := f.vaultSlug
+	f.mu.RUnlock()
+	if autoCfg.Enabled {
+		if autoNode == nil {
+			return "", autonomyUnavailableError(autoErr)
+		}
+		// Regional Autonomy mode: persist locally and replicate to peers (2x/3x), NEVER upload to BlockServer.
+		hash, _, err := autoNode.StoreAndReplicate(ctx, ciphertext)
+		return hash, err
+	}
+
 	hash := aran.BlockHash(ciphertext)
 
+	// Autonomy Domain Collaboration (default enabled):
+	// Stage the block BEFORE remote BlockServer upload so other LAN clients in the same autonomy domain
+	// can immediately fetch and use this un-uploaded block without waiting for WAN upload completion.
+	staged := false
+	if autoNode != nil && autoCfg.IsDomainCollabEnabled() && autoNode.Staging() != nil {
+		state := "uploading"
+		if autoCfg.CollabAsyncUpload {
+			state = "pending"
+		}
+		if err := autoNode.Staging().Stage(hash, ciphertext, state, vault); err == nil {
+			staged = true
+		}
+		if f.cache != nil {
+			f.cache.Put(hash, ciphertext)
+		}
+		// Only return asynchronously if staging succeeded (when staging cap is full, fall back to sync upload).
+		if autoCfg.CollabAsyncUpload && staged {
+			f.triggerCollabFlush()
+			return hash, nil
+		}
+	}
+
+	got, err := f.uploadBlockRemote(ctx, vault, hash, ciphertext)
+	if err != nil {
+		if staged && autoNode != nil && autoNode.Staging() != nil {
+			// Keep staged block available for peer use & background retry.
+			autoNode.Staging().MarkPendingRetry(hash)
+		}
+		return "", err
+	}
+	if staged && autoNode != nil && autoNode.Staging() != nil {
+		// Confirmed on BlockServer: remove from un-uploaded staging (still cached in TieredCache for Domain Accel).
+		autoNode.Staging().MarkUploaded(hash)
+	}
+	return got, nil
+}
+
+func (f *CachingBlockFetcher) uploadBlockRemote(ctx context.Context, vault, hash string, ciphertext []byte) (string, error) {
 	if src, ok := f.firstDirectWritable(); ok {
 		u := strings.TrimRight(src.Endpoint, "/") + "/v1/blocks"
 		req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(ciphertext))
@@ -507,9 +1006,11 @@ func (f *CachingBlockFetcher) UploadBlock(ctx context.Context, ciphertext []byte
 	}
 
 	if f.api != nil {
-		f.mu.RLock()
-		vault := f.vaultSlug
-		f.mu.RUnlock()
+		if strings.TrimSpace(vault) == "" {
+			f.mu.RLock()
+			vault = f.vaultSlug
+			f.mu.RUnlock()
+		}
 		got, err := f.api.UploadBlockProxy(ctx, vault, ciphertext)
 		if err != nil {
 			return "", err
@@ -523,6 +1024,56 @@ func (f *CachingBlockFetcher) UploadBlock(ctx context.Context, ciphertext []byte
 		return got, nil
 	}
 	return "", fmt.Errorf("no writable block source available")
+}
+
+func (f *CachingBlockFetcher) triggerCollabFlush() {
+	f.mu.RLock()
+	ch := f.collabFlushCh
+	f.mu.RUnlock()
+	if ch != nil {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (f *CachingBlockFetcher) collabFlushLoop(ctx context.Context, node *AutonomyPeerNode, triggerCh <-chan struct{}) {
+	defer f.collabWg.Done()
+	flushPending := func() {
+		if node == nil || node.Staging() == nil {
+			return
+		}
+		pending := node.Staging().ListPending()
+		for _, item := range pending {
+			if ctx.Err() != nil {
+				return
+			}
+			data, ok := node.Staging().Get(item.Hash)
+			if !ok {
+				continue
+			}
+			upCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+			_, err := f.uploadBlockRemote(upCtx, item.Vault, item.Hash, data)
+			cancel()
+			if err == nil {
+				node.Staging().MarkUploaded(item.Hash)
+			}
+		}
+	}
+
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-triggerCh:
+			flushPending()
+		case <-ticker.C:
+			flushPending()
+		}
+	}
 }
 
 // WarmBlockHead issues an HTTP HEAD request against direct CDN/BlockServer sources to warm edge caches without downloading the ciphertext body into local disk cache.

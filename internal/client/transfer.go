@@ -428,7 +428,36 @@ func buildProfileFetcher(api *APIClient, prof *Profile, bundle *ConfigBundle, va
 	if diskMaxPct > 0 {
 		blkCache.SetDiskLimit(0, diskMaxPct)
 	}
-	return NewCachingBlockFetcher(api, blkCache, vault, bundle)
+	fetcher := NewCachingBlockFetcher(api, blkCache, vault, bundle)
+	if prof != nil {
+		autoCfg := prof.EffectiveAutonomy()
+		// One-shot CLI transfers exit upon completion, so keep cloud uploads synchronous instead of
+		// acknowledging async uploads whose background worker would be canceled on Close().
+		autoCfg.CollabAsyncUpload = false
+		if autoCfg.NeedsDomainMesh() {
+			// Bind an ephemeral reachable LAN address (0.0.0.0:0) when advertising via multicast beacon
+			// so other LAN clients can fetch in-flight staged blocks during CLI uploads without colliding with a daemon.
+			if autoCfg.BeaconPort > 0 {
+				autoCfg.ListenAddr = "0.0.0.0:0"
+			} else {
+				autoCfg.ListenAddr = "127.0.0.1:0"
+			}
+			if err := fetcher.ReconcileAutonomy(prof, autoCfg, cacheBase); err == nil {
+				if node := fetcher.AutonomyNode(); node != nil && ((autoCfg.Enabled && autoCfg.Replicas > 1) || len(autoCfg.StaticPeers) > 0) {
+					waitCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					minPeers := 1
+					if autoCfg.Enabled && autoCfg.Replicas > 1 {
+						minPeers = autoCfg.Replicas - 1
+					}
+					node.WaitForPeers(waitCtx, minPeers, 1500*time.Millisecond)
+					cancel()
+				}
+			}
+		} else {
+			_ = fetcher.ReconcileAutonomy(prof, autoCfg, cacheBase)
+		}
+	}
+	return fetcher
 }
 
 // ListVaultPath lists files and directories under remotePath in a logged-in MetaServer vault.

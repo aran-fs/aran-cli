@@ -954,6 +954,7 @@ func CompactVaultWithServer(ctx context.Context, ls *LocalServer, opts CompactOp
 		fetcher = lsFetcher
 	} else {
 		fetcher = NewCachingBlockFetcher(ls.api, lsCache, vault, bundle)
+		fetcher.InheritAutonomyFrom(lsFetcher)
 		defer fetcher.Close()
 	}
 

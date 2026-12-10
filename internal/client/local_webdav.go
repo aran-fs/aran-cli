@@ -31,9 +31,10 @@ import (
 // LocalServer runs a local caching WebDAV server backed by MetaServer + local block cache.
 // Default root "/" serves the configured vault (decrypted by default), and "/raw/" serves raw .Aran manifests.
 type LocalServer struct {
-	api         *APIClient
-	profilePath string
-	profile     *Profile
+	api            *APIClient
+	profilePath    string
+	persistProfile bool
+	profile        *Profile
 	cache       *arancache.TieredCache
 	lockSys     webdav.LockSystem
 
@@ -49,6 +50,9 @@ type LocalServer struct {
 	authUser     string
 	authPass     string
 	fetcher      *CachingBlockFetcher
+	cacheBaseDir string
+	usageTracker *UsageTracker
+	bestEffort   *BestEffortCacheManager
 
 	protoMu     sync.Mutex
 	protoClosed bool
@@ -58,6 +62,8 @@ type LocalServer struct {
 	nfsSrv      *NFSServer
 	nfsSig      string
 	nfsErr      string
+
+	profileMu sync.Mutex
 
 	// In-memory directory & ETag-keyed manifest cache for snappy OS Explorer / Finder browsing
 	dirCacheMu    sync.RWMutex
@@ -80,8 +86,10 @@ type cachedNode struct {
 }
 
 type LocalServerOptions struct {
-	ProfilePath string
-	Profile     *Profile
+	ProfilePath      string
+	PersistProfile   bool // when true, empty ProfilePath persists to DefaultProfilePath()
+	DisableProtocols bool // when true, skip starting SMB/NFS listeners (used by one-shot CLI tools like `cache fill`)
+	Profile          *Profile
 	Vault       string // override default_vault
 	Mode        string // override webdav_mode (decrypted|raw|both)
 	CacheDir    string
@@ -171,8 +179,11 @@ func NewLocalServer(opts LocalServerOptions) (*LocalServer, error) {
 	ls := &LocalServer{
 		api:               api,
 		profilePath:       opts.ProfilePath,
+		persistProfile:    opts.PersistProfile,
 		profile:           opts.Profile,
 		cache:             cache,
+		cacheBaseDir:      cacheBaseDir,
+		usageTracker:      NewUsageTracker(cacheDir),
 		lockSys:           webdav.NewMemLS(),
 		bundle:            bundle,
 		vaultSlug:         vault,
@@ -180,16 +191,26 @@ func NewLocalServer(opts LocalServerOptions) (*LocalServer, error) {
 		modeOverride:      modeOverride,
 		diskLimitOverride: diskLimitOverride,
 		allowWrite:        cc.AllowWrite,
-		prefetch:      cc.PrefetchAhead,
-		syncInterval:  time.Duration(syncSecs) * time.Second,
-		authUser:      opts.BasicUser,
-		authPass:      opts.BasicPass,
-		fetcher:       fetcher,
-		dirCache:      make(map[string]cachedDir),
-		nodeCache:     make(map[string]cachedNode),
-		manifestCache: make(map[string][]byte),
+		prefetch:          cc.PrefetchAhead,
+		syncInterval:      time.Duration(syncSecs) * time.Second,
+		authUser:          opts.BasicUser,
+		authPass:          opts.BasicPass,
+		fetcher:           fetcher,
+		dirCache:          make(map[string]cachedDir),
+		nodeCache:         make(map[string]cachedNode),
+		manifestCache:     make(map[string][]byte),
 	}
-	ls.reconcileProtocols(cc)
+	if opts.Profile != nil {
+		autoCfg := opts.Profile.EffectiveAutonomy()
+		// Always reconcile so disabled mesh configs are recorded accurately on the fetcher too.
+		if err := fetcher.ReconcileAutonomy(opts.Profile, autoCfg, cacheBaseDir); err != nil {
+			log.Printf("[aran-client] autonomy domain start warning: %v", err)
+		}
+		ls.bestEffort = NewBestEffortCacheManager(ls, opts.Profile.EffectiveBestEffortCache())
+	}
+	if !opts.DisableProtocols {
+		ls.reconcileProtocols(cc)
+	}
 	return ls, nil
 }
 
@@ -366,9 +387,148 @@ func (s *LocalServer) Close() {
 	if nfs != nil {
 		nfs.Close()
 	}
+	if s.bestEffort != nil {
+		s.bestEffort.Close()
+	}
+	if s.usageTracker != nil {
+		s.usageTracker.Flush()
+	}
 	if s.fetcher != nil {
 		s.fetcher.Close()
 	}
+}
+
+func (s *LocalServer) BestEffortStatus() BestEffortCacheStatus {
+	if s == nil || s.bestEffort == nil {
+		return BestEffortCacheStatus{Config: DefaultBestEffortCacheConfig(), Phase: "idle"}
+	}
+	return s.bestEffort.Status()
+}
+
+func (s *LocalServer) EffectiveAutonomyConfig() AutonomyConfig {
+	s.profileMu.Lock()
+	defer s.profileMu.Unlock()
+	if s.profile != nil {
+		return s.profile.EffectiveAutonomy()
+	}
+	return DefaultAutonomyConfig()
+}
+
+func (s *LocalServer) saveProfileLocked() error {
+	if s.profile == nil || (!s.persistProfile && s.profilePath == "") {
+		return nil
+	}
+	return SaveProfile(s.profilePath, s.profile)
+}
+
+func (s *LocalServer) UpdateBestEffortConfig(cfg BestEffortCacheConfig) error {
+	cfg.Normalize()
+	s.profileMu.Lock()
+	if s.profile != nil {
+		cp := cfg
+		prev := s.profile.BestEffortCache
+		s.profile.BestEffortCache = &cp
+		if err := s.saveProfileLocked(); err != nil {
+			s.profile.BestEffortCache = prev
+			s.profileMu.Unlock()
+			return err
+		}
+	}
+	s.profileMu.Unlock()
+
+	s.mu.RLock()
+	be := s.bestEffort
+	s.mu.RUnlock()
+	if be != nil {
+		be.Reconcile(cfg)
+	}
+	return nil
+}
+
+func (s *LocalServer) TriggerBestEffortFill(override *BestEffortCacheConfig) (BestEffortCacheStatus, error) {
+	if s == nil || s.bestEffort == nil {
+		return BestEffortCacheStatus{}, errors.New("best-effort cache manager is not initialized")
+	}
+	return s.bestEffort.TriggerAsync(override)
+}
+
+func (s *LocalServer) RunBestEffortFillSync(ctx context.Context, override *BestEffortCacheConfig) (BestEffortCacheStatus, error) {
+	if s == nil || s.bestEffort == nil {
+		return BestEffortCacheStatus{}, errors.New("best-effort cache manager is not initialized")
+	}
+	return s.bestEffort.RunOnce(ctx, override)
+}
+
+func (s *LocalServer) CancelBestEffortFill() bool {
+	if s == nil || s.bestEffort == nil {
+		return false
+	}
+	return s.bestEffort.Cancel()
+}
+
+func (s *LocalServer) AutonomyStatus() AutonomyStatus {
+	if s == nil || s.fetcher == nil {
+		return AutonomyStatus{}
+	}
+	return s.fetcher.AutonomyStatus()
+}
+
+func (s *LocalServer) UpdateAutonomyConfig(cfg AutonomyConfig) error {
+	cfg.Normalize()
+	if cfg.Enabled && cfg.IdentityMode == AutonomyIdentityRegionID && strings.TrimSpace(cfg.RegionID) == "" {
+		cfg.RegionID = GenerateRandomRegionID()
+	}
+
+	s.profileMu.Lock()
+	var profSnap *Profile
+	if s.profile != nil {
+		cp := *s.profile
+		profSnap = &cp
+	}
+	s.profileMu.Unlock()
+
+	if cfg.NeedsDomainMesh() {
+		if _, _, err := ResolveAutonomyIdentity(profSnap, cfg); err != nil {
+			return err
+		}
+	}
+
+	// Reconcile the live node FIRST so an invalid or occupied listen address fails cleanly
+	// without clobbering the persisted profile or taking an active vault offline.
+	s.mu.RLock()
+	baseDir := s.cacheBaseDir
+	fetcher := s.fetcher
+	s.mu.RUnlock()
+	if fetcher != nil {
+		if err := fetcher.ReconcileAutonomy(profSnap, cfg, baseDir); err != nil {
+			return err
+		}
+	}
+
+	s.profileMu.Lock()
+	if s.profile != nil {
+		prev := s.profile.Autonomy
+		cp := cfg
+		s.profile.Autonomy = &cp
+		if err := s.saveProfileLocked(); err != nil {
+			s.profile.Autonomy = prev
+			s.profileMu.Unlock()
+			return err
+		}
+	}
+	s.profileMu.Unlock()
+	return nil
+}
+
+func (s *LocalServer) HealAutonomyNow(ctx context.Context) (int, int, error) {
+	if s == nil || s.fetcher == nil {
+		return 0, 0, errors.New("autonomy not initialized")
+	}
+	node := s.fetcher.AutonomyNode()
+	if node == nil {
+		return 0, 0, errors.New("区域自治未启用")
+	}
+	return node.HealNow(ctx)
 }
 
 // SyncNow pulls the latest remote config from MetaServer and hot-applies changes.
@@ -378,9 +538,53 @@ func (s *LocalServer) SyncNow(ctx context.Context) (*ConfigBundle, error) {
 		return nil, err
 	}
 	s.ApplyBundle(b)
-	if s.profile != nil && s.profilePath != "" {
+
+	var profSnap *Profile
+	var autoCfg AutonomyConfig
+	var beCfg BestEffortCacheConfig
+	var hasProf bool
+
+	s.profileMu.Lock()
+	if s.profile != nil {
+		// Merge on-disk local policy changes (e.g. CLI `autonomy set` / `cache policy`) so periodic
+		// config sync NEVER overwrites an operator's CLI edits with a stale in-memory copy.
+		if s.persistProfile || s.profilePath != "" {
+			if diskProf, lErr := LoadProfile(s.profilePath); lErr == nil && diskProf != nil {
+				if diskProf.Autonomy != nil {
+					cp := *diskProf.Autonomy
+					s.profile.Autonomy = &cp
+				}
+				if diskProf.BestEffortCache != nil {
+					cp := *diskProf.BestEffortCache
+					s.profile.BestEffortCache = &cp
+				}
+			}
+		}
 		s.profile.Bundle = b
-		_ = SaveProfile(s.profilePath, s.profile)
+		_ = s.saveProfileLocked()
+		cp := *s.profile
+		profSnap = &cp
+		autoCfg = s.profile.EffectiveAutonomy()
+		beCfg = s.profile.EffectiveBestEffortCache()
+		hasProf = true
+	}
+	s.profileMu.Unlock()
+
+	// Re-reconcile autonomy & best-effort policies so vault key rotations or CLI policy edits take effect live.
+	if hasProf {
+		s.mu.RLock()
+		fetcher := s.fetcher
+		baseDir := s.cacheBaseDir
+		be := s.bestEffort
+		s.mu.RUnlock()
+		if fetcher != nil {
+			if err := fetcher.ReconcileAutonomy(profSnap, autoCfg, baseDir); err != nil {
+				log.Printf("[aran-client] autonomy reconcile after sync warning: %v", err)
+			}
+		}
+		if be != nil {
+			be.Reconcile(beCfg)
+		}
 	}
 	return b, nil
 }
@@ -606,6 +810,8 @@ func (s *LocalServer) Handler() http.Handler {
 				"block_sources":      srcCnt,
 				"direct_block_fetch": direct,
 				"cache":              s.cache.Stats(),
+				"best_effort_cache":  s.BestEffortStatus(),
+				"autonomy":           s.AutonomyStatus(),
 				"p2p":                s.P2PStats(),
 				"smb":                s.SMBStatus(),
 				"nfs":                s.NFSStatus(),
@@ -933,6 +1139,9 @@ func (s *LocalServer) loadManifestCached(ctx context.Context, node *TreeNode) ([
 }
 
 func (s *LocalServer) openDecryptedReaderForVault(ctx context.Context, vault string, node *TreeNode) (*aran.Reader, error) {
+	if s.usageTracker != nil && node != nil && !node.IsDir {
+		s.usageTracker.RecordAccess(vault, node.Path)
+	}
 	manifestBytes, err := s.loadManifestForVault(ctx, vault, node)
 	if err != nil {
 		return nil, err
