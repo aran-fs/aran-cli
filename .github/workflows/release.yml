@@ -26,6 +26,10 @@ on:
         description: "Update aran-fs/homebrew-tap Formula/aran-cli.rb (requires HOMEBREW_TAP_TOKEN secret)"
         type: boolean
         default: true
+      publish_linux_packages:
+        description: "Build & upload .deb, .rpm, .dsc, and .src.rpm packages to the GitHub Release"
+        type: boolean
+        default: true
 
 permissions:
   contents: write
@@ -277,3 +281,102 @@ jobs:
           git add Formula/aran-cli.rb
           git commit -m "chore(aran-cli): update formula to v${{ steps.ver.outputs.version }}"
           git push origin HEAD:main
+
+  publish-linux-packages:
+    needs: [build-binaries, release-and-publish]
+    if: >-
+      always() &&
+      (
+        (github.event_name == 'push' && needs.build-binaries.result == 'success' && needs.release-and-publish.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish_linux_packages && (
+          inputs.existing_release_tag != '' ||
+          (needs.build-binaries.result == 'success' && needs.release-and-publish.result == 'success')
+        ))
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dpkg-dev & rpm tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dpkg-dev rpm cpio
+      - name: Resolve version & tag
+        id: ver
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.existing_release_tag }}" ]; then
+            TAG="${{ inputs.existing_release_tag }}"
+            VER="${{ inputs.version }}"
+            if [ -z "$VER" ]; then VER="${TAG#v}"; fi
+          elif [ -n "${{ inputs.version }}" ]; then
+            VER="${{ inputs.version }}"
+            TAG="v${VER#v}"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VER="${VER#v}"
+          if [ -z "$VER" ]; then echo "Could not resolve version" >&2; exit 1; fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Download newly built binaries
+        if: ${{ github.event_name == 'push' || inputs.existing_release_tag == '' }}
+        uses: actions/download-artifact@v4
+        with:
+          path: prebuilt
+          merge-multiple: true
+      - name: Download Linux binaries from existing GitHub Release
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.existing_release_tag != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p prebuilt
+          gh release download "${{ steps.ver.outputs.tag }}" \
+            --pattern "aran-client-linux-*" \
+            --pattern "SHA256SUMS.txt" \
+            --dir prebuilt
+      - name: Build & verify .deb and .rpm packages (amd64 + arm64)
+        shell: bash
+        run: |
+          CHECKSUM_ARG=()
+          if [ -f prebuilt/SHA256SUMS.txt ]; then
+            CHECKSUM_ARG=(--checksums prebuilt/SHA256SUMS.txt)
+          fi
+          python3 packaging/linux/scripts/build_packages.py \
+            --version "${{ steps.ver.outputs.version }}" \
+            --prebuilt-dir prebuilt \
+            "${CHECKSUM_ARG[@]}" \
+            --out-dir packaging/linux/dist
+          python3 packaging/linux/scripts/verify_packages.py \
+            --dist-dir packaging/linux/dist \
+            --version "${{ steps.ver.outputs.version }}"
+          sudo apt-get install -y ./packaging/linux/dist/aran-cli_*_amd64.deb
+          aran-cli --version
+          aran-client --version
+      - name: Build offline vendored source bundles (.orig.tar.gz, .dsc, .src.rpm)
+        run: |
+          python3 packaging/linux/scripts/build_source_bundle.py \
+            --ref "${{ steps.ver.outputs.tag }}" \
+            --version "${{ steps.ver.outputs.version }}" \
+            --out-dir packaging/linux/dist-src
+          ls -lh packaging/linux/dist-src/
+      - name: Upload Linux packages & source bundles to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "${{ steps.ver.outputs.tag }}" \
+            packaging/linux/dist/*.deb \
+            packaging/linux/dist/*.rpm \
+            packaging/linux/dist-src/*.src.rpm \
+            packaging/linux/dist-src/*.orig.tar.gz \
+            packaging/linux/dist-src/*.dsc \
+            packaging/linux/dist-src/*.debian.tar.* \
+            --clobber

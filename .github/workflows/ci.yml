@@ -48,3 +48,31 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - run: python python/scripts/build_wheels.py --only-current
       - run: python python/scripts/verify_wheels.py --require-uvx
+
+  verify-linux-packages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dpkg-dev & rpm tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends dpkg-dev rpm cpio
+      - name: Build & verify .deb and .rpm packages
+        run: |
+          python3 packaging/linux/scripts/build_packages.py --only-current
+          python3 packaging/linux/scripts/verify_packages.py
+          sudo apt-get install -y ./packaging/linux/dist/aran-cli_*_amd64.deb
+          aran-cli --version
+          aran-client --version
+      - name: Build & inspect offline source bundle (.orig.tar.gz, .dsc, .src.rpm)
+        run: |
+          python3 packaging/linux/scripts/build_source_bundle.py --ref HEAD
+          ls -lh packaging/linux/dist-src/
+          rpm -qip packaging/linux/dist-src/*.src.rpm
+          rpm -qlp packaging/linux/dist-src/*.src.rpm

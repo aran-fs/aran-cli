@@ -45,6 +45,11 @@ Cross-platform local caching client for **Aran MetaServer** (`aran-client`), pow
 brew install aran-fs/tap/aran-cli
 aran-cli --version
 
+# Debian / Ubuntu (.deb) & Fedora / RHEL (.rpm) from GitHub Releases
+# See packaging/linux/README.md for PPA / COPR / OBS source packaging
+curl -fsSLO https://github.com/aran-fs/aran-cli/releases/latest/download/aran-cli_0.6.3_amd64.deb
+sudo apt install ./aran-cli_0.6.3_amd64.deb
+
 # Run directly with uvx (PyPI platform wheel — no Node.js required)
 uvx aran-cli --version
 

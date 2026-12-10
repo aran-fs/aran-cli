@@ -1,0 +1,5 @@
+aran-cli (0.6.3-1) unstable; urgency=medium
+
+  * Initial Debian packaging for aran-cli.
+
+ -- Aran Maintainers <maintainers@aran.ivjn.us>  Wed, 09 Dec 2026 10:22:06 +0000

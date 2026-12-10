@@ -1,0 +1,51 @@
+%global debug_package %{nil}
+
+Name:           aran-cli
+Version:        0.6.3
+Release:        1%{?dist}
+Summary:        Local cache client for Aran MetaServer (WebDAV, SMB2, NFSv3, P2P)
+
+License:        MIT
+URL:            https://aran.ivjn.us
+Source0:        %{name}-%{version}.tar.gz
+
+BuildRequires:  golang >= 1.26
+
+%description
+Cross-platform CLI and local caching gateway for Aran MetaServer (aran-client),
+powered by aran-core.
+
+Features include offline FIPS 203 ML-KEM key generation and AES-GCM-DET archive
+encryption/verification, MetaServer upload/download/warm-up and small-file
+packing/compaction, built-in WebDAV/SMB2/NFSv3 servers, and P2P UDP block swarm
+acceleration.
+
+%prep
+%autosetup -n %{name}-%{version}
+
+%build
+export CGO_ENABLED=0
+export GOTOOLCHAIN=local
+export GOCACHE="$PWD/.gocache"
+export GOPATH="$PWD/.gopath"
+go build -mod=vendor -trimpath \
+  -ldflags="-s -w -X main.version=%{version}" \
+  -o aran-cli ./cmd/aran-cli
+
+%install
+install -Dm0755 aran-cli %{buildroot}%{_bindir}/aran-cli
+ln -sf aran-cli %{buildroot}%{_bindir}/aran-client
+
+%check
+%{buildroot}%{_bindir}/aran-cli --version
+%{buildroot}%{_bindir}/aran-client --version
+
+%files
+%license LICENSE
+%doc README.md
+%{_bindir}/aran-cli
+%{_bindir}/aran-client
+
+%changelog
+* Wed Dec 09 2026 Aran Maintainers <maintainers@aran.ivjn.us> - 0.6.3-1
+- Initial RPM package for aran-cli

@@ -1,0 +1,81 @@
+# Linux Packaging (`.deb` / `.rpm` / Official Upstream Sources)
+
+This directory contains standard packaging definitions and build scripts for **Debian / Ubuntu (`apt`)** and **Fedora / RHEL / Rocky / Alma / openSUSE (`dnf` / `yum`)**:
+
+- `debian/` — Standard `3.0 (quilt)` Debian source packaging (`control`, `rules`, `copyright`, `changelog`, `aran-cli.links`) configured for **offline vendored Go builds** (`CGO_ENABLED=0 GOTOOLCHAIN=local go build -mod=vendor`).
+- `rpm/aran-cli.spec` — Standard Fedora / EPEL / COPR / OBS RPM spec file configured for **offline vendored Go builds** and `%check` verification.
+- `scripts/build_packages.py` — Builds binary `.deb` (`amd64`, `arm64`) and `.rpm` (`x86_64`, `aarch64`) packages attached to GitHub Releases.
+- `scripts/build_source_bundle.py` — Exports a clean Git tree, vendors Go modules (`go mod vendor`), and generates offline-buildable `.orig.tar.gz`, `.dsc` + `.debian.tar.xz`, and `.src.rpm` artifacts ready for official distro builders.
+- `scripts/verify_packages.py` — Validates `.deb` / `.rpm` metadata, file paths, symlinks (`aran-client -> aran-cli`), and executes the host-architecture binary (`--version`).
+
+## 1. Direct User Install from GitHub Releases
+
+### Debian / Ubuntu (`apt`)
+
+```bash
+# Replace 0.6.3 and amd64 (or arm64) as needed
+curl -fsSLO https://github.com/aran-fs/aran-cli/releases/download/v0.6.3/aran-cli_0.6.3_amd64.deb
+sudo apt install ./aran-cli_0.6.3_amd64.deb
+aran-cli --version
+```
+
+### Fedora / RHEL / Rocky / Alma (`dnf` / `yum`)
+
+```bash
+# Replace 0.6.3 and x86_64 (or aarch64) as needed
+curl -fsSLO https://github.com/aran-fs/aran-cli/releases/download/v0.6.3/aran-cli-0.6.3-1.x86_64.rpm
+sudo dnf install ./aran-cli-0.6.3-1.x86_64.rpm
+aran-cli --version
+```
+
+## 2. Building Offline Source Bundles (PPA / COPR / OBS / Upstream)
+
+> Note: `go.mod` currently targets **Go 1.26**. Ensure the target distro buildroot provides `golang >= 1.26` (e.g., Fedora Rawhide / recent Fedora, Debian unstable/sid, Ubuntu PPA with a Go 1.26 toolchain package, or OBS `devel:languages:go`).
+
+```bash
+# Generate vendored source archives + .dsc (Debian) + .src.rpm (RPM) from a tag:
+python3 packaging/linux/scripts/build_source_bundle.py --ref v0.6.3 --version 0.6.3
+```
+
+Outputs in `packaging/linux/dist-src/`:
+
+- `aran-cli_0.6.3.orig.tar.gz`, `aran-cli_0.6.3-1.dsc`, `aran-cli_0.6.3-1.debian.tar.xz` (when `dpkg-source` is installed)
+- `aran-cli-0.6.3.tar.gz`, `aran-cli.spec`, `aran-cli-0.6.3-1.src.rpm` (when `rpmbuild` is installed)
+
+### Submitting to Fedora COPR (Official Fedora Community Repo)
+
+```bash
+# 1. Create a COPR project (e.g. aran-fs/aran-cli) at https://copr.fedorainfracloud.org/
+# 2. Submit the generated SRPM:
+copr-cli build aran-fs/aran-cli packaging/linux/dist-src/aran-cli-0.6.3-1.src.rpm
+
+# Users then install with:
+sudo dnf copr enable aran-fs/aran-cli
+sudo dnf install aran-cli
+```
+
+### Submitting to Ubuntu PPA (Launchpad)
+
+```bash
+# 1. Generate a signed Debian source package targeting an Ubuntu series (e.g. noble):
+python3 packaging/linux/scripts/build_source_bundle.py --ref v0.6.3 --version 0.6.3 --distro noble
+# 2. Unpack & sign with your Launchpad GPG key:
+dpkg-source -x packaging/linux/dist-src/aran-cli_0.6.3-1.dsc /tmp/aran-cli-ppa
+(cd /tmp/aran-cli-ppa && debuild -S -sa)
+# 3. Upload to your PPA:
+dput ppa:<owner>/aran-cli /tmp/aran-cli_0.6.3-1_source.changes
+```
+
+### Submitting to openSUSE Build Service (OBS — Multi-Distro Official APT + YUM)
+
+OBS can build **Debian, Ubuntu, Fedora, RHEL/EPEL, and openSUSE** repositories with GPG signing from the single vendored source bundle:
+
+- Upload `aran-cli_0.6.3.orig.tar.gz`, `aran-cli_0.6.3-1.dsc`, `aran-cli_0.6.3-1.debian.tar.xz` (for Debian/Ubuntu targets) and `aran-cli-0.6.3.tar.gz` + `aran-cli.spec` (for Fedora/RHEL/openSUSE targets) into your OBS package directory via `osc`.
+
+## 3. Local Binary Package Build & Smoke Test (Linux)
+
+```bash
+# Build current architecture .deb and .rpm directly from source
+python3 packaging/linux/scripts/build_packages.py --only-current
+python3 packaging/linux/scripts/verify_packages.py
+```

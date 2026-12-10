@@ -26,6 +26,12 @@ __pycache__/
 # Homebrew generated formula
 /homebrew/Formula/
 
+# Linux package build outputs
+/packaging/linux/dist/
+/packaging/linux/dist-src/
+*.deb
+*.rpm
+
 # OS / IDE
 .DS_Store
 Thumbs.db

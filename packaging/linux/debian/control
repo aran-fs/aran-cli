@@ -1,0 +1,24 @@
+Source: aran-cli
+Section: utils
+Priority: optional
+Maintainer: Aran Maintainers <maintainers@aran.ivjn.us>
+Build-Depends:
+ debhelper-compat (= 13),
+ golang-go (>= 2:1.26~) | golang-1.26-go
+Standards-Version: 4.7.0
+Homepage: https://aran.ivjn.us
+Vcs-Browser: https://github.com/aran-fs/aran-cli
+Vcs-Git: https://github.com/aran-fs/aran-cli.git
+Rules-Requires-Root: no
+
+Package: aran-cli
+Architecture: any
+Depends: ${misc:Depends}
+Description: Local cache client for Aran MetaServer (WebDAV / SMB2 / NFSv3 / P2P)
+ Cross-platform CLI and local caching gateway for Aran MetaServer
+ (aran-client), powered by aran-core.
+ .
+ Features include offline FIPS 203 ML-KEM key generation and AES-GCM-DET
+ archive encryption/verification, MetaServer upload/download/warm-up and
+ small-file packing/compaction, built-in WebDAV/SMB2/NFSv3 servers, and
+ P2P UDP block swarm acceleration.

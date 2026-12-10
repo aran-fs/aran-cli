@@ -1,0 +1,31 @@
+#!/usr/bin/make -f
+
+export DH_VERBOSE = 1
+export CGO_ENABLED = 0
+export GOTOOLCHAIN = local
+export GOCACHE = $(CURDIR)/.gocache
+export GOPATH = $(CURDIR)/.gopath
+
+include /usr/share/dpkg/pkg-info.mk
+UPSTREAM_VERSION := $(shell echo '$(DEB_VERSION_UPSTREAM)' | sed 's/+.*//')
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	go build -mod=vendor -trimpath \
+		-ldflags="-s -w -X main.version=$(UPSTREAM_VERSION)" \
+		-o aran-cli ./cmd/aran-cli
+
+override_dh_auto_test:
+	./aran-cli --version
+
+override_dh_auto_install:
+	install -Dm0755 aran-cli debian/aran-cli/usr/bin/aran-cli
+
+override_dh_auto_clean:
+	rm -rf aran-cli .gocache .gopath
+	dh_auto_clean
+
+override_dh_dwz:
+	# Static Go binaries do not need dwz DWARF compression.
