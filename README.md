@@ -11,6 +11,7 @@
 [![PyPI aran-cli](https://img.shields.io/pypi/v/aran-cli?label=pypi%20%7C%20uvx)](https://pypi.org/project/aran-cli/)
 [![Homebrew Tap](https://img.shields.io/badge/homebrew-aran--fs%2Ftap-FBB040?logo=homebrew&logoColor=white)](https://github.com/aran-fs/homebrew-tap)
 [![Ubuntu PPA](https://img.shields.io/badge/Ubuntu%20PPA-aran--fs%2Faran--cli-E95420?logo=ubuntu&logoColor=white)](https://launchpad.net/~aran-fs/+archive/ubuntu/aran-cli)
+[![Fedora COPR](https://copr.fedorainfracloud.org/coprs/ivjnus/aran-cli/package/aran-cli/status_image/last_build.png)](https://copr.fedorainfracloud.org/coprs/ivjnus/aran-cli/)
 [![CI](https://github.com/aran-fs/aran-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/aran-fs/aran-cli/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
@@ -51,7 +52,12 @@ sudo add-apt-repository ppa:aran-fs/aran-cli
 sudo apt update && sudo apt install aran-cli
 aran-cli --version
 
-# Debian / Fedora / RHEL (.deb & .rpm from GitHub Releases; see packaging/linux/README.md)
+# Fedora / RHEL / Rocky / AlmaLinux (Official Fedora COPR — x86_64 & aarch64)
+sudo dnf copr enable ivjnus/aran-cli
+sudo dnf install aran-cli
+aran-cli --version
+
+# Direct .deb / .rpm from GitHub Releases (see packaging/linux/README.md)
 curl -fsSLO https://github.com/aran-fs/aran-cli/releases/latest/download/aran-cli_0.6.3_amd64.deb
 sudo apt install ./aran-cli_0.6.3_amd64.deb
 

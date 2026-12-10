@@ -42,16 +42,22 @@ Outputs in `packaging/linux/dist-src/`:
 - `aran-cli_0.6.3.orig.tar.gz`, `aran-cli_0.6.3-1.dsc`, `aran-cli_0.6.3-1.debian.tar.xz` (when `dpkg-source` is installed)
 - `aran-cli-0.6.3.tar.gz`, `aran-cli.spec`, `aran-cli-0.6.3-1.src.rpm` (when `rpmbuild` is installed)
 
-### Submitting to Fedora COPR (Official Fedora Community Repo)
+### Submitting to Fedora COPR (`ivjnus/aran-cli`)
+
+Official COPR project: https://copr.fedorainfracloud.org/coprs/ivjnus/aran-cli/ (Fedora 44 / 45 / Rawhide + EPEL 9 / 10, `x86_64` & `aarch64`).
+
+Users install with:
 
 ```bash
-# 1. Create a COPR project (e.g. aran-fs/aran-cli) at https://copr.fedorainfracloud.org/
-# 2. Submit the generated SRPM:
-copr-cli build aran-fs/aran-cli packaging/linux/dist-src/aran-cli-0.6.3-1.src.rpm
-
-# Users then install with:
-sudo dnf copr enable aran-fs/aran-cli
+sudo dnf copr enable ivjnus/aran-cli
 sudo dnf install aran-cli
+```
+
+Maintainer build submission:
+
+```bash
+# Submit the generated SRPM (or paste the GitHub Release .src.rpm URL in Copr Web UI):
+copr-cli build ivjnus/aran-cli https://github.com/aran-fs/aran-cli/releases/download/v0.6.3/aran-cli-0.6.3-1.src.rpm
 ```
 
 ### Submitting to Ubuntu PPA (Launchpad — `ppa:aran-fs/aran-cli`)
