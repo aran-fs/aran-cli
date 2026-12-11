@@ -217,6 +217,7 @@ func (m *Manager) MountLocal(mountPoint, driver, mode string, readOnly bool) (*M
 		m.mu.Lock()
 		m.mountErr = err.Error()
 		m.mu.Unlock()
+		CaptureError(err, "mount", map[string]string{"driver": strings.TrimSpace(driver), "mode": mode})
 		return nil, err
 	}
 
@@ -331,8 +332,42 @@ func OpenPath(p string) {
 	_ = cmd.Start()
 }
 
+type debugStatusRecorder struct {
+	http.ResponseWriter
+	status int
+}
+
+func (r *debugStatusRecorder) WriteHeader(code int) {
+	r.status = code
+	r.ResponseWriter.WriteHeader(code)
+}
+
+func (r *debugStatusRecorder) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
 func (m *Manager) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var start time.Time
+		var rec *debugStatusRecorder
+		if IsDebugEnabled() {
+			start = time.Now()
+			rec = &debugStatusRecorder{ResponseWriter: w, status: http.StatusOK}
+			w = rec
+			defer func() {
+				Debugf("http", "%s %s -> %d (%s)", r.Method, r.URL.Path, rec.status, time.Since(start).Round(time.Millisecond))
+			}()
+		}
+		defer func() {
+			if rv := recover(); rv != nil {
+				CapturePanic(rv, "http", map[string]string{
+					"method": r.Method,
+					"path":   r.URL.Path,
+				})
+				writeLocalError(w, http.StatusInternalServerError, "internal server error")
+			}
+		}()
+
 		// Optional Basic Auth if user explicitly bound to non-loopback with --auth
 		if m.authUser != "" || m.authPass != "" {
 			u, p, ok := r.BasicAuth()
@@ -504,6 +539,12 @@ func (m *Manager) handleAPI(w http.ResponseWriter, r *http.Request) {
 		m.apiAutonomyPut(w, r)
 	case sub == "/autonomy/heal" && r.Method == http.MethodPost:
 		m.apiAutonomyHeal(w, r)
+	case sub == "/debug" && r.Method == http.MethodGet:
+		m.apiDebugGet(w, r)
+	case sub == "/debug" && r.Method == http.MethodPut:
+		m.apiDebugPut(w, r)
+	case sub == "/debug/test" && r.Method == http.MethodPost:
+		m.apiDebugTest(w, r)
 	case sub == "/tree" && r.Method == http.MethodGet:
 		m.apiTree(w, r)
 	case sub == "/file" && (r.Method == http.MethodGet || r.Method == http.MethodHead):
@@ -579,6 +620,7 @@ func (m *Manager) apiStatus(w http.ResponseWriter, r *http.Request) {
 			"webdav_base": baseURL,
 			"mount":       mountInfo,
 			"winfsp":      DetectWinFsp(),
+			"debug":       CurrentDiagnosticsStatus(),
 			"default_url": "https://meta.ivjn.us",
 		})
 		return
@@ -670,6 +712,7 @@ func (m *Manager) apiStatus(w http.ResponseWriter, r *http.Request) {
 		"mount":            mountInfo,
 		"warm":             m.WarmStatus(),
 		"compact":          m.CompactStatus(),
+		"debug":            CurrentDiagnosticsStatus(),
 	})
 }
 
@@ -1878,6 +1921,95 @@ func (m *Manager) apiAutonomyHeal(w http.ResponseWriter, r *http.Request) {
 		"repaired":                repaired,
 		"under_replicated_blocks": remaining,
 		"status":                  ls.AutonomyStatus(),
+	})
+}
+
+func (m *Manager) apiDebugGet(w http.ResponseWriter, _ *http.Request) {
+	writeLocalJSON(w, http.StatusOK, CurrentDiagnosticsStatus())
+}
+
+func (m *Manager) apiDebugPut(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled           *bool    `json:"enabled"`
+		LogFile           *string  `json:"log_file"`
+		ClearLogFile      bool     `json:"clear_log_file"`
+		SentryEnabled     *bool    `json:"sentry_enabled"`
+		SentryDSN         *string  `json:"sentry_dsn"`
+		ClearSentryDSN    bool     `json:"clear_sentry_dsn"`
+		SentryEnvironment *string  `json:"sentry_environment"`
+		SentrySampleRate  *float64 `json:"sentry_sample_rate"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeLocalError(w, http.StatusBadRequest, "invalid json")
+		return
+	}
+	cfg := CurrentDebugConfig()
+	if req.Enabled != nil {
+		cfg.Enabled = *req.Enabled
+	}
+	if req.ClearLogFile {
+		cfg.LogFile = ""
+	} else if req.LogFile != nil {
+		cfg.LogFile = strings.TrimSpace(*req.LogFile)
+	}
+	if req.SentryEnabled != nil {
+		cfg.SentryEnabled = *req.SentryEnabled
+	}
+	if req.ClearSentryDSN {
+		cfg.SentryDSN = ""
+	} else if req.SentryDSN != nil && strings.TrimSpace(*req.SentryDSN) != "" {
+		cfg.SentryDSN = strings.TrimSpace(*req.SentryDSN)
+	}
+	if req.SentryEnvironment != nil && strings.TrimSpace(*req.SentryEnvironment) != "" {
+		cfg.SentryEnvironment = strings.TrimSpace(*req.SentryEnvironment)
+	}
+	if req.SentrySampleRate != nil {
+		if *req.SentrySampleRate <= 0 || *req.SentrySampleRate > 1 {
+			writeLocalError(w, http.StatusBadRequest, "sentry_sample_rate 必须在 (0, 1] 范围内")
+			return
+		}
+		cfg.SentrySampleRate = *req.SentrySampleRate
+	}
+	cfg.Normalize()
+
+	cfgPath, saveErr := SaveDebugConfig(m.profilePath, cfg)
+	if saveErr != nil {
+		writeLocalError(w, http.StatusInternalServerError, fmt.Sprintf("保存调试配置失败: %v", saveErr))
+		return
+	}
+	if initErr := InitDiagnostics(cfg, "", cfgPath); initErr != nil {
+		writeLocalError(w, http.StatusBadRequest, initErr.Error())
+		return
+	}
+	writeLocalJSON(w, http.StatusOK, CurrentDiagnosticsStatus())
+}
+
+func (m *Manager) apiDebugTest(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Message string `json:"message"`
+	}
+	_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req)
+	msg := strings.TrimSpace(req.Message)
+	if msg == "" {
+		msg = "aran-cli diagnostics test event"
+	}
+	debugLogged := IsDebugEnabled()
+	if debugLogged {
+		Debugf("diagnostics", "test event: %s", msg)
+	}
+	eventID := ""
+	flushed := true
+	if IsSentryActive() {
+		eventID = CaptureMessage("info", "diagnostics", msg, map[string]string{"source": "web_ui"})
+		flushed = FlushDiagnostics(2 * time.Second)
+	}
+	writeLocalJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"debug_logged": debugLogged,
+		"sentry_sent":  eventID != "",
+		"event_id":     eventID,
+		"flushed":      flushed,
+		"status":       CurrentDiagnosticsStatus(),
 	})
 }
 

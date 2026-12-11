@@ -944,7 +944,7 @@ func NewAutonomyPeerNode(
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(cacheBaseDir) == "" {
+	if strings.TrimSpace(cacheBaseDir) == "" || strings.TrimSpace(cacheBaseDir) == "-" {
 		cacheBaseDir = DefaultCacheDir()
 	}
 	var store *AutonomyStore

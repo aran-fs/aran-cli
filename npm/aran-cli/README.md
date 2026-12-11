@@ -21,9 +21,12 @@ npx aran-cli inspect ./photos-aran/thumb.jpg.Aran
 npx aran-cli compact ./photos-aran --dry-run
 npx aran-cli unpack ./photos-aran/thumb.jpg.Aran -o ./thumb-standalone.jpg.Aran
 
-# Decrypt from local manifest, HTTPS URL, or aran:// link
-npx aran-cli fetch ./video.mp4.Aran --cdn https://cdn.ivjn.us -o ./video.mp4
-npx aran-cli fetch aran://cdn.ivjn.us/path/to/demo.mp4.Aran --kem-private-key-file ./kem.priv -o ./demo.mp4
+# Decrypt offline directly from local pool (auto-detects ./meta/ or pass --pool)
+npx aran-cli decrypt ./video.mp4.Aran --kem-private-key-file ./kem.priv -o ./video-restored.mp4
+
+# Decrypt online from CDN, HTTPS URL, or aran:// link
+npx aran-cli fetch ./video.mp4.Aran --cdn https://cdn.ivjn.cn/meta -o ./video.mp4
+npx aran-cli fetch aran://cdn.ivjn.cn/path/to/demo.mp4.Aran --kem-private-key-file ./kem.priv -o ./demo.mp4
 ```
 
 ### 2. Login, upload & download files on MetaServer

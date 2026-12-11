@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"sync"
 	"time"
 
 	"fyne.io/systray"
@@ -47,6 +48,28 @@ func RunTray(ctx context.Context, mgr *Manager, opts TrayOptions) error {
 
 		mQuit := systray.AddMenuItem("退出 Aran Client", "卸载磁盘并退出常驻服务")
 
+		var errMu sync.Mutex
+		var lastMountErr string
+		lastServer := mgr.LocalServer()
+		lastMounted, _, _ := mgr.MountStatus()
+		setMountErr := func(msg string) {
+			errMu.Lock()
+			lastMountErr = msg
+			errMu.Unlock()
+		}
+		reconcileMountErr := func(ls *LocalServer, mounted bool) string {
+			errMu.Lock()
+			defer errMu.Unlock()
+			if ls == nil || ls != lastServer {
+				lastMountErr = ""
+				lastServer = ls
+			}
+			if mounted != lastMounted {
+				lastMountErr = ""
+				lastMounted = mounted
+			}
+			return lastMountErr
+		}
 		refreshMenu := func() {
 			ls := mgr.LocalServer()
 			if ls == nil {
@@ -73,13 +96,22 @@ func RunTray(ctx context.Context, mgr *Manager, opts TrayOptions) error {
 			}
 
 			mounted, mp, drv := mgr.MountStatus()
+			curErr := reconcileMountErr(ls, mounted)
 			if mounted {
-				mMountInfo.SetTitle(fmt.Sprintf("已挂载: %s (%s)", mp, drv))
+				if curErr != "" {
+					mMountInfo.SetTitle(fmt.Sprintf("卸载失败: %s（打开 Web 控制台查看详情）", mp))
+				} else {
+					mMountInfo.SetTitle(fmt.Sprintf("已挂载: %s (%s)", mp, drv))
+				}
 				mToggleMount.SetTitle(fmt.Sprintf("卸载磁盘 (%s)", mp))
 				mOpenMount.Enable()
 				systray.SetTooltip(fmt.Sprintf("Aran Client — 已挂载 %s", mp))
 			} else {
-				mMountInfo.SetTitle("挂载状态: 未挂载")
+				if curErr != "" {
+					mMountInfo.SetTitle("挂载失败（打开 Web 控制台查看详情）")
+				} else {
+					mMountInfo.SetTitle("挂载状态: 未挂载")
+				}
 				mToggleMount.SetTitle("一键挂载磁盘")
 				mOpenMount.Disable()
 				systray.SetTooltip("Aran Client — 本地缓存 WebDAV 运行中")
@@ -95,6 +127,9 @@ func RunTray(ctx context.Context, mgr *Manager, opts TrayOptions) error {
 				}
 				if _, err := mgr.MountLocal(opts.AutoMountPoint, "auto", mode, false); err != nil {
 					log.Printf("[aran-client] 自动挂载失败: %v", err)
+					setMountErr(err.Error())
+				} else {
+					setMountErr("")
 				}
 				refreshMenu()
 			}()
@@ -125,10 +160,12 @@ func RunTray(ctx context.Context, mgr *Manager, opts TrayOptions) error {
 						mounted, mp, err := mgr.ToggleMount(opts.AutoMountPoint, opts.AutoMountRaw)
 						if err != nil {
 							log.Printf("[aran-client] 挂载操作失败: %v", err)
-							mMountInfo.SetTitle("挂载失败（请打开 Web 控制台查看详情）")
+							setMountErr(err.Error())
 						} else if mounted {
+							setMountErr("")
 							log.Printf("[aran-client] 已挂载至 %s", mp)
 						} else {
+							setMountErr("")
 							log.Printf("[aran-client] 已卸载磁盘")
 						}
 						refreshMenu()

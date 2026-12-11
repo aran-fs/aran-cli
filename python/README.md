@@ -35,9 +35,12 @@ uvx aran-cli encrypt ./video.mp4 --method AES-GCM-DET --kem-public-key-file ./ke
 uvx aran-cli inspect ./video.mp4.Aran
 uvx aran-cli verify ./video.mp4.Aran
 
-# Decrypt from local manifest, HTTPS URL, or aran:// link
-uvx aran-cli fetch ./video.mp4.Aran --cdn https://cdn.ivjn.us -o ./video.mp4
-uvx aran-cli fetch aran://cdn.ivjn.us/path/to/demo.mp4.Aran --kem-private-key-file ./kem.priv -o ./demo.mp4
+# Decrypt offline directly from local pool (auto-detects ./meta/ or pass --pool)
+uvx aran-cli decrypt ./video.mp4.Aran --kem-private-key-file ./kem.priv -o ./video-restored.mp4
+
+# Decrypt online from CDN, HTTPS URL, or aran:// link
+uvx aran-cli fetch ./video.mp4.Aran --cdn https://cdn.ivjn.cn/meta -o ./video.mp4
+uvx aran-cli fetch aran://cdn.ivjn.cn/path/to/demo.mp4.Aran --kem-private-key-file ./kem.priv -o ./demo.mp4
 ```
 
 ### 2. Login, list, upload & download on MetaServer

@@ -561,6 +561,34 @@
     max-width: 380px;
   }
   .toast.err { border-color: var(--err); color: #fecaca; }
+  details.adv-details {
+    margin-top: 10px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 8px 12px;
+    background: rgba(6, 10, 20, 0.45);
+  }
+  details.adv-details summary {
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #93c5fd;
+    user-select: none;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  details.adv-details summary::before {
+    content: "▸";
+    display: inline-block;
+    transition: transform 0.15s ease;
+  }
+  details.adv-details[open] summary::before { transform: rotate(90deg); }
+  details.adv-details[open] summary { margin-bottom: 12px; }
+  .upload-banner-col { display: flex; flex-direction: column; gap: 6px; flex: 1; min-width: 0; }
+  .upload-prog-track { width: 100%; height: 5px; border-radius: 999px; background: rgba(148, 163, 184, 0.18); overflow: hidden; }
+  .upload-prog-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--cyan), var(--indigo)); transition: width 0.15s ease; }
 
   @media (max-width: 1040px) {
     .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -740,7 +768,10 @@
         </div>
 
         <div id="uploadBanner" class="upload-banner hidden">
-          <span id="uploadText">正在上传…</span>
+          <div class="upload-banner-col">
+            <span id="uploadText">正在上传…</span>
+            <div class="upload-prog-track"><div id="uploadProgFill" class="upload-prog-fill"></div></div>
+          </div>
           <span id="uploadCount" class="pill blue">0/0</span>
         </div>
         <div id="warmBanner" class="upload-banner hidden">
@@ -913,24 +944,27 @@
       </div>
 
       <div class="card">
-        <h3>P2P UDP 协同加速与做种</h3>
-        <p class="muted" style="margin:0 0 12px">开启后自动加入 UDP P2P 网络拉取密文块，并将本地已缓存密文块共享给同组节点（支持 NAT STUN 打洞与 HTTP 竞速，保存后热生效）。</p>
+        <h3>P2P UDP 协同加速与做种（广域 / 跨网段）</h3>
+        <p class="muted" style="margin:0 0 12px">通过 Discovery 服务器或静态节点跨网段共享密文块（支持 NAT STUN 打洞与 HTTP 竞速，保存后热生效）。若只需<strong>同一局域网设备互助</strong>，默认开启的「缓存与块源 → 自治域加速/协同」即可免配置生效。</p>
         <div class="toggle-row">
           <label class="switch-label"><input type="checkbox" id="cP2PEnabled" /> <strong>启用 P2P UDP 加速</strong></label>
           <label class="switch-label"><input type="checkbox" id="cP2PRace" /> 与 HTTP 并行竞速（先到先得）</label>
           <label class="switch-label"><input type="checkbox" id="cP2PServe" /> 向同组节点做种本地缓存块</label>
         </div>
-        <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(210px,1fr))">
-          <div class="field"><label>P2P 分组 (Group)</label><input id="cP2PGroup" placeholder="default" /></div>
-          <div class="field"><label>Discovery URL（留空自动使用主块源 /p2p）</label><input id="cP2PDiscovery" placeholder="https://block.example.com/p2p" /></div>
-          <div class="field"><label>Discovery Token（留空保持不变）</label><input id="cP2PToken" type="password" placeholder="留空表示不修改" /></div>
-          <div class="field"><label>本地 UDP 端口 (0=随机)</label><input id="cP2PPort" type="number" min="0" max="65535" /></div>
-          <div class="field"><label>单块 P2P 超时（秒, 2-120）</label><input id="cP2PTimeout" type="number" min="2" max="120" /></div>
-          <div class="field"><label>静态节点列表（逗号分隔 ip:port）</label><input id="cP2PPeers" placeholder="192.168.1.10:8083" /></div>
-        </div>
-        <div class="toggle-row" style="margin-bottom:0">
-          <label class="switch-label"><input type="checkbox" id="cP2PClearTok" /> 清空已保存的 Discovery Token</label>
-        </div>
+        <details class="adv-details">
+          <summary>高级 P2P 参数（分组、Discovery、端口、静态节点）</summary>
+          <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(210px,1fr))">
+            <div class="field"><label>P2P 分组 (Group)</label><input id="cP2PGroup" placeholder="default" /></div>
+            <div class="field"><label>Discovery URL（留空自动使用主块源 /p2p）</label><input id="cP2PDiscovery" placeholder="https://block.example.com/p2p" /></div>
+            <div class="field"><label>Discovery Token（留空保持不变）</label><input id="cP2PToken" type="password" placeholder="留空表示不修改" /></div>
+            <div class="field"><label>本地 UDP 端口 (0=随机)</label><input id="cP2PPort" type="number" min="0" max="65535" /></div>
+            <div class="field"><label>单块 P2P 超时（秒, 2-120）</label><input id="cP2PTimeout" type="number" min="2" max="120" /></div>
+            <div class="field"><label>静态节点列表（逗号分隔 ip:port）</label><input id="cP2PPeers" placeholder="192.168.1.10:8083" /></div>
+          </div>
+          <div class="toggle-row" style="margin-bottom:0">
+            <label class="switch-label"><input type="checkbox" id="cP2PClearTok" /> 清空已保存的 Discovery Token</label>
+          </div>
+        </details>
       </div>
 
       <div class="card">
@@ -994,7 +1028,7 @@
               <option value="random">随机填充 (random) — 随机抽样文件填充</option>
             </select>
           </div>
-          <div class="field"><label>首包优先预缓块数 (1-64)</label><input id="beHeadBlocks" type="number" min="1" max="64" value="1" /></div>
+          <div class="field"><label>首包优先预缓块数 (1-16)</label><input id="beHeadBlocks" type="number" min="1" max="16" value="1" /></div>
           <div class="field"><label>后台巡检周期（分钟）</label><input id="beInterval" type="number" min="1" max="1440" value="10" /></div>
           <div class="field"><label>并发拉块数 (1-16)</label><input id="beConc" type="number" min="1" max="16" value="4" /></div>
         </div>
@@ -1047,16 +1081,21 @@
               <option value="5">5 — 五备份</option>
             </select>
           </div>
-          <div class="field"><label>自治 P2P 监听地址</label><input id="autoListen" placeholder="0.0.0.0:19451" /></div>
-          <div class="field"><label>局域网发现 UDP 端口 (-1 禁用)</label><input id="autoBeaconPort" type="number" min="-1" max="65535" value="19450" /></div>
-          <div class="field"><label>静态同伴地址（逗号分隔 ip:port）</label><input id="autoPeers" placeholder="192.168.1.20:19451, 192.168.1.21:19451" /></div>
-          <div class="field"><label>集群共享密钥（可选，留空保持不变）</label><input id="autoSecret" type="password" placeholder="用于 mTLS 与信标认证（推荐跨网段配置）" /></div>
-          <div class="field"><label>持久化块存储目录（留空自动）</label><input id="autoStoreDir" placeholder="留空使用默认自治块目录" /></div>
-          <div class="field"><label>副本自愈巡检周期（秒）</label><input id="autoHealSecs" type="number" min="5" max="3600" value="30" /></div>
         </div>
-        <div class="toggle-row" style="margin-top:6px;margin-bottom:4px">
-          <label class="switch-label"><input type="checkbox" id="autoClearSecret" /> 清空已保存的集群共享密钥</label>
-        </div>
+        <details class="adv-details">
+          <summary>高级自治网络与存储参数（监听端口、静态同伴、共享密钥、存储目录）</summary>
+          <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr))">
+            <div class="field"><label>自治 P2P 监听地址</label><input id="autoListen" placeholder="0.0.0.0:19451" /></div>
+            <div class="field"><label>局域网发现 UDP 端口 (-1 禁用)</label><input id="autoBeaconPort" type="number" min="-1" max="65535" value="19450" /></div>
+            <div class="field"><label>静态同伴地址（逗号分隔 ip:port）</label><input id="autoPeers" placeholder="192.168.1.20:19451, 192.168.1.21:19451" /></div>
+            <div class="field"><label>集群共享密钥（可选，留空保持不变）</label><input id="autoSecret" type="password" placeholder="用于 mTLS 与信标认证（推荐跨网段配置）" /></div>
+            <div class="field"><label>持久化块存储目录（留空自动）</label><input id="autoStoreDir" placeholder="留空使用默认自治块目录" /></div>
+            <div class="field"><label>副本自愈巡检周期（秒）</label><input id="autoHealSecs" type="number" min="5" max="3600" value="30" /></div>
+          </div>
+          <div class="toggle-row" style="margin-top:6px;margin-bottom:0">
+            <label class="switch-label"><input type="checkbox" id="autoClearSecret" /> 清空已保存的集群共享密钥</label>
+          </div>
+        </details>
         <div id="autoLiveDetail" class="muted" style="line-height:1.85;margin:10px 0">未启用区域自治。</div>
         <div id="autoPeerWrap" class="table-wrap hidden" style="margin:8px 0 12px">
           <table>
@@ -1088,6 +1127,38 @@
           </table>
         </div>
       </div>
+
+      <div class="card" id="debugCard">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px">
+          <div>
+            <h3 style="margin:0">调试模式与 Sentry 上报（本机生效）</h3>
+            <p class="muted" style="margin:4px 0 0">默认全部关闭，<strong>仅在显式开启配置时</strong>输出 Debug 日志与执行 Sentry 异常捕获上报（密钥与 Token 会自动脱敏）。</p>
+          </div>
+          <span id="dbgBadge" class="pill">已关闭</span>
+        </div>
+        <div class="toggle-row">
+          <label class="switch-label"><input type="checkbox" id="dbgEnabled" /> <strong>开启 Debug 日志</strong>（输出 HTTP/API/传输调试日志）</label>
+          <label class="switch-label"><input type="checkbox" id="dbgSentryEnabled" /> <strong>开启 Sentry 异常捕获</strong>（已预置默认 DSN，关闭时不上报）</label>
+        </div>
+        <details class="adv-details">
+          <summary>日志文件与 Sentry 参数（DSN、环境、采样率）</summary>
+          <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(210px,1fr))">
+            <div class="field"><label>Debug 日志文件路径（可选，留空仅输出 stderr）</label><input id="dbgLogFile" placeholder="留空仅输出控制台" /></div>
+            <div class="field"><label>Sentry DSN（留空保持不变）</label><input id="dbgSentryDSN" type="password" placeholder="https://<key>@o0.ingest.sentry.io/<project>" /></div>
+            <div class="field"><label>Sentry 环境名</label><input id="dbgSentryEnv" placeholder="production" /></div>
+            <div class="field"><label>错误采样率 (0.01 - 1.0)</label><input id="dbgSentryRate" type="number" min="0.01" max="1" step="0.05" value="1" /></div>
+          </div>
+          <div class="toggle-row" style="margin-bottom:0">
+            <label class="switch-label"><input type="checkbox" id="dbgClearLog" /> 清空日志文件路径</label>
+            <label class="switch-label"><input type="checkbox" id="dbgClearDSN" /> 清空已保存的 Sentry DSN</label>
+          </div>
+        </details>
+        <div id="dbgLiveDetail" class="muted" style="line-height:1.85;margin:10px 0">Debug 日志与 Sentry 上报均已关闭。</div>
+        <div class="row" style="justify-content:flex-end">
+          <button class="sec sm" type="button" onclick="testDebugDiag()">发送测试事件</button>
+          <button class="sm" type="button" onclick="saveDebugDiag()">保存并热生效</button>
+        </div>
+      </div>
     </div>
   </div>
 </div>
@@ -1111,6 +1182,8 @@ let beLoaded = false;
 let beDirty = false;
 let autoLoaded = false;
 let autoDirty = false;
+let dbgLoaded = false;
+let dbgDirty = false;
 let localMountBusy = false;
 let lastModalTrigger = null;
 let warmPollTimer = null;
@@ -1245,17 +1318,22 @@ async function doLogin(){
 
 async function doLogout(){
   if(!confirm('退出登录将自动卸载当前挂载并清除本地登录态，确认继续？')) return;
-  await api('/_api/logout', {method:'POST'});
-  clearLoginSecrets();
-  cfgLoaded = false;
-  cfgDirty = false;
-  cfgBaseVersion = 0;
-  beLoaded = false;
-  beDirty = false;
-  autoLoaded = false;
-  autoDirty = false;
-  curEntries = [];
-  await pollStatus();
+  try{
+    await api('/_api/logout', {method:'POST'});
+    clearLoginSecrets();
+    cfgLoaded = false;
+    cfgDirty = false;
+    cfgBaseVersion = 0;
+    beLoaded = false;
+    beDirty = false;
+    autoLoaded = false;
+    autoDirty = false;
+    curEntries = [];
+    await pollStatus();
+    toast('已退出登录');
+  }catch(e){
+    toast('退出登录失败: ' + e.message, true);
+  }
 }
 
 function switchTab(name){
@@ -1318,6 +1396,8 @@ document.getElementById('bestEffortCard').addEventListener('input', ()=>{ beDirt
 document.getElementById('bestEffortCard').addEventListener('change', ()=>{ beDirty = true; });
 document.getElementById('autonomyCard').addEventListener('input', ()=>{ autoDirty = true; });
 document.getElementById('autonomyCard').addEventListener('change', ()=>{ autoDirty = true; });
+document.getElementById('debugCard').addEventListener('input', ()=>{ dbgDirty = true; });
+document.getElementById('debugCard').addEventListener('change', ()=>{ dbgDirty = true; });
 
 async function pollStatus(){
   try{
@@ -1326,11 +1406,47 @@ async function pollStatus(){
   }catch(e){}
 }
 
+let driverOSApplied = '';
+function syncDriverOptionsForOS(osName){
+  if(!osName || driverOSApplied === osName) return;
+  const sel = document.getElementById('mDriver');
+  if(!sel) return;
+  const prev = sel.value;
+  let opts;
+  if(osName === 'windows'){
+    opts = [
+      ['auto', 'auto（优先原生 WinFsp，自动回退 WebClient / rclone）'],
+      ['winfsp', 'Windows 原生 WinFsp 直连（推荐，无 50MB 限制）'],
+      ['webclient', 'Windows WebClient (net use)'],
+      ['rclone', 'rclone FUSE（需本机已安装 rclone）'],
+    ];
+  } else if(osName === 'darwin'){
+    opts = [
+      ['auto', 'auto（优先原生 mount_webdav，自动回退 rclone）'],
+      ['native', 'macOS 原生 mount_webdav'],
+      ['rclone', 'rclone FUSE（需本机已安装 rclone）'],
+    ];
+  } else if(osName === 'linux'){
+    opts = [
+      ['auto', 'auto（按 rclone → davfs2 → gio 顺序自动探测）'],
+      ['rclone', 'rclone FUSE（推荐，无需 root）'],
+      ['davfs2', 'Linux davfs2 (mount -t davfs)'],
+      ['gio', 'Linux GNOME gio mount（无需 root）'],
+    ];
+  } else {
+    return;
+  }
+  sel.innerHTML = opts.map(([v, label])=>`<option value="${v}">${label}</option>`).join('');
+  if(opts.some(([v])=>v === prev)) sel.value = prev;
+  driverOSApplied = osName;
+}
+
 function renderStatus(){
   if(!st) return;
   const osStr = `${st.os}/${st.arch}`;
   document.getElementById('osBadgeLogin').textContent = osStr;
   document.getElementById('osBadge').textContent = osStr;
+  syncDriverOptionsForOS(st.os);
   if(!st.logged_in){
     document.getElementById('loginView').classList.remove('hidden');
     document.getElementById('appView').classList.add('hidden');
@@ -1528,6 +1644,7 @@ function renderStatus(){
     `磁盘 LRU：<strong>${fmtBytes(c.disk_bytes)}</strong> / ${diskLimitDesc}（命中 ${c.disk_hits||0} / 未命中 ${c.disk_misses||0}）`;
   renderBestEffortStatus(st.best_effort_cache);
   renderAutonomyStatus(st.autonomy);
+  renderDebugStatus(st.debug);
   const srcs = st.block_sources || [];
   document.getElementById('srcRows').innerHTML = srcs.length ? srcs.map(s=>`<tr>
     <td><strong>${esc(s.name)}</strong></td>
@@ -1542,12 +1659,18 @@ function renderStatus(){
 }
 
 async function switchVault(){
-  const v = document.getElementById('vaultSel').value;
-  await api('/_api/vault', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({vault:v})});
-  curVault = v;
-  document.getElementById('fileFilter').value = '';
-  await loadTree('/', true);
-  toast('已切换仓库: '+v);
+  const sel = document.getElementById('vaultSel');
+  const v = sel.value;
+  try{
+    await api('/_api/vault', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({vault:v})});
+    curVault = v;
+    document.getElementById('fileFilter').value = '';
+    await loadTree('/', true);
+    toast('已切换仓库: '+v);
+  }catch(e){
+    if(st && st.vault) sel.value = st.vault;
+    toast('切换仓库失败: ' + e.message, true);
+  }
 }
 
 async function loadTree(p, refresh=false){
@@ -1728,6 +1851,37 @@ async function promptMkdir(){
   }catch(e){ toast(e.message, true); }
 }
 
+function putFileWithProgress(url, body, headers, onProgress){
+  return new Promise((resolve, reject)=>{
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', url, true);
+    for(const [k, v] of Object.entries(headers || {})){
+      xhr.setRequestHeader(k, v);
+    }
+    if(xhr.upload && typeof onProgress === 'function'){
+      xhr.upload.onprogress = (ev)=>{
+        if(ev.lengthComputable && ev.total > 0){
+          onProgress(ev.loaded, ev.total);
+        }
+      };
+    }
+    xhr.onload = ()=>{
+      if(xhr.status >= 200 && xhr.status < 300){
+        resolve();
+        return;
+      }
+      let msg = 'HTTP ' + xhr.status;
+      try{
+        const j = JSON.parse(xhr.responseText || '{}');
+        if(j && j.error) msg = j.error;
+      }catch{}
+      reject(new Error(msg));
+    };
+    xhr.onerror = ()=>reject(new Error('网络异常'));
+    xhr.send(body);
+  });
+}
+
 async function uploadBatch(files, rawMode){
   const list = Array.from(files || []);
   if(!list.length) return;
@@ -1736,6 +1890,7 @@ async function uploadBatch(files, rawMode){
   const banner = document.getElementById('uploadBanner');
   const uText = document.getElementById('uploadText');
   const uCount = document.getElementById('uploadCount');
+  const uProg = document.getElementById('uploadProgFill');
   banner.classList.remove('hidden');
   let okCount = 0;
   const failures = [];
@@ -1743,27 +1898,29 @@ async function uploadBatch(files, rawMode){
   try{
     for(let i=0;i<list.length;i++){
       const f = list[i];
-      uText.textContent = rawMode ? `正在上传 .Aran 清单：${f.name}` : `正在本地分块加密并上传 (${batchVault}${upMethod?' / '+upMethod:''})：${f.name}`;
+      const baseLabel = rawMode ? `正在上传 .Aran 清单：${f.name}` : `正在上传并加密 (${batchVault}${upMethod?' / '+upMethod:''})：${f.name}`;
+      uText.textContent = baseLabel;
       uCount.textContent = `${i+1} / ${list.length}`;
+      if(uProg) uProg.style.width = '0%';
       const target = (batchPath==='/'?'':batchPath) + '/' + f.name;
       const url = fileApiURL(batchVault, target, {raw:rawMode, method:upMethod});
       try{
         const body = rawMode ? await f.text() : f;
         const headers = rawMode ? {'Content-Type':'application/json'} : {};
-        const r = await fetch(url, {method:'PUT', headers, body});
-        if(!r.ok){
-          let msg = 'HTTP ' + r.status;
-          try{ const j = await r.json(); if(j && j.error) msg = j.error; }catch{}
-          failures.push(`${f.name}: ${msg}`);
-        } else {
-          okCount++;
-        }
+        await putFileWithProgress(url, body, headers, (loaded, total)=>{
+          const pct = Math.min(100, (loaded / total) * 100);
+          if(uProg) uProg.style.width = pct.toFixed(1) + '%';
+          uText.textContent = `${baseLabel} · ${pct.toFixed(0)}% (${fmtBytes(loaded)} / ${fmtBytes(total)})`;
+        });
+        if(uProg) uProg.style.width = '100%';
+        okCount++;
       }catch(err){
         failures.push(`${f.name}: ${err.message || '网络异常'}`);
       }
     }
   }finally{
     banner.classList.add('hidden');
+    if(uProg) uProg.style.width = '0%';
     document.getElementById('upPlain').value = '';
     document.getElementById('upAran').value = '';
   }
@@ -2158,9 +2315,13 @@ async function saveConfig(){
 }
 
 async function purgeCache(target){
-  await api('/_api/cache/purge', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({target})});
-  await pollStatus();
-  toast('已清空缓存: '+target);
+  try{
+    await api('/_api/cache/purge', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({target})});
+    await pollStatus();
+    toast('已清空缓存: '+target);
+  }catch(e){
+    toast('清空缓存失败: ' + e.message, true);
+  }
 }
 
 function populateBestEffortForm(cfg){
@@ -2388,6 +2549,80 @@ async function healAutonomyNow(){
     if(res.status) renderAutonomyStatus(res.status);
     toast(`副本巡检完成：补齐 ${res.repaired||0} 块，仍不足 ${res.under_replicated_blocks||0} 块`);
   }catch(e){ toast('自愈检查失败: '+e.message, true); }
+}
+
+function populateDebugForm(d){
+  dbgLoaded = true;
+  dbgDirty = false;
+  document.getElementById('dbgEnabled').checked = !!d.debug_enabled;
+  document.getElementById('dbgSentryEnabled').checked = !!d.sentry_enabled;
+  document.getElementById('dbgLogFile').value = d.log_file || '';
+  const dsnIn = document.getElementById('dbgSentryDSN');
+  dsnIn.value = '';
+  dsnIn.placeholder = d.has_sentry_dsn ? `已配置 (${d.sentry_dsn_masked || '***'})，留空保持不变` : 'https://<key>@o0.ingest.sentry.io/<project>';
+  document.getElementById('dbgSentryEnv').value = d.sentry_environment || 'production';
+  document.getElementById('dbgSentryRate').value = d.sentry_sample_rate || 1;
+  document.getElementById('dbgClearLog').checked = false;
+  document.getElementById('dbgClearDSN').checked = false;
+}
+
+function renderDebugStatus(d){
+  if(!d) return;
+  if(!dbgLoaded || !dbgDirty) populateDebugForm(d);
+  const badge = document.getElementById('dbgBadge');
+  const detail = document.getElementById('dbgLiveDetail');
+  const flags = [];
+  if(d.debug_enabled) flags.push('Debug 日志');
+  if(d.sentry_active) flags.push('Sentry 已激活');
+  else if(d.sentry_enabled) flags.push('Sentry 待填 DSN');
+  if(flags.length){
+    badge.className = (d.sentry_enabled && !d.sentry_active) ? 'pill warn' : 'pill ok';
+    badge.textContent = flags.join(' · ');
+  } else {
+    badge.className = 'pill';
+    badge.textContent = '已关闭';
+  }
+  detail.innerHTML =
+    `Debug 日志：<strong>${d.debug_enabled?'开启':'关闭'}</strong>`+
+    (d.log_file ? ` · 文件：<code>${esc(d.log_file)}</code>` : '')+`<br>`+
+    `Sentry 上报：<strong>${d.sentry_active?'生效中':(d.sentry_enabled?'已开开关（未配 DSN）':'关闭')}</strong>`+
+    (d.has_sentry_dsn ? ` · DSN：<code>${esc(d.sentry_dsn_masked||'***')}</code>` : '')+
+    ` · 环境：<code>${esc(d.sentry_environment||'production')}</code> · 采样：<code>${Number(d.sentry_sample_rate||1).toFixed(2)}</code>`+
+    (d.last_error ? `<div class="err">错误：${esc(d.last_error)}</div>` : '');
+}
+
+async function saveDebugDiag(){
+  try{
+    const clearLog = document.getElementById('dbgClearLog').checked;
+    const clearDSN = document.getElementById('dbgClearDSN').checked;
+    const dsnVal = document.getElementById('dbgSentryDSN').value.trim();
+    const body = {
+      enabled: document.getElementById('dbgEnabled').checked,
+      log_file: clearLog ? '' : document.getElementById('dbgLogFile').value.trim(),
+      clear_log_file: clearLog,
+      sentry_enabled: document.getElementById('dbgSentryEnabled').checked,
+      clear_sentry_dsn: clearDSN,
+      ...(dsnVal && !clearDSN ? {sentry_dsn: dsnVal} : {}),
+      sentry_environment: document.getElementById('dbgSentryEnv').value.trim() || 'production',
+      sentry_sample_rate: Number(document.getElementById('dbgSentryRate').value || 1),
+    };
+    const res = await api('/_api/debug', {method:'PUT', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    dbgDirty = false;
+    populateDebugForm(res);
+    renderDebugStatus(res);
+    toast('调试与 Sentry 配置已保存并热生效');
+  }catch(e){ toast('保存失败: '+e.message, true); }
+}
+
+async function testDebugDiag(){
+  try{
+    const res = await api('/_api/debug/test', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({message:'aran-cli Web UI diagnostics test'})});
+    if(res.status) renderDebugStatus(res.status);
+    const parts = [];
+    parts.push(res.debug_logged ? '已写入 Debug 日志' : 'Debug 日志未开启(跳过)');
+    parts.push(res.sentry_sent ? `Sentry 已上报 (${res.event_id})` : 'Sentry 未开启或无 DSN(跳过)');
+    toast(parts.join(' · '));
+  }catch(e){ toast('测试失败: '+e.message, true); }
 }
 
 (async()=>{

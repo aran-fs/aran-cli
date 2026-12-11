@@ -19,8 +19,9 @@ npx aran-cli-slim pack ./photos -o ./photos-aran --method AES-GCM-DET
 npx aran-cli-slim compact ./photos-aran --dry-run
 npx aran-cli-slim unpack ./photos-aran/thumb.jpg.Aran -o ./thumb-standalone.jpg.Aran
 
-npx aran-cli-slim fetch ./video.mp4.Aran --cdn https://cdn.ivjn.us --kem-private-key-file ./kem.priv -o ./video.mp4
-npx aran-cli-slim fetch aran://cdn.ivjn.us/path/to/demo.mp4.Aran -o ./demo.mp4
+npx aran-cli-slim decrypt ./video.mp4.Aran --kem-private-key-file ./kem.priv -o ./video-restored.mp4
+npx aran-cli-slim fetch ./video.mp4.Aran --cdn https://cdn.ivjn.cn/meta --kem-private-key-file ./kem.priv -o ./video.mp4
+npx aran-cli-slim fetch aran://cdn.ivjn.cn/path/to/demo.mp4.Aran -o ./demo.mp4
 ```
 
 ### 2. Login, upload & download files

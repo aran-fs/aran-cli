@@ -33,9 +33,9 @@ Cross-platform local caching client for **Aran MetaServer** (`aran-client`), pow
   - **macOS**: Native `mount_webdav` / built-in NFSv3 / built-in SMB2/3 + native Apple Silicon menu bar tray.
   - **Linux**: Built-in NFSv3 / `davfs2` / `gio` / optional `rclone`.
 - **Direct CLI file & offline tools**:
-  - `fetch`: Decrypt & download `.Aran` files directly from `https://cdn.ivjn.cn/meta` (fallback `https://cdn.ivjn.us/meta`), custom HTTP mirrors, BlockServer, or `aran://` links (supports `--kem-private-key` / `--kem-private-key-file` / `--password-file` / env vars).
+  - `fetch` / `decrypt`: Decrypt & download `.Aran` files offline from a local pool (`--pool`, auto-detects sibling `meta/`) or online from `https://cdn.ivjn.cn/meta` (fallback `https://cdn.ivjn.us/meta`), custom HTTP mirrors, BlockServer, or `aran://` links (supports `--kem-private-key` / `--kem-private-key-file` / `--password-file` / env vars).
   - `keygen` / `encrypt` / `inspect` / `verify`: Offline FIPS 203 `ML-KEM-768/1024` key generation (`0600` private key file), local `AES-GCM-DET` encrypted pool creation, manifest inspection, and SHA-1 integrity verification.
-  - `ls` / `upload` / `download`: List, encrypt + deduplicate upload (including Vault ML-KEM defaults and `--method AES-GCM-DET`), and cached download against MetaServer after logging in.
+  - `ls` / `upload` / `download` / `mkdir` / `mv` / `rm`: List, encrypt + deduplicate upload (with live progress, Vault ML-KEM defaults, and `--method AES-GCM-DET`), cached download, and remote directory management against MetaServer after logging in.
 - **Multi-protocol local server**: Local WebDAV (decrypted `/` & raw `/raw/` + Range 206), built-in SMB2/3, built-in NFSv3, P2P UDP swarm acceleration & seeding, and local Web UI (`/_ui/` with per-upload cipher selector).
 
 ---
@@ -58,8 +58,8 @@ sudo dnf install aran-cli
 aran-cli --version
 
 # Direct .deb / .rpm from GitHub Releases (see packaging/linux/README.md)
-curl -fsSLO https://github.com/aran-fs/aran-cli/releases/latest/download/aran-cli_0.6.3_amd64.deb
-sudo apt install ./aran-cli_0.6.3_amd64.deb
+curl -fsSLO https://github.com/aran-fs/aran-cli/releases/download/v0.7.1/aran-cli_0.7.1_amd64.deb
+sudo apt install ./aran-cli_0.7.1_amd64.deb
 
 # Run directly with uvx (PyPI platform wheel — no Node.js required)
 uvx aran-cli --version
@@ -83,8 +83,11 @@ npx aran-cli encrypt ./secret.zip --method AES-GCM-DET --kem-public-key-file ./k
 npx aran-cli inspect ./secret.zip.Aran
 npx aran-cli verify ./secret.zip.Aran
 
-# Decrypt from local manifest, HTTPS URL, or aran:// link (out-of-band ML-KEM key)
-npx aran-cli fetch ./secret.zip.Aran --cdn https://cdn.ivjn.cn/meta --kem-private-key-file ./kem.priv -o ./secret.zip
+# Decrypt offline directly from the local pool (auto-detects sibling ./meta/ or pass --pool)
+npx aran-cli decrypt ./secret.zip.Aran --kem-private-key-file ./kem.priv -o ./secret-restored.zip
+
+# Decrypt & download online from HTTPS CDN, BlockServer, or aran:// link
+npx aran-cli fetch ./remote.mp4.Aran --cdn https://cdn.ivjn.cn/meta --kem-private-key-file ./kem.priv -o ./remote.mp4
 npx aran-cli-slim fetch aran://cdn.ivjn.cn/path/to/demo.mp4.Aran -o ./demo.mp4
 ```
 
@@ -94,8 +97,11 @@ npx aran-cli-slim fetch aran://cdn.ivjn.cn/path/to/demo.mp4.Aran -o ./demo.mp4
 # 1) Login and sync cloud configuration + block sources
 npx aran-cli login --server https://meta.ivjn.us --email you@example.com
 
-# 2) List remote directories & files
+# 2) List & manage remote directories/files
 npx aran-cli ls /
+npx aran-cli mkdir /videos
+npx aran-cli mv /videos/old.mp4 /videos/demo.mp4
+npx aran-cli rm /videos/tmp.txt
 
 # 3) Encrypt, deduplicate & upload a local file to your vault (supports --method AES-GCM-DET & --kem-public-key-file)
 npx aran-cli upload ./demo.mp4 /videos/demo.mp4 --method AES-GCM-DET
@@ -133,7 +139,7 @@ npx aran-cli ui --no-open --listen 0.0.0.0:18080 --auth admin:strongpass
 ## Build from Source & Local Verification
 
 ```bash
-# Build Go binary directly (Go >= 1.24)
+# Build Go binary directly (Go >= 1.26)
 go build -o aran-cli ./cmd/aran-cli
 ./aran-cli --version
 
@@ -164,6 +170,35 @@ aran-cli unpack ./photos-aran/thumb.jpg.Aran -o ./thumb-standalone.jpg.Aran
 aran-cli upload --pack ./photos /photos --strategy hybrid
 aran-cli compact /photos --dry-run
 aran-cli compact /photos
+```
+
+## Best-Effort Cache & Regional Autonomy
+
+```bash
+# Configure or trigger proactive best-effort disk caching (head | usage | random)
+aran-cli cache policy --enabled true --target 80 --strategy head --head-blocks 2
+aran-cli cache fill --target 80 --strategy head
+
+# Inspect or configure LAN Autonomy Domain acceleration/collaboration & pure regional autonomy
+aran-cli autonomy status
+aran-cli autonomy set --enabled true --replicas 2 --generate-id
+aran-cli autonomy heal
+```
+
+## Debug Mode & Opt-in Sentry
+
+Both debug logging and Sentry error capture are **disabled by default** and only activate when explicitly enabled in configuration (or via `--debug` / env vars):
+
+```bash
+# One-off debug logging for any command
+aran-cli --debug ls /
+aran-cli --debug --debug-log-file ./aran-debug.log fetch ./demo.mp4.Aran
+
+# Persistent local debug & opt-in Sentry configuration (default DSN preconfigured for sentry.ivjn.us; capture & logs OFF by default)
+aran-cli debug status
+aran-cli debug set --enabled true --log-file ./aran-debug.log
+aran-cli debug set --sentry true
+aran-cli debug test
 ```
 
 ## Official Website

@@ -52,10 +52,14 @@ func platformMount(ctx context.Context, opts MountOptions) (*MountHandle, error)
 		return mountWithRclone(ctx, opts)
 	}
 	// In auto mode on Windows, prefer direct native WinFsp (no 50MB limit, no HTTP hop, works without WebClient).
-	if driver == "auto" && opts.LocalServer != nil && platformDetectWinFsp().Installed {
-		if h, err := mountWithWinFsp(opts); err == nil {
+	wfInstalled := platformDetectWinFsp().Installed
+	var winfspErr error
+	if driver == "auto" && opts.LocalServer != nil && wfInstalled {
+		h, err := mountWithWinFsp(opts)
+		if err == nil {
 			return h, nil
 		}
+		winfspErr = err
 	}
 
 	// Native Windows WebDAV mount via `net use Z: http://127.0.0.1:18080/`
@@ -64,14 +68,29 @@ func platformMount(ctx context.Context, opts MountOptions) (*MountHandle, error)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		// If auto mode and rclone is installed, fall back seamlessly to rclone + WinFsp
+		var rcloneErr error
 		if driver == "auto" {
 			if _, lookErr := exec.LookPath("rclone"); lookErr == nil {
-				if h, rErr := mountWithRclone(ctx, opts); rErr == nil {
+				h, rErr := mountWithRclone(ctx, opts)
+				if rErr == nil {
 					return h, nil
 				}
+				rcloneErr = rErr
 			}
 		}
-		return nil, fmt.Errorf("Windows native WebDAV mount failed (%v): %s\n提示: 请确认 Windows 的 WebClient 服务已启动 (管理员运行: net start WebClient)，或安装 rclone + WinFsp 后使用 --driver rclone", err, strings.TrimSpace(string(out)))
+		var details []string
+		if winfspErr != nil {
+			details = append(details, fmt.Sprintf("WinFsp 挂载失败: %v", winfspErr))
+		}
+		details = append(details, fmt.Sprintf("Windows WebClient (net use) 失败 (%v): %s", err, strings.TrimSpace(string(out))))
+		if rcloneErr != nil {
+			details = append(details, fmt.Sprintf("rclone 回退失败: %v", rcloneErr))
+		}
+		hint := "提示: 请检查目标盘符是否已被占用，或尝试更换 --mount 盘符；若需使用 WebClient 请先管理员运行 'net start WebClient'"
+		if !wfInstalled {
+			hint = "提示: 推荐运行 'aran-cli winfsp install' 安装原生 WinFsp 驱动（无 50MB 限制，无需 WebClient）；或启动 WebClient 服务 (管理员运行: net start WebClient)"
+		}
+		return nil, fmt.Errorf("%s\n%s", strings.Join(details, "\n"), hint)
 	}
 
 	return &MountHandle{

@@ -16,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -28,20 +29,184 @@ import (
 	"github.com/aran-fs/aran-cli/internal/client"
 )
 
-var version = "0.7.1"
+var (
+	version          = "0.7.1"
+	cliDebugOverride *bool
+)
+
+func isHeadlessLinux() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	return strings.TrimSpace(os.Getenv("DISPLAY")) == "" && strings.TrimSpace(os.Getenv("WAYLAND_DISPLAY")) == ""
+}
+
+func isHelpArg(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "-h", "--help", "-help", "help":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseBoolFlag(name, raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "1", "t", "yes", "y", "on":
+		return true, nil
+	case "false", "0", "f", "no", "n", "off":
+		return false, nil
+	}
+	v, err := strconv.ParseBool(strings.TrimSpace(raw))
+	if err != nil {
+		return false, fmt.Errorf("无效的 --%s 参数值 %q（请传 true 或 false）", name, raw)
+	}
+	return v, nil
+}
+
+func loadProfileOrHint(profilePath string) (*client.Profile, error) {
+	prof, err := client.LoadProfile(profilePath)
+	if err != nil {
+		if strings.TrimSpace(profilePath) == "" && errors.Is(err, os.ErrNotExist) {
+			return nil, errors.New("尚未登录，请先执行 'aran-cli login' 登录账号")
+		}
+		if strings.TrimSpace(profilePath) != "" {
+			return nil, fmt.Errorf("加载配置文件 %s 失败: %w", profilePath, err)
+		}
+		return nil, fmt.Errorf("尚未登录，请先执行 'aran-cli login' (%w)", err)
+	}
+	return prof, nil
+}
+
+func formatHumanBytes(n int64) string {
+	if n < 0 {
+		return "0 B"
+	}
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	units := []string{"KiB", "MiB", "GiB", "TiB", "PiB"}
+	v := float64(n)
+	i := -1
+	for v >= 1024 && i < len(units)-1 {
+		v /= 1024
+		i++
+	}
+	if v >= 100 {
+		return fmt.Sprintf("%.0f %s", v, units[i])
+	}
+	if v >= 10 {
+		return fmt.Sprintf("%.1f %s", v, units[i])
+	}
+	return fmt.Sprintf("%.2f %s", v, units[i])
+}
+
+func extractGlobalDebugArgs(rawArgs []string) (remaining []string, debugOverride *bool, logFileOverride string, profileHint string) {
+	remaining = make([]string, 0, len(rawArgs))
+	for i := 0; i < len(rawArgs); i++ {
+		a := rawArgs[i]
+		if a == "--" {
+			remaining = append(remaining, rawArgs[i:]...)
+			break
+		}
+		if a == "--debug" || a == "-debug" {
+			v := true
+			debugOverride = &v
+			continue
+		}
+		if strings.HasPrefix(a, "--debug=") || strings.HasPrefix(a, "-debug=") {
+			val := a[strings.IndexByte(a, '=')+1:]
+			if v, err := parseBoolFlag("debug", val); err == nil {
+				debugOverride = &v
+				continue
+			}
+		}
+		if a == "--debug-log-file" || a == "-debug-log-file" {
+			if i+1 < len(rawArgs) {
+				i++
+				logFileOverride = rawArgs[i]
+				continue
+			}
+		}
+		if strings.HasPrefix(a, "--debug-log-file=") || strings.HasPrefix(a, "-debug-log-file=") {
+			logFileOverride = a[strings.IndexByte(a, '=')+1:]
+			continue
+		}
+		if a == "--profile" || a == "-profile" {
+			if i+1 < len(rawArgs) {
+				profileHint = rawArgs[i+1]
+			}
+		} else if strings.HasPrefix(a, "--profile=") || strings.HasPrefix(a, "-profile=") {
+			profileHint = a[strings.IndexByte(a, '=')+1:]
+		}
+		remaining = append(remaining, a)
+	}
+	return remaining, debugOverride, logFileOverride, profileHint
+}
 
 func main() {
-	// Launching with no arguments (e.g. double-clicking aran-client-gui.exe) starts resident system tray mode.
-	if len(os.Args) < 2 {
+	cliArgs, debugOverride, logFileOverride, profileHint := extractGlobalDebugArgs(os.Args[1:])
+	cliDebugOverride = debugOverride
+
+	diagCfg, diagPath, _ := client.LoadDebugConfig(profileHint)
+	diagCfg = client.ApplyDebugEnvOverrides(diagCfg)
+	if debugOverride != nil {
+		diagCfg.Enabled = *debugOverride
+	}
+	if logFileOverride != "" {
+		if logFileOverride == "-" {
+			diagCfg.LogFile = ""
+		} else {
+			diagCfg.LogFile = logFileOverride
+		}
+	}
+	if initErr := client.InitDiagnostics(diagCfg, "aran-cli@"+version, diagPath); initErr != nil {
+		fmt.Fprintf(os.Stderr, "调试/Sentry 初始化警告: %v\n", initErr)
+	}
+	defer client.CloseDiagnostics()
+	defer func() {
+		if rv := recover(); rv != nil {
+			client.CapturePanic(rv, "cli", nil)
+			client.CloseDiagnostics()
+			fmt.Fprintf(os.Stderr, "内部异常: %v\n", rv)
+			os.Exit(1)
+		}
+	}()
+
+	// Launching with no arguments starts resident system tray mode on desktop OSes,
+	// or prints usage cleanly in headless Linux environments.
+	if len(cliArgs) < 1 {
+		if isHeadlessLinux() {
+			printUsage()
+			fmt.Fprintln(os.Stderr, "\n提示: 检测到无图形桌面环境，无头服务请运行 'aran-cli serve' 或 'aran-cli ui --no-open'。")
+			return
+		}
+		client.Debugf("cli", "start cmd=tray (default) version=%s os=%s/%s", version, runtime.GOOS, runtime.GOARCH)
 		if err := cmdTray(nil); err != nil {
+			client.CaptureError(err, "cli", map[string]string{"command": "tray"})
+			client.CloseDiagnostics()
 			fmt.Fprintf(os.Stderr, "错误: %v\n", err)
 			os.Exit(1)
 		}
 		return
 	}
 
-	cmd := os.Args[1]
-	args := os.Args[2:]
+	cmd := cliArgs[0]
+	args := cliArgs[1:]
+
+	if cmd == "help" && len(args) > 0 {
+		cmd = args[0]
+		if len(args) >= 2 && !strings.HasPrefix(args[1], "-") {
+			rebuilt := make([]string, 0, len(args))
+			rebuilt = append(rebuilt, args[1], "--help")
+			rebuilt = append(rebuilt, args[2:]...)
+			args = rebuilt
+		} else {
+			args = append([]string{"--help"}, args[1:]...)
+		}
+	}
+
+	client.Debugf("cli", "start cmd=%s version=%s os=%s/%s", cmd, version, runtime.GOOS, runtime.GOARCH)
 
 	var err error
 	switch cmd {
@@ -69,10 +234,18 @@ func main() {
 		err = cmdCache(args)
 	case "autonomy":
 		err = cmdAutonomy(args)
-	case "fetch":
+	case "debug":
+		err = cmdDebug(args)
+	case "fetch", "decrypt":
 		err = cmdFetch(args)
 	case "ls", "list":
 		err = cmdLS(args)
+	case "mkdir":
+		err = cmdMkdir(args)
+	case "mv", "move", "rename":
+		err = cmdMV(args)
+	case "rm", "del", "delete":
+		err = cmdRM(args)
 	case "upload", "put":
 		err = cmdUpload(args)
 	case "download", "get", "dl":
@@ -94,63 +267,92 @@ func main() {
 	case "warm", "warmup", "preheat":
 		err = cmdWarm(args)
 	case "version", "-v", "--version":
-		fmt.Printf("aran-client %s (%s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
+		fmt.Printf("aran-cli %s (aran-client, %s/%s)\n", version, runtime.GOOS, runtime.GOARCH)
 		return
 	case "help", "-h", "--help":
 		printUsage()
 		return
 	default:
-		fmt.Fprintf(os.Stderr, "未知子命令: %s\n\n", cmd)
-		printUsage()
+		fmt.Fprintf(os.Stderr, "未知子命令: %s\n运行 'aran-cli --help' 查看所有可用命令。\n", cmd)
+		client.CloseDiagnostics()
 		os.Exit(1)
 	}
 
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			client.CloseDiagnostics()
 			os.Exit(0)
 		}
+		var fe *flagUsageError
+		if errors.As(err, &fe) {
+			fmt.Fprintf(os.Stderr, "参数错误: %v\n运行 'aran-cli help %s' 查看用法。\n", fe.err, cmd)
+			client.CloseDiagnostics()
+			os.Exit(2)
+		}
+		client.CaptureError(err, "cli", map[string]string{"command": cmd})
+		client.CloseDiagnostics()
 		fmt.Fprintf(os.Stderr, "错误: %v\n", err)
 		os.Exit(1)
 	}
 }
 
 func printUsage() {
-	fmt.Printf(`aran-client %s — Aran MetaServer 全平台本地缓存客户端（托盘常驻 + Web UI + 本地 WebDAV + 全端挂载）
+	fmt.Printf(`aran-cli %s — Aran MetaServer 全平台本地缓存客户端与 .Aran 离线工具
 
 用法:
-  aran-client         (默认启动系统托盘常驻；未登录时自动打开 Web 登录页)
-  aran-client tray    [--listen 127.0.0.1:18080] [--auto-mount] [--mount ...] [--raw] [--open] [--no-open] [--auth user:pass | --no-auth]
-  aran-client ui      [--listen 127.0.0.1:18080] [--no-open] [--auth user:pass | --no-auth]
-  aran-client login   --server https://meta.ivjn.us --email you@example.com [--password ...] [--token ms_live_xxx]
-  aran-client logout
-  aran-client status
-  aran-client config  show | pull | set [--vault ...] [--listen ...] [--mode both|decrypted|raw] [--mount ...] [--cache-mem 128MB] [--cache-disk 4GB] [--p2p true|false] [--smb true|false] [--smb-listen 127.0.0.1:14450] [--nfs true|false] [--nfs-listen 127.0.0.1:12049]
-  aran-client serve   [--listen 127.0.0.1:18080] [--vault ...] [--mode both|decrypted|raw] [--auth user:pass | --no-auth]
-  aran-client mount   [--mount Z:|~/Aran|~/aran] [--driver auto|winfsp|webclient|native|rclone|davfs2|gio] [--raw] [--print-only]
-  aran-client unmount [--mount ...]
-  aran-client winfsp  status | install [--yes]
-  aran-client cache   stats | clear | policy [--enabled true|false] [--target 80] [--strategy head|usage|random] [--head-blocks 1] [--interval 10] [--concurrency 4] | fill [--target 80] [--strategy head|usage|random] [--vault ...]
-  aran-client autonomy status | set [--enabled true|false] [--accel true|false] [--collab true|false] [--async-upload true|false] [--mode account|region_id] [--region-id <id>] [--generate-id] [--secret <key>] [--replicas 2|3] [--strict true|false] [--listen 0.0.0.0:19451] [--beacon-port 19450] [--peers ip:port,...] [--fallback true|false] | gen-id | heal
-  aran-client fetch   <url|aran://|file.Aran> [--cdn https://cdn.ivjn.cn/meta] [-o <output>] [-j 4] [--key ...] [--password ...|--password-file ...] [--kem-private-key ...|--kem-private-key-file ...] [--raw]
-  aran-client ls      [remote-path] [--vault ...] [--json]
-  aran-client upload  <local-file-or-dir> [remote-path] [--vault ...] [-j 4] [--method AES|AES-GCM|AES-GCM-DET|SM4|NONE] [--block-size 1MB] [--pack] [--strategy hybrid|ffd|stream] [--recursive=true] [--key ...] [--password ...|--password-file ...] [--kem-public-key ...|--kem-public-key-file ...] [--kem ml-kem-768|ml-kem-1024] [--raw] [--json]
-  aran-client download <remote-path> [local-file] [--vault ...] [-j 4] [--key ...] [--password ...|--password-file ...] [--kem-private-key ...|--kem-private-key-file ...] [--raw]
-  aran-client warm    <remote-path|local-file-or-dir|url|aran://> [--vault ...] [--recursive=true] [--mode local|cdn|both] [--concurrency 4] [--cdn ...] [--cache-disk 4GB|80%%] [--json]
-  aran-client keygen  [--kem ml-kem-768|ml-kem-1024] [--out-pub <pub.b64>] [--out-priv <priv.b64>] [--json]
-  aran-client encrypt <local-file> [-o <out.Aran>] [--pool <meta-dir>] [--method AES-GCM-DET|AES-GCM|AES|SM4|NONE] [--block-size 4MB] [--key ...|--embed-key] [--password ...|--password-file ...] [--kem-public-key ...|--kem-public-key-file ...] [--kem ml-kem-768|ml-kem-1024]
-  aran-client pack    <local-dir-or-file> [out-dir|remote-dir] [--pool <meta-dir>] [--vault ...] [--strategy hybrid|ffd|stream] [--method ...] [--block-size 4MB] [--recursive=true] [--key ...|--embed-key] [--password ...|--password-file ...] [--kem-public-key ...|--kem-public-key-file ...] [--kem ml-kem-768|ml-kem-1024] [--json]
-  aran-client compact <target-dir|remote-dir> [--pool <meta-dir>] [--vault ...] [--strategy hybrid|ffd|stream] [--threshold 0.75] [--dry-run] [--prune-unreferenced] [--recursive=true] [--key ...] [--password ...|--password-file ...] [--kem-private-key ...|--kem-private-key-file ...] [--json]
-  aran-client unpack  <source.Aran|remote-file> [-o <out.Aran>] [--pool <meta-dir>] [--out-pool <meta-dir>] [--vault ...] [--key ...] [--password ...|--password-file ...] [--kem-private-key ...|--kem-private-key-file ...] [--new-method ...] [--new-block-size ...] [--new-key ...|--new-embed-key] [--new-password ...|--new-password-file ...] [--new-kem-public-key ...|--new-kem-public-key-file ...] [--new-kem ...] [--json]
-  aran-client inspect <manifest-file-or-url> [--json]
-  aran-client verify  <manifest-file> [--pool <meta-dir>]
+  aran-cli <子命令> [参数]    (运行 'aran-cli help <子命令>' 或 '<子命令> --help' 查看详细选项)
+  aran-cli                    (桌面环境默认启动系统托盘常驻与本地 Web 控制台)
 
-环境变量（密钥优先于命令行明文，推荐与 *-file 配合使用）:
+离线工具与后量子加密 (无需登录):
+  keygen     生成 ML-KEM-768/1024 后量子密钥对 (私钥自动 0600 权限)
+  encrypt    离线加密本地文件为 .Aran 清单 + 本地块池 (meta/)
+  decrypt    离线/在线解密 .Aran 文件 (fetch 的别名，自动探测本地 meta/ 块池或 --pool)
+  fetch      从本地块池(--pool)、HTTPS CDN、BlockServer 或 aran:// 链接解密下载
+  inspect    查看 .Aran 清单元数据 (支持本地文件、HTTP/S 或 aran://)
+  verify     校验本地 .Aran 清单与块池 SHA-1 完整性
+  pack       打包合并目录内零碎小文件与文件尾部至共享 4MB 块 (支持离线与 Vault)
+  compact    碎片整理：合并低利用率小块与尾部 (支持 --dry-run / --prune-unreferenced)
+  unpack     将拼块 .Aran 拆分为独立块 (可选重加密)
+
+云端仓库文件管理 (需先 login):
+  login      登录 MetaServer 并同步云端配置与块源
+  logout     退出登录并清除本地凭证
+  status     查看登录账号、配置、缓存与常驻服务状态 (支持 --json)
+  ls         列出远端目录文件 (别名: list)
+  upload     加密去重上传文件，或 --pack 打包上传目录 (别名: put)
+  download   下载并解密远端文件，支持 --raw 仅导出清单 (别名: get, dl)
+  mkdir      创建远端目录
+  mv         移动或重命名远端文件/目录 (别名: move, rename)
+  rm         删除远端文件或目录 (支持 -r 递归删除，别名: del, delete)
+  warm       预热单文件或整个目录到本地缓存 / CDN 边缘 (别名: warmup, preheat)
+
+本地网关与磁盘挂载:
+  tray       系统托盘常驻 + 本地 Web UI + WebDAV/SMB2/NFSv3
+  ui         前台启动本地 Web 控制台 (默认 http://127.0.0.1:18080/_ui/)
+  serve      无头启动本地缓存 WebDAV + Web UI (非回环监听需 --auth 或 --no-auth)
+  mount      一键挂载为本机磁盘/目录 (Windows 原生 WinFsp / macOS / Linux)
+  unmount    卸载已挂载的磁盘/目录 (别名: umount)
+  winfsp     检查或一键安装 Windows 原生 WinFsp 驱动 (status | install)
+
+配置、缓存与自治域:
+  config     查看、拉取或修改云端同步配置 (show | pull | set)
+  cache      本地缓存统计、清空与尽力缓存策略 (stats | clear | policy | fill)
+  autonomy   局域网自治域加速/协同与纯区域自治管理 (status | set | gen-id | heal)
+  debug      调试日志与 Sentry 上报开关管理（默认关闭，仅开启后才 log 与 capture）
+
+全局选项:
+  --debug              本次运行临时开启 Debug 日志（覆盖本地配置）
+  --debug-log-file     本次运行将 Debug 日志追加写入指定文件（传 - 取消）
+
+环境变量 (推荐与 *-file 配合使用，避免命令行暴露密钥):
   ARAN_KEY / ARAN_PASSWORD / ARAN_KEM_PUBLIC_KEY / ARAN_KEM_PRIVATE_KEY
+  ARAN_TOKEN / ARAN_AUTH
+  ARAN_DEBUG / ARAN_DEBUG_LOG_FILE / ARAN_SENTRY_ENABLED / ARAN_SENTRY_DSN / ARAN_SENTRY_ENV
 `, version)
 }
 
 func cmdTray(args []string) error {
-	fs := flag.NewFlagSet("tray", flag.ExitOnError)
+	fs := flag.NewFlagSet("tray", flag.ContinueOnError)
 	profilePath := fs.String("profile", "", "配置文件路径")
 	listen := fs.String("listen", "", "监听地址（默认 127.0.0.1:18080）")
 	autoMount := fs.Bool("auto-mount", false, "已登录时启动即自动挂载默认磁盘")
@@ -163,7 +365,9 @@ func cmdTray(args []string) error {
 	cacheDisk := fs.String("cache-disk", "", "磁盘缓存上限")
 	auth := fs.String("auth", "", "可选本地 Basic Auth (user:pass)")
 	noAuth := fs.Bool("no-auth", false, "允许非回环地址无认证监听（仅限可信局域网）")
-	_ = fs.Parse(args)
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
 
 	prof, _ := client.LoadProfile(*profilePath)
 
@@ -176,7 +380,7 @@ func cmdTray(args []string) error {
 	}
 
 	uiURL := fmt.Sprintf("http://%s/_ui/", boundAddr)
-	log.Printf("[aran-client] 系统托盘常驻已启动 (%s/%s) | Web UI: %s | WebDAV: http://%s/",
+	log.Printf("[aran-cli] 系统托盘常驻已启动 (%s/%s) | Web UI: %s | WebDAV: http://%s/ (查看命令帮助请运行 'aran-cli --help')",
 		runtime.GOOS, runtime.GOARCH, uiURL, boundAddr)
 
 	shouldOpen := *openUI || (!*noOpen && prof == nil)
@@ -267,7 +471,7 @@ func startManagerHTTP(ctx context.Context, prof *client.Profile, profilePath, li
 }
 
 func cmdUI(args []string) error {
-	fs := flag.NewFlagSet("ui", flag.ExitOnError)
+	fs := flag.NewFlagSet("ui", flag.ContinueOnError)
 	profilePath := fs.String("profile", "", "配置文件路径")
 	listen := fs.String("listen", "", "监听地址（默认 127.0.0.1:18080）")
 	noOpen := fs.Bool("no-open", false, "启动时不自动打开浏览器")
@@ -276,7 +480,9 @@ func cmdUI(args []string) error {
 	cacheDisk := fs.String("cache-disk", "", "磁盘缓存上限")
 	auth := fs.String("auth", "", "可选本地 Basic Auth (user:pass)")
 	noAuth := fs.Bool("no-auth", false, "允许非回环地址无认证监听（仅限可信局域网）")
-	_ = fs.Parse(args)
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
 
 	// Profile is optional in `ui` mode: user can log in directly in the browser!
 	prof, _ := client.LoadProfile(*profilePath)
@@ -308,18 +514,25 @@ func cmdUI(args []string) error {
 }
 
 func cmdLogin(args []string) error {
-	fs := flag.NewFlagSet("login", flag.ExitOnError)
+	fs := flag.NewFlagSet("login", flag.ContinueOnError)
 	serverURL := fs.String("server", "https://meta.ivjn.us", "MetaServer URL")
 	email := fs.String("email", "", "用户邮箱")
-	password := fs.String("password", "", "用户密码（留空则交互式输入）")
-	token := fs.String("token", "", "直接使用 API Token (ms_live_xxx) 登录")
+	password := fs.String("password", "", "用户密码（留空则交互式输入，也可用 --password-file 或 ARAN_LOGIN_PASSWORD）")
+	passwordFile := fs.String("password-file", "", "从文件读取登录密码")
+	token := fs.String("token", "", "直接使用 API Token (ms_live_xxx) 登录（也可用 --token-file 或 ARAN_TOKEN）")
+	tokenFile := fs.String("token-file", "", "从文件读取 API Token")
 	device := fs.String("device", "", "设备名称（默认主机名）")
 	profilePath := fs.String("profile", "", "配置文件路径")
-	_ = fs.Parse(args)
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
 
 	srv := strings.TrimRight(strings.TrimSpace(*serverURL), "/")
 	if srv == "" {
 		return errors.New("--server 不能为空")
+	}
+	if !strings.HasPrefix(srv, "http://") && !strings.HasPrefix(srv, "https://") {
+		srv = "https://" + srv
 	}
 	dev := strings.TrimSpace(*device)
 	if dev == "" {
@@ -330,12 +543,29 @@ func cmdLogin(args []string) error {
 		}
 	}
 
+	hasExplicitToken := strings.TrimSpace(*token) != "" || strings.TrimSpace(*tokenFile) != ""
+	hasExplicitPassAuth := strings.TrimSpace(*email) != "" || *password != "" || strings.TrimSpace(*passwordFile) != ""
+	if hasExplicitToken && hasExplicitPassAuth {
+		return errors.New("--token/--token-file 不能与 --email/--password/--password-file 同时使用，请二选一")
+	}
+
+	var resolvedToken string
+	var err error
+	if hasExplicitToken {
+		resolvedToken, err = resolveSecretInput(*token, *tokenFile, "", true)
+	} else if !hasExplicitPassAuth {
+		resolvedToken, err = resolveSecretInput("", "", "ARAN_TOKEN", true)
+	}
+	if err != nil {
+		return err
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	var prof *client.Profile
-	if strings.TrimSpace(*token) != "" {
-		api := client.NewAPIClient(srv, *token)
+	if resolvedToken != "" {
+		api := client.NewAPIClient(srv, resolvedToken)
 		bundle, err := api.PullConfig(ctx, true)
 		if err != nil {
 			return fmt.Errorf("使用 Token 拉取配置失败: %w", err)
@@ -346,8 +576,7 @@ func cmdLogin(args []string) error {
 		}
 		prof = &client.Profile{
 			ServerURL:  srv,
-			Token:      strings.TrimSpace(*token),
-			Email:      strings.TrimSpace(*email),
+			Token:      resolvedToken,
 			TenantSlug: slug,
 			Bundle:     bundle,
 		}
@@ -362,7 +591,10 @@ func cmdLogin(args []string) error {
 		if mail == "" {
 			return errors.New("请提供 --email 或 --token")
 		}
-		pw := *password
+		pw, err := resolveSecretInput(*password, *passwordFile, "ARAN_LOGIN_PASSWORD", false)
+		if err != nil {
+			return err
+		}
 		if pw == "" {
 			fmt.Print("密码: ")
 			if term.IsTerminal(int(os.Stdin.Fd())) {
@@ -413,14 +645,16 @@ func cmdLogin(args []string) error {
 	fmt.Printf("  服务端: %s\n", prof.ServerURL)
 	fmt.Printf("  租户:   %s\n", prof.TenantSlug)
 	fmt.Printf("  配置版本: v%d (仓库: %d, 直连块源: %d)\n", cfgVer, vaultCnt, srcCnt)
-	fmt.Printf("  下一步: 运行 'aran-client ui' 打开本地 Web 界面，或 'aran-client mount' 一键挂载\n")
+	fmt.Printf("  下一步: 运行 'aran-cli ui' 打开本地 Web 界面，或 'aran-cli mount' 一键挂载\n")
 	return nil
 }
 
 func cmdLogout(args []string) error {
-	fs := flag.NewFlagSet("logout", flag.ExitOnError)
+	fs := flag.NewFlagSet("logout", flag.ContinueOnError)
 	profilePath := fs.String("profile", "", "配置文件路径")
-	_ = fs.Parse(args)
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
 	if err := client.DeleteProfile(*profilePath); err != nil {
 		return err
 	}
@@ -428,14 +662,103 @@ func cmdLogout(args []string) error {
 	return nil
 }
 
+func probeLiveDaemonStatus(listenAddr, auth string) (status map[string]any, running bool, authRequired bool) {
+	if strings.TrimSpace(listenAddr) == "" {
+		return nil, false, false
+	}
+	u := buildLiveEndpointURL(listenAddr, "/_api/status")
+	req, err := http.NewRequest(http.MethodGet, u, nil)
+	if err != nil {
+		return nil, false, false
+	}
+	applyLiveBasicAuth(req, auth)
+	hc := &http.Client{Timeout: 800 * time.Millisecond}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, false, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, true, true
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, false
+	}
+	var out map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, false, false
+	}
+	return out, true, false
+}
+
 func cmdStatus(args []string) error {
-	fs := flag.NewFlagSet("status", flag.ExitOnError)
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	profilePath := fs.String("profile", "", "配置文件路径")
-	_ = fs.Parse(args)
-	prof, err := client.LoadProfile(*profilePath)
+	listen := fs.String("listen", "", "可选：查询正在运行的本地服务地址（如 127.0.0.1:18080）")
+	auth := fs.String("auth", "", "可选：查询常驻服务状态的 Basic Auth 凭据 (user:pass，也可设 ARAN_AUTH)")
+	asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
+	prof, err := loadProfileOrHint(*profilePath)
 	if err != nil {
 		return err
 	}
+	cacheBaseDir := client.DefaultCacheDir()
+	listenAddr := "127.0.0.1:18080"
+	if prof.Bundle != nil && prof.Bundle.Config != nil {
+		if prof.Bundle.Config.CacheDir != "" {
+			cacheBaseDir = prof.Bundle.Config.CacheDir
+		}
+		if prof.Bundle.Config.WebDAVListen != "" {
+			listenAddr = prof.Bundle.Config.WebDAVListen
+		}
+	}
+	if strings.TrimSpace(*listen) != "" {
+		listenAddr = strings.TrimSpace(*listen)
+	}
+	cacheDir := client.ScopedCacheDirForProfile(cacheBaseDir, prof)
+	st := arancache.NewTieredCache(0, cacheDir, 1).Stats()
+	wf := client.DetectWinFsp()
+
+	liveAuth := strings.TrimSpace(*auth)
+	if liveAuth == "" {
+		liveAuth = strings.TrimSpace(os.Getenv("ARAN_AUTH"))
+	}
+	liveStatus, daemonRunning, daemonAuthRequired := probeLiveDaemonStatus(listenAddr, liveAuth)
+	uiURL := buildLiveEndpointURL(listenAddr, "/_ui/")
+
+	if *asJSON {
+		out := map[string]any{
+			"server_url":           prof.ServerURL,
+			"email":                prof.Email,
+			"tenant_slug":          prof.TenantSlug,
+			"updated_at":           prof.UpdatedAt,
+			"cache_dir":            cacheDir,
+			"cache_disk_bytes":     st.DiskBytes,
+			"winfsp":               wf,
+			"daemon_running":       daemonRunning,
+			"daemon_auth_required": daemonAuthRequired,
+			"daemon_listen":        listenAddr,
+		}
+		if prof.Bundle != nil && prof.Bundle.Config != nil {
+			cc := *prof.Bundle.Config
+			cc.HasP2PToken = cc.HasP2PToken || strings.TrimSpace(cc.P2PToken) != ""
+			cc.P2PToken = ""
+			cc.HasSMBPass = cc.HasSMBPass || cc.SMBPass != ""
+			cc.SMBPass = ""
+			out["config"] = &cc
+		}
+		if daemonRunning && !daemonAuthRequired {
+			if m, ok := liveStatus["mount"]; ok {
+				out["mount"] = m
+			}
+		}
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(out)
+	}
+
 	fmt.Printf("服务端:   %s\n", prof.ServerURL)
 	fmt.Printf("账号:     %s (租户: %s)\n", prof.Email, prof.TenantSlug)
 	if prof.Bundle != nil && prof.Bundle.Config != nil {
@@ -449,20 +772,31 @@ func cmdStatus(args []string) error {
 		fmt.Printf("SMB2/3:   启用=%v | 监听=%s | 用户=%s | NFSv3: 启用=%v | 监听=%s\n",
 			c.SMBEnabled, c.SMBListen, c.SMBUser, c.NFSEnabled, c.NFSListen)
 	}
-	if wf := client.DetectWinFsp(); wf.Supported {
+	if daemonRunning {
+		if daemonAuthRequired {
+			fmt.Printf("常驻服务: 运行中 (%s，需要 Basic Auth；请传 --auth user:pass 或设置 ARAN_AUTH 查看挂载状态)\n", uiURL)
+		} else {
+			mountSummary := "未挂载"
+			if m, ok := liveStatus["mount"].(map[string]any); ok {
+				if mounted, _ := m["mounted"].(bool); mounted {
+					mountSummary = fmt.Sprintf("已挂载 %v (%v)", m["mount_point"], m["driver"])
+				}
+			}
+			fmt.Printf("常驻服务: 运行中 (%s) | 挂载状态: %s\n", uiURL, mountSummary)
+		}
+	} else {
+		fmt.Printf("常驻服务: 未运行 (可运行 'aran-cli ui' 或 'aran-cli tray' 启动)\n")
+	}
+	if wf.Supported {
 		if wf.Installed {
 			fmt.Printf("WinFsp:   已安装 (%s)\n", wf.DLLPath)
 		} else {
-			fmt.Printf("WinFsp:   未安装（运行 'aran-client winfsp install' 可确认下载并安装）\n")
+			fmt.Printf("WinFsp:   未安装（运行 'aran-cli winfsp install' 可确认下载并安装）\n")
 		}
 	}
-	cacheBaseDir := client.DefaultCacheDir()
-	if prof.Bundle != nil && prof.Bundle.Config != nil && prof.Bundle.Config.CacheDir != "" {
-		cacheBaseDir = prof.Bundle.Config.CacheDir
-	}
-	cacheDir := client.ScopedCacheDirForProfile(cacheBaseDir, prof)
-	st := arancache.NewTieredCache(0, cacheDir, 1).Stats()
-	if st.DiskVolumeTotalBytes > 0 {
+	if cacheDir == "" {
+		fmt.Printf("本地磁盘缓存: 已禁用 (--cache-dir -)\n")
+	} else if st.DiskVolumeTotalBytes > 0 {
 		fmt.Printf("本地磁盘缓存目录: %s (当前占用 %.2f MiB | 所在分区 %.1f%% / %.1f GiB)\n",
 			cacheDir, float64(st.DiskBytes)/(1024*1024), st.DiskVolumeUsedPercent, float64(st.DiskVolumeTotalBytes)/(1024*1024*1024))
 	} else {
@@ -472,18 +806,31 @@ func cmdStatus(args []string) error {
 }
 
 func cmdConfig(args []string) error {
+	const usage = `用法: aran-cli config <show | pull | set> [选项]
+
+子命令:
+  show    以 JSON 格式查看本地已同步的配置、仓库与直连块源
+  pull    从 MetaServer 拉取最新配置并保存到本地
+  set     修改配置并同步至云端（运行 'aran-cli config set --help' 查看所有选项）`
 	if len(args) < 1 {
-		return errors.New("用法: aran-client config show | pull | set [flags]")
+		fmt.Fprintln(os.Stderr, usage)
+		return errors.New("缺少 config 子命令（支持 show | pull | set）")
+	}
+	if isHelpArg(args[0]) {
+		fmt.Println(usage)
+		return nil
 	}
 	sub := args[0]
 	rest := args[1:]
 
 	switch sub {
 	case "show":
-		fs := flag.NewFlagSet("config show", flag.ExitOnError)
+		fs := flag.NewFlagSet("config show", flag.ContinueOnError)
 		profilePath := fs.String("profile", "", "配置文件路径")
-		_ = fs.Parse(rest)
-		prof, err := client.LoadProfile(*profilePath)
+		if err := parseInterspersedFlags(fs, rest); err != nil {
+			return err
+		}
+		prof, err := loadProfileOrHint(*profilePath)
 		if err != nil {
 			return err
 		}
@@ -520,10 +867,12 @@ func cmdConfig(args []string) error {
 		return nil
 
 	case "pull":
-		fs := flag.NewFlagSet("config pull", flag.ExitOnError)
+		fs := flag.NewFlagSet("config pull", flag.ContinueOnError)
 		profilePath := fs.String("profile", "", "配置文件路径")
-		_ = fs.Parse(rest)
-		prof, err := client.LoadProfile(*profilePath)
+		if err := parseInterspersedFlags(fs, rest); err != nil {
+			return err
+		}
+		prof, err := loadProfileOrHint(*profilePath)
 		if err != nil {
 			return err
 		}
@@ -542,7 +891,7 @@ func cmdConfig(args []string) error {
 		return nil
 
 	case "set":
-		fs := flag.NewFlagSet("config set", flag.ExitOnError)
+		fs := flag.NewFlagSet("config set", flag.ContinueOnError)
 		profilePath := fs.String("profile", "", "配置文件路径")
 		vault := fs.String("vault", "", "默认仓库 slug")
 		listen := fs.String("listen", "", "本地 WebDAV 监听地址 (如 127.0.0.1:18080)")
@@ -570,7 +919,9 @@ func cmdConfig(args []string) error {
 		smbPass := fs.String("smb-pass", "", "SMB 密码 (传 '-' 清空)")
 		nfsStr := fs.String("nfs", "", "是否启用 NFSv3 服务 (true|false)")
 		nfsListen := fs.String("nfs-listen", "", "NFSv3 监听地址 (如 127.0.0.1:12049)")
-		_ = fs.Parse(rest)
+		if err := parseInterspersedFlags(fs, rest); err != nil {
+			return err
+		}
 
 		patch := map[string]any{}
 		if *vault != "" {
@@ -607,13 +958,25 @@ func cmdConfig(args []string) error {
 			patch["sync_interval_secs"] = *syncSecs
 		}
 		if *directStr != "" {
-			patch["direct_block_fetch"] = strings.EqualFold(*directStr, "true")
+			v, err := parseBoolFlag("direct", *directStr)
+			if err != nil {
+				return err
+			}
+			patch["direct_block_fetch"] = v
 		}
 		if *writeStr != "" {
-			patch["allow_write"] = strings.EqualFold(*writeStr, "true")
+			v, err := parseBoolFlag("write", *writeStr)
+			if err != nil {
+				return err
+			}
+			patch["allow_write"] = v
 		}
 		if *p2pStr != "" {
-			patch["p2p_enabled"] = strings.EqualFold(*p2pStr, "true")
+			v, err := parseBoolFlag("p2p", *p2pStr)
+			if err != nil {
+				return err
+			}
+			patch["p2p_enabled"] = v
 		}
 		if *p2pGroup != "" {
 			patch["p2p_group"] = *p2pGroup
@@ -649,16 +1012,28 @@ func cmdConfig(args []string) error {
 			}
 		}
 		if *p2pRace != "" {
-			patch["p2p_race_http"] = strings.EqualFold(*p2pRace, "true")
+			v, err := parseBoolFlag("p2p-race", *p2pRace)
+			if err != nil {
+				return err
+			}
+			patch["p2p_race_http"] = v
 		}
 		if *p2pServe != "" {
-			patch["p2p_serve_enabled"] = strings.EqualFold(*p2pServe, "true")
+			v, err := parseBoolFlag("p2p-serve", *p2pServe)
+			if err != nil {
+				return err
+			}
+			patch["p2p_serve_enabled"] = v
 		}
 		if *p2pTimeout >= 0 {
 			patch["p2p_timeout_secs"] = *p2pTimeout
 		}
 		if *smbStr != "" {
-			patch["smb_enabled"] = strings.EqualFold(*smbStr, "true")
+			v, err := parseBoolFlag("smb", *smbStr)
+			if err != nil {
+				return err
+			}
+			patch["smb_enabled"] = v
 		}
 		if *smbListen != "" {
 			patch["smb_listen"] = *smbListen
@@ -678,7 +1053,11 @@ func cmdConfig(args []string) error {
 			}
 		}
 		if *nfsStr != "" {
-			patch["nfs_enabled"] = strings.EqualFold(*nfsStr, "true")
+			v, err := parseBoolFlag("nfs", *nfsStr)
+			if err != nil {
+				return err
+			}
+			patch["nfs_enabled"] = v
 		}
 		if *nfsListen != "" {
 			patch["nfs_listen"] = *nfsListen
@@ -687,7 +1066,7 @@ func cmdConfig(args []string) error {
 			return errors.New("未指定任何修改项，请传入 --cache-disk / --p2p / --smb / --nfs / --listen / --mode 等参数")
 		}
 
-		prof, err := client.LoadProfile(*profilePath)
+		prof, err := loadProfileOrHint(*profilePath)
 		if err != nil {
 			return err
 		}
@@ -707,12 +1086,12 @@ func cmdConfig(args []string) error {
 		return nil
 
 	default:
-		return fmt.Errorf("未知 config 子命令: %s", sub)
+		return fmt.Errorf("未知 config 子命令: %s（支持 show | pull | set）", sub)
 	}
 }
 
 func cmdServe(args []string) error {
-	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	profilePath := fs.String("profile", "", "配置文件路径")
 	listen := fs.String("listen", "", "监听地址（默认读取云端配置 127.0.0.1:18080）")
 	vault := fs.String("vault", "", "仓库 slug（默认读取云端配置）")
@@ -722,7 +1101,9 @@ func cmdServe(args []string) error {
 	cacheDisk := fs.String("cache-disk", "", "磁盘缓存上限")
 	auth := fs.String("auth", "", "可选本地 Basic Auth (user:pass)")
 	noAuth := fs.Bool("no-auth", false, "允许非回环地址无认证监听（仅限可信局域网）")
-	_ = fs.Parse(args)
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
 
 	prof, _ := client.LoadProfile(*profilePath)
 
@@ -751,7 +1132,7 @@ func cmdServe(args []string) error {
 }
 
 func cmdMount(args []string) error {
-	fs := flag.NewFlagSet("mount", flag.ExitOnError)
+	fs := flag.NewFlagSet("mount", flag.ContinueOnError)
 	profilePath := fs.String("profile", "", "配置文件路径")
 	listen := fs.String("listen", "", "本地 WebDAV 监听地址")
 	mountPt := fs.String("mount", "", "挂载点 (Windows: Z:, macOS: ~/Aran, Linux: ~/aran)")
@@ -763,9 +1144,11 @@ func cmdMount(args []string) error {
 	cacheMem := fs.String("cache-mem", "", "内存缓存上限")
 	cacheDisk := fs.String("cache-disk", "", "磁盘缓存上限")
 	printOnly := fs.Bool("print-only", false, "仅打印本平台推荐挂载命令")
-	_ = fs.Parse(args)
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
 
-	prof, err := client.LoadProfile(*profilePath)
+	prof, err := loadProfileOrHint(*profilePath)
 	if err != nil {
 		return err
 	}
@@ -864,10 +1247,15 @@ func cmdMount(args []string) error {
 }
 
 func cmdUnmount(args []string) error {
-	fs := flag.NewFlagSet("unmount", flag.ExitOnError)
-	mountPt := fs.String("mount", "", "挂载点")
-	_ = fs.Parse(args)
-	mp := *mountPt
+	fs := flag.NewFlagSet("unmount", flag.ContinueOnError)
+	mountPt := fs.String("mount", "", "挂载点（也可直接作为位置参数传入）")
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
+	mp := strings.TrimSpace(*mountPt)
+	if mp == "" && fs.NArg() >= 1 {
+		mp = strings.TrimSpace(fs.Arg(0))
+	}
 	if mp == "" {
 		mp = client.DefaultMountPoint()
 	}
@@ -879,6 +1267,14 @@ func cmdUnmount(args []string) error {
 }
 
 func cmdWinFsp(args []string) error {
+	if len(args) > 0 && isHelpArg(args[0]) {
+		fmt.Println(`用法: aran-cli winfsp <status | install> [选项]
+
+子命令:
+  status           检测 Windows 原生 WinFsp 驱动安装状态
+  install [--yes]  下载官方 WinFsp MSI 安装包并提权安装（支持 UAC 确认）`)
+		return nil
+	}
 	sub := "status"
 	rest := []string(nil)
 	if len(args) > 0 {
@@ -887,6 +1283,10 @@ func cmdWinFsp(args []string) error {
 	}
 	switch sub {
 	case "status":
+		fs := flag.NewFlagSet("winfsp status", flag.ContinueOnError)
+		if err := parseInterspersedFlags(fs, rest); err != nil {
+			return err
+		}
 		st := client.DetectWinFsp()
 		if !st.Supported {
 			fmt.Println("当前系统不是 Windows，不支持 WinFsp。")
@@ -895,14 +1295,16 @@ func cmdWinFsp(args []string) error {
 		if st.Installed {
 			fmt.Printf("WinFsp 已安装: %s\n", st.DLLPath)
 		} else {
-			fmt.Printf("WinFsp 未安装。\n下载地址: %s\n运行 'aran-client winfsp install' 确认下载并安装。\n", st.InstallerURL)
+			fmt.Printf("WinFsp 未安装。\n下载地址: %s\n运行 'aran-cli winfsp install' 确认下载并安装。\n", st.InstallerURL)
 		}
 		return nil
 
 	case "install":
-		fs := flag.NewFlagSet("winfsp install", flag.ExitOnError)
+		fs := flag.NewFlagSet("winfsp install", flag.ContinueOnError)
 		yes := fs.Bool("yes", false, "跳过交互式确认直接下载并安装 WinFsp")
-		_ = fs.Parse(rest)
+		if err := parseInterspersedFlags(fs, rest); err != nil {
+			return err
+		}
 
 		st := client.DetectWinFsp()
 		if !st.Supported {
@@ -935,8 +1337,20 @@ func cmdWinFsp(args []string) error {
 }
 
 func cmdCache(args []string) error {
+	const usage = `用法: aran-cli cache <stats | clear | policy | fill> [选项]
+
+子命令:
+  stats    查看本地磁盘缓存目录、当前占用与尽力缓存策略
+  clear    清空本地磁盘块缓存
+  policy   查看或修改后台尽力缓存策略（运行 'aran-cli cache policy --help' 查看选项）
+  fill     立即执行一次尽力缓存填充（运行 'aran-cli cache fill --help' 查看选项）`
 	if len(args) < 1 {
-		return errors.New("用法: aran-client cache stats | clear | policy | fill")
+		fmt.Fprintln(os.Stderr, usage)
+		return errors.New("缺少 cache 子命令（支持 stats | clear | policy | fill）")
+	}
+	if isHelpArg(args[0]) {
+		fmt.Println(usage)
+		return nil
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -945,7 +1359,7 @@ func cmdCache(args []string) error {
 	case "stats", "clear":
 		fs := flag.NewFlagSet("cache "+sub, flag.ContinueOnError)
 		profilePath := fs.String("profile", "", "配置文件路径")
-		if err := fs.Parse(rest); err != nil {
+		if err := parseInterspersedFlags(fs, rest); err != nil {
 			return err
 		}
 		baseDir := client.DefaultCacheDir()
@@ -957,14 +1371,20 @@ func cmdCache(args []string) error {
 			baseDir = prof.Bundle.Config.CacheDir
 		}
 		dir := baseDir
-		if profErr == nil {
+		if strings.TrimSpace(baseDir) == "-" {
+			dir = ""
+		} else if profErr == nil {
 			dir = client.ScopedCacheDirForProfile(baseDir, prof)
+		}
+		if dir == "" {
+			fmt.Println("本地磁盘缓存已禁用 (--cache-dir -)。")
+			return nil
 		}
 		cache := arancache.NewTieredCache(0, dir, 1)
 		if sub == "stats" {
 			st := cache.Stats()
 			fmt.Printf("缓存目录: %s\n", filepath.Clean(dir))
-			fmt.Printf("磁盘占用: %.2f MiB (%d bytes)\n", float64(st.DiskBytes)/(1024*1024), st.DiskBytes)
+			fmt.Printf("磁盘占用: %s (%d bytes)\n", formatHumanBytes(st.DiskBytes), st.DiskBytes)
 			if profErr == nil {
 				be := prof.EffectiveBestEffortCache()
 				fmt.Printf("尽力缓存: enabled=%v target=%.0f%% strategy=%s head_blocks=%d interval=%dm concurrency=%d\n",
@@ -982,21 +1402,25 @@ func cmdCache(args []string) error {
 		enabledStr := fs.String("enabled", "", "是否启用后台定时尽力缓存 (true|false)")
 		targetPct := fs.Float64("target", -1, "尽力缓存目标占比 (10-95, 默认 80)")
 		strategy := fs.String("strategy", "", "缓存策略: head(首包优先) | usage(使用优先) | random(随机)")
-		headBlocks := fs.Int("head-blocks", -1, "首包优先策略每个文件预缓存块数 (1-64)")
+		headBlocks := fs.Int("head-blocks", -1, "首包优先策略每个文件预缓存块数 (1-16)")
 		intervalMin := fs.Int("interval", -1, "后台定时检查周期（分钟，1-1440）")
 		concurrency := fs.Int("concurrency", -1, "并发拉块协程数 (1-16)")
 		asJSON := fs.Bool("json", false, "以 JSON 格式输出")
 		if err := parseInterspersedFlags(fs, rest); err != nil {
 			return err
 		}
-		prof, err := client.LoadProfile(*profilePath)
+		prof, err := loadProfileOrHint(*profilePath)
 		if err != nil {
-			return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", err)
+			return err
 		}
 		cfg := prof.EffectiveBestEffortCache()
 		changed := false
 		if *enabledStr != "" {
-			cfg.Enabled = strings.EqualFold(*enabledStr, "true")
+			v, err := parseBoolFlag("enabled", *enabledStr)
+			if err != nil {
+				return err
+			}
+			cfg.Enabled = v
 			changed = true
 		}
 		if *targetPct > 0 {
@@ -1052,17 +1476,18 @@ func cmdCache(args []string) error {
 		vault := fs.String("vault", "", "仓库名（默认使用配置中的 default_vault）")
 		targetPct := fs.Float64("target", -1, "目标缓存上限占比 (10-95, 默认沿用策略 80%)")
 		strategy := fs.String("strategy", "", "缓存策略: head(首包优先) | usage(使用优先) | random(随机)")
-		headBlocks := fs.Int("head-blocks", -1, "首包优先策略每个文件预缓存块数")
-		concurrency := fs.Int("concurrency", -1, "并发拉块协程数")
+		headBlocks := fs.Int("head-blocks", -1, "首包优先策略每个文件预缓存块数 (1-16)")
+		concurrency := fs.Int("concurrency", -1, "并发拉块协程数 (1-16)")
+		concShort := fs.Int("j", -1, "并发拉块协程数（同 --concurrency）")
 		cacheDir := fs.String("cache-dir", "", "覆盖本地磁盘缓存目录")
 		cacheDisk := fs.String("cache-disk", "", "覆盖磁盘缓存上限 (如 4GB 或 80%)")
 		asJSON := fs.Bool("json", false, "以 JSON 格式输出结果")
 		if err := parseInterspersedFlags(fs, rest); err != nil {
 			return err
 		}
-		prof, err := client.LoadProfile(*profilePath)
+		prof, err := loadProfileOrHint(*profilePath)
 		if err != nil {
-			return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", err)
+			return err
 		}
 		cfg := prof.EffectiveBestEffortCache()
 		if *targetPct > 0 {
@@ -1078,7 +1503,9 @@ func cmdCache(args []string) error {
 		if *headBlocks > 0 {
 			cfg.HeadBlocks = *headBlocks
 		}
-		if *concurrency > 0 {
+		if *concShort > 0 {
+			cfg.Concurrency = *concShort
+		} else if *concurrency > 0 {
 			cfg.Concurrency = *concurrency
 		}
 		cfg.Normalize()
@@ -1135,14 +1562,30 @@ func cmdCache(args []string) error {
 }
 
 func cmdAutonomy(args []string) error {
+	const usage = `用法: aran-cli autonomy <status | set | gen-id | heal> [选项]
+
+子命令:
+  status   查看自治域加速/协同与纯区域自治状态（自动连接本地常驻服务获取实时状态）
+  set      配置自治域加速、协同与纯区域自治参数（运行 'aran-cli autonomy set --help' 查看选项）
+  gen-id   随机生成一个区域自治 ID (reg-...)
+  heal     立即触发一次副本自愈巡检与补齐`
 	if len(args) < 1 {
-		return errors.New("用法: aran-client autonomy status | set | gen-id | heal")
+		fmt.Fprintln(os.Stderr, usage)
+		return errors.New("缺少 autonomy 子命令（支持 status | set | gen-id | heal）")
+	}
+	if isHelpArg(args[0]) {
+		fmt.Println(usage)
+		return nil
 	}
 	sub := args[0]
 	rest := args[1:]
 
 	switch sub {
 	case "gen-id":
+		fs := flag.NewFlagSet("autonomy gen-id", flag.ContinueOnError)
+		if err := parseInterspersedFlags(fs, rest); err != nil {
+			return err
+		}
 		fmt.Println(client.GenerateRandomRegionID())
 		return nil
 
@@ -1155,9 +1598,9 @@ func cmdAutonomy(args []string) error {
 		if err := parseInterspersedFlags(fs, rest); err != nil {
 			return err
 		}
-		prof, err := client.LoadProfile(*profilePath)
+		prof, err := loadProfileOrHint(*profilePath)
 		if err != nil {
-			return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", err)
+			return err
 		}
 		cfg := prof.EffectiveAutonomy()
 		expectedGroup, _, _ := client.ResolveAutonomyIdentity(prof, cfg)
@@ -1259,27 +1702,43 @@ func cmdAutonomy(args []string) error {
 		peers := fs.String("peers", "", "静态同伴地址列表 (逗号分隔 ip:port; 传 '-' 清空)")
 		fallbackStr := fs.String("fallback", "", "同伴缺失时是否允许回退远端只读拉取 (true|false)")
 		storeDir := fs.String("store-dir", "", "本地持久化块存储目录 (传 '-' 恢复默认)")
-		healInterval := fs.Int("heal-interval", -1, "后台副本自愈巡检秒数 (10-3600)")
+		healInterval := fs.Int("heal-interval", -1, "后台副本自愈巡检秒数 (5-3600)")
 		asJSON := fs.Bool("json", false, "以 JSON 格式输出")
 		if err := parseInterspersedFlags(fs, rest); err != nil {
 			return err
 		}
-		prof, err := client.LoadProfile(*profilePath)
+		prof, err := loadProfileOrHint(*profilePath)
 		if err != nil {
-			return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", err)
+			return err
 		}
 		cfg := prof.EffectiveAutonomy()
 		if *enabledStr != "" {
-			cfg.Enabled = strings.EqualFold(*enabledStr, "true")
+			v, err := parseBoolFlag("enabled", *enabledStr)
+			if err != nil {
+				return err
+			}
+			cfg.Enabled = v
 		}
 		if *accelStr != "" {
-			cfg.DomainAccel = client.BoolPtr(strings.EqualFold(*accelStr, "true"))
+			v, err := parseBoolFlag("accel", *accelStr)
+			if err != nil {
+				return err
+			}
+			cfg.DomainAccel = client.BoolPtr(v)
 		}
 		if *collabStr != "" {
-			cfg.DomainCollab = client.BoolPtr(strings.EqualFold(*collabStr, "true"))
+			v, err := parseBoolFlag("collab", *collabStr)
+			if err != nil {
+				return err
+			}
+			cfg.DomainCollab = client.BoolPtr(v)
 		}
 		if *asyncUploadStr != "" {
-			cfg.CollabAsyncUpload = strings.EqualFold(*asyncUploadStr, "true")
+			v, err := parseBoolFlag("async-upload", *asyncUploadStr)
+			if err != nil {
+				return err
+			}
+			cfg.CollabAsyncUpload = v
 		}
 		if *mode != "" {
 			switch strings.ToLower(strings.TrimSpace(*mode)) {
@@ -1309,7 +1768,11 @@ func cmdAutonomy(args []string) error {
 			cfg.Replicas = *replicas
 		}
 		if *strictStr != "" {
-			cfg.StrictReplicas = strings.EqualFold(*strictStr, "true")
+			v, err := parseBoolFlag("strict", *strictStr)
+			if err != nil {
+				return err
+			}
+			cfg.StrictReplicas = v
 		}
 		if strings.TrimSpace(*listenAddr) != "" {
 			cfg.ListenAddr = strings.TrimSpace(*listenAddr)
@@ -1331,7 +1794,11 @@ func cmdAutonomy(args []string) error {
 			}
 		}
 		if *fallbackStr != "" {
-			cfg.AllowRemoteFallback = strings.EqualFold(*fallbackStr, "true")
+			v, err := parseBoolFlag("fallback", *fallbackStr)
+			if err != nil {
+				return err
+			}
+			cfg.AllowRemoteFallback = v
 		}
 		if *storeDir != "" {
 			if *storeDir == "-" {
@@ -1395,9 +1862,9 @@ func cmdAutonomy(args []string) error {
 		if err := parseInterspersedFlags(fs, rest); err != nil {
 			return err
 		}
-		prof, err := client.LoadProfile(*profilePath)
+		prof, err := loadProfileOrHint(*profilePath)
 		if err != nil {
-			return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", err)
+			return err
 		}
 		cfg := prof.EffectiveAutonomy()
 		expectedGroup, _, _ := client.ResolveAutonomyIdentity(prof, cfg)
@@ -1500,10 +1967,22 @@ func applyLiveBasicAuth(req *http.Request, auth string) {
 
 func buildLiveEndpointURL(listenAddr, apiPath string) string {
 	base := strings.TrimRight(strings.TrimSpace(listenAddr), "/")
-	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
-		base = "http://" + base
+	scheme := "http://"
+	hostPort := base
+	if strings.HasPrefix(base, "http://") {
+		scheme = "http://"
+		hostPort = strings.TrimPrefix(base, "http://")
+	} else if strings.HasPrefix(base, "https://") {
+		scheme = "https://"
+		hostPort = strings.TrimPrefix(base, "https://")
 	}
-	return base + apiPath
+	if host, port, err := net.SplitHostPort(hostPort); err == nil {
+		h := strings.Trim(strings.TrimSpace(host), "[]")
+		if h == "" || h == "0.0.0.0" || h == "::" {
+			hostPort = net.JoinHostPort("127.0.0.1", port)
+		}
+	}
+	return scheme + hostPort + apiPath
 }
 
 func fetchLiveAutonomyStatus(listenAddr, auth string) (client.AutonomyStatus, bool, error) {
@@ -1598,12 +2077,23 @@ func printAutonomyStatus(st client.AutonomyStatus, live bool) {
 	}
 }
 
+type flagUsageError struct {
+	err error
+}
+
+func (e *flagUsageError) Error() string { return e.err.Error() }
+func (e *flagUsageError) Unwrap() error { return e.err }
+
 // parseInterspersedFlags allows flags to appear before OR after positional arguments
 // (e.g. "aran-cli fetch ./demo.mp4.Aran --cdn ... -o ./demo.mp4" or "aran-cli download /a ./b --raw")
-// while preserving standard "--" termination semantics.
+// while preserving standard "--" termination semantics, suppressing duplicate stderr error printing,
+// and tagging parse errors so main() can exit with code 2.
 func parseInterspersedFlags(fs *flag.FlagSet, args []string) error {
 	var flagArgs, posArgs []string
-	boolFlags := make(map[string]bool)
+	boolFlags := map[string]bool{
+		"h":    true,
+		"help": true,
+	}
 	fs.VisitAll(func(f *flag.Flag) {
 		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
 			boolFlags[f.Name] = true
@@ -1631,7 +2121,20 @@ func parseInterspersedFlags(fs *flag.FlagSet, args []string) error {
 	}
 	reordered := append(flagArgs, "--")
 	reordered = append(reordered, posArgs...)
-	return fs.Parse(reordered)
+	origOut := fs.Output()
+	fs.SetOutput(io.Discard)
+	err := fs.Parse(reordered)
+	fs.SetOutput(origOut)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if fs.Usage != nil {
+				fs.Usage()
+			}
+			return flag.ErrHelp
+		}
+		return &flagUsageError{err: err}
+	}
+	return nil
 }
 
 func resolveSecretInput(directVal, filePath, envVar string, trimWhitespace bool) (string, error) {
@@ -1681,6 +2184,7 @@ func resolveSecretInput(directVal, filePath, envVar string, trimWhitespace bool)
 
 func cmdFetch(args []string) error {
 	fs := flag.NewFlagSet("fetch", flag.ContinueOnError)
+	poolDir := fs.String("pool", "", "可选本地块池目录（用于离线解密；本地清单未传 --cdn 时自动探测同目录 meta/）")
 	cdn := fs.String("cdn", "", "可选 CDN 块源地址（留空自动推导来源 /meta，默认 "+client.DefaultCDNEndpoint+"）")
 	blockServer := fs.String("blockserver", "", "可选 BlockServer 地址（替代/优先于 CDN）")
 	publicMeta := fs.Bool("public-meta", false, "BlockServer 使用公开 /meta/<hash> 路径")
@@ -1703,7 +2207,7 @@ func cmdFetch(args []string) error {
 	}
 
 	if fs.NArg() < 1 {
-		return errors.New("用法: aran-cli fetch <url|aran://|file.Aran> [--cdn https://cdn.ivjn.cn/meta] [-o <output>]")
+		return errors.New("用法: aran-cli fetch|decrypt <url|aran://|file.Aran> [--pool <meta-dir>] [--cdn https://cdn.ivjn.cn/meta] [-o <output>]")
 	}
 	src := fs.Arg(0)
 	cdnVal := strings.TrimSpace(*cdn)
@@ -1740,6 +2244,7 @@ func cmdFetch(args []string) error {
 	res, err := client.FetchFromCDN(ctx, client.FetchOptions{
 		Source:        src,
 		OutputPath:    targetOut,
+		PoolDir:       *poolDir,
 		CDNEndpoint:   cdnVal,
 		BlockServer:   *blockServer,
 		PublicMeta:    *publicMeta,
@@ -1756,25 +2261,28 @@ func cmdFetch(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("已保存: %s (%.2f MB, %d 块, %s, 耗时 %s)\n",
-		res.OutputPath, float64(res.Bytes)/(1024*1024), res.Blocks, res.Method, res.Duration.Round(time.Millisecond))
+	fmt.Printf("已保存: %s (%s, %d 块, %s, 耗时 %s)\n",
+		res.OutputPath, formatHumanBytes(res.Bytes), res.Blocks, res.Method, res.Duration.Round(time.Millisecond))
 	return nil
 }
 
 func cmdLS(args []string) error {
-	fs := flag.NewFlagSet("ls", flag.ExitOnError)
+	fs := flag.NewFlagSet("ls", flag.ContinueOnError)
 	profilePath := fs.String("profile", "", "配置文件路径")
 	vault := fs.String("vault", "", "仓库名（默认配置仓库）")
+	rawBytes := fs.Bool("bytes", false, "以原始字节数显示文件大小")
 	asJSON := fs.Bool("json", false, "以 JSON 格式输出")
-	_ = parseInterspersedFlags(fs, args)
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
 
 	remotePath := "/"
 	if fs.NArg() >= 1 {
 		remotePath = fs.Arg(0)
 	}
-	prof, err := client.LoadProfile(*profilePath)
+	prof, err := loadProfileOrHint(*profilePath)
 	if err != nil {
-		return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", err)
+		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -1791,13 +2299,113 @@ func cmdLS(args []string) error {
 	fmt.Printf("[%s] %s (%d 项)\n", usedVault, remotePath, len(entries))
 	for _, e := range entries {
 		kind := "FILE"
-		sizeStr := fmt.Sprintf("%10d B", e.SizeBytes)
+		sizeStr := fmt.Sprintf("%10s", formatHumanBytes(e.SizeBytes))
+		if *rawBytes {
+			sizeStr = fmt.Sprintf("%10d B", e.SizeBytes)
+		}
 		if e.IsDir {
 			kind = "DIR "
 			sizeStr = "         -"
 		}
 		fmt.Printf("  %s  %s  %s  %s\n", kind, sizeStr, e.UpdatedAt.Local().Format("2006-01-02 15:04"), e.Path)
 	}
+	return nil
+}
+
+func cmdMkdir(args []string) error {
+	fs := flag.NewFlagSet("mkdir", flag.ContinueOnError)
+	profilePath := fs.String("profile", "", "配置文件路径")
+	vault := fs.String("vault", "", "仓库名（默认配置仓库）")
+	asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("用法: aran-cli mkdir <remote-dir> [--vault ...] [--json]")
+	}
+	prof, err := loadProfileOrHint(*profilePath)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	usedVault, createdPath, err := client.MakeVaultDir(ctx, prof, *vault, fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string]any{"vault": usedVault, "path": createdPath, "created": true})
+	}
+	fmt.Printf("已创建目录: [%s] %s\n", usedVault, createdPath)
+	return nil
+}
+
+func cmdMV(args []string) error {
+	fs := flag.NewFlagSet("mv", flag.ContinueOnError)
+	profilePath := fs.String("profile", "", "配置文件路径")
+	vault := fs.String("vault", "", "仓库名（默认配置仓库）")
+	overwrite := fs.Bool("overwrite", false, "若目标已存在则覆盖")
+	force := fs.Bool("f", false, "若目标已存在则覆盖（同 --overwrite）")
+	asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 2 {
+		return errors.New("用法: aran-cli mv <src-path> <dst-path> [--vault ...] [--overwrite|-f] [--json]")
+	}
+	prof, err := loadProfileOrHint(*profilePath)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	usedVault, srcPath, dstPath, err := client.MoveVaultNode(ctx, prof, *vault, fs.Arg(0), fs.Arg(1), *overwrite || *force)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string]any{"vault": usedVault, "src": srcPath, "dst": dstPath, "moved": true})
+	}
+	fmt.Printf("已移动: [%s] %s -> %s\n", usedVault, srcPath, dstPath)
+	return nil
+}
+
+func cmdRM(args []string) error {
+	fs := flag.NewFlagSet("rm", flag.ContinueOnError)
+	profilePath := fs.String("profile", "", "配置文件路径")
+	vault := fs.String("vault", "", "仓库名（默认配置仓库）")
+	recursive := fs.Bool("recursive", false, "递归删除非空目录")
+	recShort := fs.Bool("r", false, "递归删除非空目录（同 --recursive）")
+	asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+	if err := parseInterspersedFlags(fs, args); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("用法: aran-cli rm <remote-path> [--vault ...] [-r|--recursive] [--json]")
+	}
+	prof, err := loadProfileOrHint(*profilePath)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	usedVault, deletedPath, err := client.DeleteVaultNode(ctx, prof, *vault, fs.Arg(0), *recursive || *recShort)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(map[string]any{"vault": usedVault, "path": deletedPath, "deleted": true})
+	}
+	fmt.Printf("已删除: [%s] %s\n", usedVault, deletedPath)
 	return nil
 }
 
@@ -1819,7 +2427,7 @@ func cmdUpload(args []string) error {
 	recursive := fs.Bool("recursive", true, "配合 --pack 使用，是否递归扫描子目录")
 	concurrency := fs.Int("concurrency", client.DefaultDownloadConcurrency, "并发加密上传块数 (1-16，默认 4)")
 	concShort := fs.Int("j", 0, "并发加密上传块数（同 --concurrency）")
-	asJSON := fs.Bool("json", false, "以 JSON 格式输出结果（配合 --pack 使用）")
+	asJSON := fs.Bool("json", false, "以 JSON 格式输出结果")
 	quiet := fs.Bool("quiet", false, "静默输出进度")
 	if err := parseInterspersedFlags(fs, args); err != nil {
 		return err
@@ -1863,9 +2471,9 @@ func cmdUpload(args []string) error {
 		return err
 	}
 
-	prof, err := client.LoadProfile(*profilePath)
+	prof, err := loadProfileOrHint(*profilePath)
 	if err != nil {
-		return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", err)
+		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -1874,11 +2482,11 @@ func cmdUpload(args []string) error {
 	if *concShort > 0 {
 		upWorkers = *concShort
 	}
+	var prog io.Writer
+	if !*quiet && !*asJSON {
+		prog = os.Stderr
+	}
 	if *pack {
-		var prog io.Writer
-		if !*quiet && !*asJSON {
-			prog = os.Stderr
-		}
 		res, err := client.UploadPackedDir(ctx, prof, client.PackVaultOptions{
 			Vault:        *vault,
 			LocalDir:     localFile,
@@ -1918,12 +2526,18 @@ func cmdUpload(args []string) error {
 		KEM:          *kemAlg,
 		Concurrency:  upWorkers,
 		Raw:          *raw,
+		Progress:     prog,
 	})
 	if err != nil {
 		return err
 	}
-	fmt.Printf("上传完成: [%s] %s (%.2f MB, %d 块, %s, 耗时 %s)\n",
-		res.Vault, res.RemotePath, float64(res.SizeBytes)/(1024*1024), res.Blocks, res.Method, res.Duration.Round(time.Millisecond))
+	if *asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+	fmt.Printf("上传完成: [%s] %s (%s, %d 块, %s, 耗时 %s)\n",
+		res.Vault, res.RemotePath, formatHumanBytes(res.SizeBytes), res.Blocks, res.Method, res.Duration.Round(time.Millisecond))
 	return nil
 }
 
@@ -1932,6 +2546,7 @@ func cmdDownload(args []string) error {
 	profilePath := fs.String("profile", "", "配置文件路径")
 	vault := fs.String("vault", "", "仓库名（默认配置仓库）")
 	outPath := fs.String("o", "", "本地输出路径（也可作为第 2 个位置参数传入）")
+	outLong := fs.String("output", "", "本地输出路径（同 -o）")
 	key := fs.String("key", "", "可选解密密钥（也可设 ARAN_KEY）")
 	password := fs.String("password", "", "可选 key_wrap 解密口令（也可设 ARAN_PASSWORD）")
 	passwordFile := fs.String("password-file", "", "从文件读取 key_wrap 解密口令")
@@ -1950,7 +2565,10 @@ func cmdDownload(args []string) error {
 		return errors.New("用法: aran-cli download <remote-path> [local-file] [--vault ...]")
 	}
 	remotePath := fs.Arg(0)
-	targetOut := *outPath
+	targetOut := strings.TrimSpace(*outPath)
+	if targetOut == "" {
+		targetOut = strings.TrimSpace(*outLong)
+	}
 	if targetOut == "" && fs.NArg() >= 2 {
 		targetOut = fs.Arg(1)
 	}
@@ -1972,9 +2590,9 @@ func cmdDownload(args []string) error {
 		prog = nil
 	}
 
-	prof, err := client.LoadProfile(*profilePath)
+	prof, err := loadProfileOrHint(*profilePath)
 	if err != nil {
-		return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", err)
+		return err
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -1998,8 +2616,8 @@ func cmdDownload(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("下载完成: %s (%.2f MB, %d 块, %s, 耗时 %s)\n",
-		res.OutputPath, float64(res.Bytes)/(1024*1024), res.Blocks, res.Method, res.Duration.Round(time.Millisecond))
+	fmt.Printf("下载完成: %s (%s, %d 块, %s, 耗时 %s)\n",
+		res.OutputPath, formatHumanBytes(res.Bytes), res.Blocks, res.Method, res.Duration.Round(time.Millisecond))
 	return nil
 }
 
@@ -2207,8 +2825,8 @@ func cmdEncrypt(args []string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Printf("离线加密完成: %s\n  块池目录: %s\n  大小: %d bytes | %d 块 (%d 唯一) | 算法: %s | 耗时 %s\n",
-		res.OutputPath, res.PoolDir, res.SizeBytes, res.Blocks, res.UniqueBlocks, res.Method, res.Duration.Round(time.Millisecond))
+	fmt.Printf("离线加密完成: %s\n  块池目录: %s\n  大小: %s (%d bytes) | %d 块 (%d 唯一) | 算法: %s | 耗时 %s\n",
+		res.OutputPath, res.PoolDir, formatHumanBytes(res.SizeBytes), res.SizeBytes, res.Blocks, res.UniqueBlocks, res.Method, res.Duration.Round(time.Millisecond))
 	return nil
 }
 
@@ -2235,7 +2853,7 @@ func cmdInspect(args []string) error {
 	}
 	fmt.Printf("清单来源: %s\n", info.Source)
 	fmt.Printf("加密算法: %s | 密钥模式: %s\n", info.Method, info.KeyMode)
-	fmt.Printf("明文大小: %d bytes | 分块大小: %d bytes\n", info.Size, info.BlockSize)
+	fmt.Printf("明文大小: %s (%d bytes) | 分块大小: %s\n", formatHumanBytes(info.Size), info.Size, formatHumanBytes(int64(info.BlockSize)))
 	fmt.Printf("块总数:   %d (唯一块: %d, 去重率: %.1f%%)\n", info.BlockCount, info.UniqueBlocks, info.DedupRatio*100)
 	if info.Packed {
 		fmt.Printf("拼块切片: %d 段子块切片 | 尾部偏移: %d bytes (末尾分片 %d bytes)\n",
@@ -2276,6 +2894,7 @@ func cmdWarm(args []string) error {
 	recursive := fs.Bool("recursive", true, "目录是否递归包含子目录")
 	mode := fs.String("mode", client.WarmModeLocal, "预热模式 (local=本地缓存 | cdn=仅边缘HEAD | both=两者)")
 	concurrency := fs.Int("concurrency", 4, "并发预热块工作协程数 (1-16，默认 4)")
+	concShort := fs.Int("j", 0, "并发预热块工作协程数（同 --concurrency）")
 	cdn := fs.String("cdn", "", "可选 CDN 基址（离线/URL 模式自动推导 /meta 或默认 "+client.DefaultCDNEndpoint+"）")
 	blockServer := fs.String("blockserver", "", "可选 BlockServer 地址")
 	publicMeta := fs.Bool("public-meta", false, "BlockServer 使用公开 /meta/<hash> 路径")
@@ -2350,6 +2969,11 @@ func cmdWarm(args []string) error {
 		}
 	}
 
+	warmWorkers := *concurrency
+	if *concShort > 0 {
+		warmWorkers = *concShort
+	}
+
 	var res *client.WarmResult
 	if useStandalone {
 		res, err = client.WarmSource(ctx, client.WarmSourceOptions{
@@ -2363,20 +2987,20 @@ func cmdWarm(args []string) error {
 			CacheDir:    *cacheDir,
 			CacheDisk:   *cacheDisk,
 			CacheMem:    *cacheMem,
-			Concurrency: *concurrency,
+			Concurrency: warmWorkers,
 			Progress:    prog,
 		})
 	} else {
-		prof, pErr := client.LoadProfile(*profilePath)
+		prof, pErr := loadProfileOrHint(*profilePath)
 		if pErr != nil {
-			return fmt.Errorf("未登录，请先执行 aran-cli login（若需离线预热外部 URL/目录请传 --cdn 或本地相对路径）: %w", pErr)
+			return fmt.Errorf("%w（若需离线预热外部 URL/目录请传 --cdn 或本地相对路径）", pErr)
 		}
 		res, err = client.WarmVault(ctx, prof, client.WarmVaultOptions{
 			Vault:       *vault,
 			Path:        target,
 			Recursive:   *recursive,
 			Mode:        normMode,
-			Concurrency: *concurrency,
+			Concurrency: warmWorkers,
 			Progress:    prog,
 		})
 	}
@@ -2478,12 +3102,14 @@ func cmdPack(args []string) error {
 	profilePath := fs.String("profile", "", "配置文件路径")
 	vault := fs.String("vault", "", "仓库名（指定时或目标为远端路径则打包上传至 Vault）")
 	outDir := fs.String("o", "", "输出目录（离线目录或 Vault 远端目录）")
+	outLong := fs.String("output", "", "输出目录（同 -o）")
 	poolDir := fs.String("pool", "", "本地块池目录（仅离线模式，默认 <out-dir>/meta）")
 	recursive := fs.Bool("recursive", true, "是否递归扫描子目录")
 	method := fs.String("method", "", "加密算法 (AES-GCM-DET|AES-GCM|AES|SM4|NONE，离线默认 AES-GCM-DET)")
 	blockSizeStr := fs.String("block-size", "", "分块大小（如 4MB / 1MB）")
 	strategy := fs.String("strategy", "hybrid", "零碎文件合并策略 (hybrid|ffd|stream)")
 	concurrency := fs.Int("concurrency", 0, "并发加密块数（默认 CPU 核数）")
+	concShort := fs.Int("j", 0, "并发加密块数（同 --concurrency）")
 	key := fs.String("key", "", "可选加密密钥（也可设 ARAN_KEY）")
 	embedKey := fs.Bool("embed-key", false, "将加密密钥直接写入 .Aran 清单（仅离线模式）")
 	password := fs.String("password", "", "可选 key_wrap 保护口令（也可设 ARAN_PASSWORD）")
@@ -2502,8 +3128,15 @@ func cmdPack(args []string) error {
 
 	inputPath := fs.Arg(0)
 	dst := strings.TrimSpace(*outDir)
+	if dst == "" {
+		dst = strings.TrimSpace(*outLong)
+	}
 	if dst == "" && fs.NArg() >= 2 {
 		dst = strings.TrimSpace(fs.Arg(1))
+	}
+	packWorkers := *concurrency
+	if *concShort > 0 {
+		packWorkers = *concShort
 	}
 
 	if _, err := aran.NormalizePackStrategy(*strategy); err != nil {
@@ -2559,9 +3192,9 @@ func cmdPack(args []string) error {
 		prof := cachedProf
 		if prof == nil {
 			var pErr error
-			prof, pErr = client.LoadProfile(*profilePath)
+			prof, pErr = loadProfileOrHint(*profilePath)
 			if pErr != nil {
-				return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", pErr)
+				return pErr
 			}
 		}
 		res, err = client.UploadPackedDir(ctx, prof, client.PackVaultOptions{
@@ -2572,7 +3205,7 @@ func cmdPack(args []string) error {
 			Method:       *method,
 			BlockSize:    blockSize,
 			Strategy:     *strategy,
-			Concurrency:  *concurrency,
+			Concurrency:  packWorkers,
 			Key:          resolvedKey,
 			Password:     resolvedPass,
 			KEMPublicKey: resolvedKEMPub,
@@ -2588,7 +3221,7 @@ func cmdPack(args []string) error {
 			Method:       *method,
 			BlockSize:    blockSize,
 			Strategy:     *strategy,
-			Concurrency:  *concurrency,
+			Concurrency:  packWorkers,
 			Key:          resolvedKey,
 			EmbedKey:     *embedKey,
 			Password:     resolvedPass,
@@ -2621,6 +3254,7 @@ func cmdCompact(args []string) error {
 	dryRun := fs.Bool("dry-run", false, "仅计算整理方案并估算可节省块数，不修改文件或清单")
 	prune := fs.Bool("prune-unreferenced", false, "仅离线模式：无跳过/失败文件时删除被替换的未引用本地旧块")
 	concurrency := fs.Int("concurrency", 0, "并发数（默认 CPU 核数）")
+	concShort := fs.Int("j", 0, "并发数（同 --concurrency）")
 	key := fs.String("key", "", "可选解密密钥（也可设 ARAN_KEY）")
 	password := fs.String("password", "", "可选 key_wrap 解密口令（也可设 ARAN_PASSWORD）")
 	passwordFile := fs.String("password-file", "", "从文件读取 key_wrap 解密口令")
@@ -2680,6 +3314,10 @@ func cmdCompact(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	compactWorkers := *concurrency
+	if *concShort > 0 {
+		compactWorkers = *concShort
+	}
 	opts := client.CompactOptions{
 		Target:            target,
 		PoolDir:           *poolDir,
@@ -2689,7 +3327,7 @@ func cmdCompact(args []string) error {
 		Threshold:         *threshold,
 		DryRun:            *dryRun,
 		PruneUnreferenced: *prune,
-		Concurrency:       *concurrency,
+		Concurrency:       compactWorkers,
 		Key:               resolvedKey,
 		Password:          resolvedPass,
 		KEMPrivateKey:     resolvedKEMPriv,
@@ -2704,9 +3342,9 @@ func cmdCompact(args []string) error {
 		prof := cachedProf
 		if prof == nil {
 			var pErr error
-			prof, pErr = client.LoadProfile(*profilePath)
+			prof, pErr = loadProfileOrHint(*profilePath)
 			if pErr != nil {
-				return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", pErr)
+				return pErr
 			}
 		}
 		res, err = client.CompactVault(ctx, prof, opts)
@@ -2734,6 +3372,7 @@ func cmdUnpack(args []string) error {
 	profilePath := fs.String("profile", "", "配置文件路径")
 	vault := fs.String("vault", "", "仓库名（指定时或来源为远端路径则解包 Vault 文件）")
 	outPath := fs.String("o", "", "输出 .Aran 文件路径（离线）或 Vault 目标路径（远端）")
+	outLong := fs.String("output", "", "输出 .Aran 文件路径或 Vault 目标路径（同 -o）")
 	poolDir := fs.String("pool", "", "源本地块池目录（仅离线模式，默认 <manifest-dir>/meta）")
 	outPoolDir := fs.String("out-pool", "", "可选独立目标块池目录（仅离线模式，默认复用 --pool）")
 	key := fs.String("key", "", "源清单解密密钥（也可设 ARAN_KEY）")
@@ -2759,6 +3398,9 @@ func cmdUnpack(args []string) error {
 	}
 	src := strings.TrimSpace(fs.Arg(0))
 	dst := strings.TrimSpace(*outPath)
+	if dst == "" {
+		dst = strings.TrimSpace(*outLong)
+	}
 	if dst == "" && fs.NArg() >= 2 {
 		dst = strings.TrimSpace(fs.Arg(1))
 	}
@@ -2796,9 +3438,9 @@ func cmdUnpack(args []string) error {
 	var prof *client.Profile
 	if strings.TrimSpace(*vault) != "" {
 		var pErr error
-		prof, pErr = client.LoadProfile(*profilePath)
+		prof, pErr = loadProfileOrHint(*profilePath)
 		if pErr != nil {
-			return fmt.Errorf("未登录，请先执行 aran-cli login (%w)", pErr)
+			return pErr
 		}
 	} else if strings.TrimSpace(*poolDir) == "" && strings.TrimSpace(*outPoolDir) == "" && !*newEmbedKey {
 		if _, stErr := os.Stat(src); errors.Is(stErr, os.ErrNotExist) && strings.HasPrefix(src, "/") {
@@ -2842,4 +3484,232 @@ func cmdUnpack(args []string) error {
 	fmt.Printf("解包完成: %s -> %s (%s, 块大小 %d bytes, %d 独立块, 耗时 %s)\n",
 		res.Source, targetDesc, res.Method, res.BlockSize, res.Blocks, res.Duration.Round(time.Millisecond))
 	return nil
+}
+
+func cmdDebug(args []string) error {
+	const usage = `用法: aran-cli debug <status | set | test> [选项]
+
+子命令:
+  status   查看当前 Debug 日志与 Sentry 上报状态（默认全部关闭）
+  set      修改并保存本机 Debug / Sentry 配置（运行 'aran-cli debug set --help' 查看所有选项）
+  test     触发一次诊断测试（仅在对应开关开启时写入 Debug 日志与上报 Sentry）`
+	if len(args) < 1 {
+		fmt.Fprintln(os.Stderr, usage)
+		return errors.New("缺少 debug 子命令（支持 status | set | test）")
+	}
+	if isHelpArg(args[0]) {
+		fmt.Println(usage)
+		return nil
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	switch sub {
+	case "status":
+		fs := flag.NewFlagSet("debug status", flag.ContinueOnError)
+		profilePath := fs.String("profile", "", "配置文件路径")
+		asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+		if err := parseInterspersedFlags(fs, rest); err != nil {
+			return err
+		}
+		cfg, cfgPath, err := client.LoadDebugConfig(*profilePath)
+		if err != nil {
+			return err
+		}
+		eff := client.ApplyDebugEnvOverrides(cfg)
+		if cliDebugOverride != nil {
+			eff.Enabled = *cliDebugOverride
+		}
+		st := client.DiagnosticsStatus{
+			ConfigPath:        cfgPath,
+			DebugEnabled:      eff.Enabled,
+			LogFile:           eff.LogFile,
+			SentryEnabled:     eff.SentryEnabled,
+			SentryActive:      eff.SentryEnabled && strings.TrimSpace(eff.SentryDSN) != "",
+			HasSentryDSN:      strings.TrimSpace(eff.SentryDSN) != "",
+			SentryDSNMasked:   client.MaskSentryDSN(eff.SentryDSN),
+			SentryEnvironment: eff.SentryEnvironment,
+			SentrySampleRate:  eff.SentrySampleRate,
+			Release:           "aran-cli@" + version,
+		}
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(st)
+		}
+		fmt.Printf("调试与 Sentry 状态:\n")
+		fmt.Printf("  配置文件:     %s\n", st.ConfigPath)
+		fmt.Printf("  Debug 日志:   %v\n", st.DebugEnabled)
+		if st.LogFile != "" {
+			fmt.Printf("  日志文件:     %s\n", st.LogFile)
+		}
+		fmt.Printf("  Sentry 开关:  %v (生效中=%v)\n", st.SentryEnabled, st.SentryActive)
+		if st.HasSentryDSN {
+			fmt.Printf("  Sentry DSN:   %s\n", st.SentryDSNMasked)
+		} else {
+			fmt.Printf("  Sentry DSN:   未配置\n")
+		}
+		fmt.Printf("  环境 / 采样:  %s / %.2f (Release: %s)\n", st.SentryEnvironment, st.SentrySampleRate, st.Release)
+		return nil
+
+	case "set":
+		fs := flag.NewFlagSet("debug set", flag.ContinueOnError)
+		profilePath := fs.String("profile", "", "配置文件路径")
+		enabledStr := fs.String("enabled", "", "是否开启 Debug 日志 (true|false)")
+		logFile := fs.String("log-file", "", "可选 Debug 日志文件路径（传 '-' 清空，仅在 enabled=true 时写入）")
+		sentryStr := fs.String("sentry", "", "是否开启 Sentry 错误捕获上报 (true|false，默认关闭)")
+		sentryDSN := fs.String("sentry-dsn", "", "可选自定义 Sentry DSN（默认已预置 sentry.ivjn.us；传 '-' 清空，传 'default' 恢复默认）")
+		sentryDSNFile := fs.String("sentry-dsn-file", "", "从文件读取 Sentry DSN")
+		sentryEnv := fs.String("sentry-env", "", "Sentry 环境名（默认 production）")
+		sampleRate := fs.Float64("sentry-sample-rate", -1, "Sentry 采样率 (0.01-1.0，默认 1.0)")
+		asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+		if err := parseInterspersedFlags(fs, rest); err != nil {
+			return err
+		}
+
+		cfg, _, err := client.LoadDebugConfig(*profilePath)
+		if err != nil {
+			return err
+		}
+		changed := false
+		if *enabledStr != "" {
+			v, err := parseBoolFlag("enabled", *enabledStr)
+			if err != nil {
+				return err
+			}
+			cfg.Enabled = v
+			changed = true
+		}
+		if *logFile != "" {
+			if *logFile == "-" {
+				cfg.LogFile = ""
+			} else {
+				cfg.LogFile = strings.TrimSpace(*logFile)
+			}
+			changed = true
+		}
+		if *sentryStr != "" {
+			v, err := parseBoolFlag("sentry", *sentryStr)
+			if err != nil {
+				return err
+			}
+			cfg.SentryEnabled = v
+			changed = true
+		}
+		if *sentryDSN == "-" {
+			cfg.SentryDSN = ""
+			changed = true
+		} else if strings.EqualFold(strings.TrimSpace(*sentryDSN), "default") {
+			cfg.SentryDSN = client.DefaultSentryDSN
+			changed = true
+		} else if strings.TrimSpace(*sentryDSN) != "" || strings.TrimSpace(*sentryDSNFile) != "" {
+			resolvedDSN, err := resolveSecretInput(*sentryDSN, *sentryDSNFile, "", true)
+			if err != nil {
+				return err
+			}
+			cfg.SentryDSN = resolvedDSN
+			changed = true
+		}
+		if strings.TrimSpace(*sentryEnv) != "" {
+			cfg.SentryEnvironment = strings.TrimSpace(*sentryEnv)
+			changed = true
+		}
+		if *sampleRate >= 0 {
+			if *sampleRate <= 0 || *sampleRate > 1 {
+				return fmt.Errorf("--sentry-sample-rate 必须在 (0, 1] 范围内，当前为 %.4f", *sampleRate)
+			}
+			cfg.SentrySampleRate = *sampleRate
+			changed = true
+		}
+		if !changed {
+			return errors.New("未指定任何修改项，请传入 --enabled / --log-file / --sentry / --sentry-dsn 等参数")
+		}
+		cfg.Normalize()
+
+		cfgPath, err := client.SaveDebugConfig(*profilePath, cfg)
+		if err != nil {
+			return fmt.Errorf("保存调试配置失败: %w", err)
+		}
+		if err := client.InitDiagnostics(cfg, "aran-cli@"+version, cfgPath); err != nil {
+			return fmt.Errorf("配置已保存，但初始化失败: %w", err)
+		}
+		st := client.CurrentDiagnosticsStatus()
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(st)
+		}
+		fmt.Printf("已保存调试与 Sentry 配置 (%s):\n", st.ConfigPath)
+		fmt.Printf("  Debug 日志:  %v", st.DebugEnabled)
+		if st.LogFile != "" {
+			fmt.Printf(" (文件: %s)", st.LogFile)
+		}
+		fmt.Println()
+		fmt.Printf("  Sentry 上报: %v (生效中=%v", st.SentryEnabled, st.SentryActive)
+		if st.HasSentryDSN {
+			fmt.Printf(", DSN=%s", st.SentryDSNMasked)
+		}
+		fmt.Printf(", 环境=%s, 采样=%.2f)\n", st.SentryEnvironment, st.SentrySampleRate)
+		if st.SentryEnabled && !st.HasSentryDSN {
+			fmt.Println("提示: 已开启 Sentry 开关，但尚未配置 --sentry-dsn，配置后才会实际捕获并上报。")
+		}
+		return nil
+
+	case "test":
+		fs := flag.NewFlagSet("debug test", flag.ContinueOnError)
+		profilePath := fs.String("profile", "", "配置文件路径")
+		message := fs.String("message", "aran-cli diagnostics test event", "测试事件消息内容")
+		asJSON := fs.Bool("json", false, "以 JSON 格式输出")
+		if err := parseInterspersedFlags(fs, rest); err != nil {
+			return err
+		}
+		cfg, cfgPath, err := client.LoadDebugConfig(*profilePath)
+		if err != nil {
+			return err
+		}
+		eff := client.ApplyDebugEnvOverrides(cfg)
+		if cliDebugOverride != nil {
+			eff.Enabled = *cliDebugOverride
+		}
+		if err := client.InitDiagnostics(eff, "aran-cli@"+version, cfgPath); err != nil {
+			return err
+		}
+
+		debugLogged := client.IsDebugEnabled()
+		if debugLogged {
+			client.Debugf("diagnostics", "test event: %s", *message)
+		}
+		eventID := ""
+		flushed := true
+		if client.IsSentryActive() {
+			eventID = client.CaptureMessage("info", "diagnostics", *message, map[string]string{"source": "cli_test"})
+			flushed = client.FlushDiagnostics(2 * time.Second)
+		}
+		res := map[string]any{
+			"debug_logged": debugLogged,
+			"sentry_sent":  eventID != "",
+			"event_id":     eventID,
+			"flushed":      flushed,
+			"status":       client.CurrentDiagnosticsStatus(),
+		}
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(res)
+		}
+		if debugLogged {
+			fmt.Println("Debug 日志: 已输出测试日志")
+		} else {
+			fmt.Println("Debug 日志: 未开启（已跳过，可运行 'aran-cli debug set --enabled true' 开启）")
+		}
+		if eventID != "" {
+			fmt.Printf("Sentry 上报: 已捕获并发送 (event_id=%s, flushed=%v)\n", eventID, flushed)
+		} else {
+			fmt.Println("Sentry 上报: 未开启或未配置 DSN（已跳过，可运行 'aran-cli debug set --sentry true --sentry-dsn <DSN>' 开启）")
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("未知 debug 子命令: %s（支持 status | set | test）", sub)
+	}
 }

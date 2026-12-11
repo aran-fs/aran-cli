@@ -80,11 +80,14 @@ func (c *APIClient) doJSON(ctx context.Context, method, path string, reqBody any
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
+	start := time.Now()
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
+		Debugf("api", "%s %s failed (%s): %v", method, path, time.Since(start).Round(time.Millisecond), err)
 		return err
 	}
 	defer resp.Body.Close()
+	Debugf("api", "%s %s -> HTTP %d (%s)", method, path, resp.StatusCode, time.Since(start).Round(time.Millisecond))
 
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -181,11 +184,14 @@ func (c *APIClient) GetManifest(ctx context.Context, vault, filePath string) ([]
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
+	start := time.Now()
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
+		Debugf("api", "GET manifest %s (%s) failed: %v", filePath, vault, err)
 		return nil, err
 	}
 	defer resp.Body.Close()
+	Debugf("api", "GET manifest %s (%s) -> HTTP %d (%s)", filePath, vault, resp.StatusCode, time.Since(start).Round(time.Millisecond))
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err
@@ -206,11 +212,14 @@ func (c *APIClient) PutManifest(ctx context.Context, vault, filePath string, man
 	if c.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Token)
 	}
+	start := time.Now()
 	resp, err := c.HTTPClient.Do(req)
 	if err != nil {
+		Debugf("api", "PUT manifest %s (%s) failed: %v", filePath, vault, err)
 		return nil, err
 	}
 	defer resp.Body.Close()
+	Debugf("api", "PUT manifest %s (%s) -> HTTP %d (%s)", filePath, vault, resp.StatusCode, time.Since(start).Round(time.Millisecond))
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return nil, err

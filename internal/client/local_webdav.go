@@ -137,14 +137,18 @@ func NewLocalServer(opts LocalServerOptions) (*LocalServer, error) {
 
 	cacheBaseDir := strings.TrimSpace(opts.CacheDir)
 	if cacheBaseDir == "" {
-		cacheBaseDir = cc.CacheDir
+		cacheBaseDir = strings.TrimSpace(cc.CacheDir)
 	}
+	disableDiskCache := cacheBaseDir == "-"
 	if cacheBaseDir == "" {
 		cacheBaseDir = DefaultCacheDir()
 	}
 	// Partition the disk block cache by (server, tenant) so switching accounts never exposes
 	// a previous tenant's cached blocks to the new tenant's P2P swarm.
-	cacheDir := ScopedCacheDirForProfile(cacheBaseDir, opts.Profile)
+	cacheDir := ""
+	if !disableDiskCache {
+		cacheDir = ScopedCacheDirForProfile(cacheBaseDir, opts.Profile)
+	}
 
 	memStr := opts.CacheMem
 	if memStr == "" {
@@ -163,6 +167,10 @@ func NewLocalServer(opts LocalServerOptions) (*LocalServer, error) {
 	diskMax, diskMaxPct, err := protocol.ParseDiskCacheLimit(diskStr)
 	if err != nil || (diskMax < 0 && diskMaxPct <= 0) {
 		diskMax = 4 << 30
+		diskMaxPct = 0
+	}
+	if disableDiskCache {
+		diskMax = 0
 		diskMaxPct = 0
 	}
 
@@ -220,9 +228,11 @@ func (s *LocalServer) Cache() *arancache.TieredCache { return s.cache }
 // ScopedCacheDirForProfile derives a tenant-isolated cache subdirectory under baseDir
 // keyed by (server URL, tenant ID, tenant slug) to enforce cross-account seeding boundaries.
 func ScopedCacheDirForProfile(baseDir string, prof *Profile) string {
-	if baseDir == "" {
+	trimmed := strings.TrimSpace(baseDir)
+	if trimmed == "" || trimmed == "-" {
 		return ""
 	}
+	baseDir = trimmed
 	if prof == nil {
 		return baseDir
 	}

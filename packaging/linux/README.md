@@ -13,18 +13,18 @@ This directory contains standard packaging definitions and build scripts for **D
 ### Debian / Ubuntu (`apt`)
 
 ```bash
-# Replace 0.6.3 and amd64 (or arm64) as needed
-curl -fsSLO https://github.com/aran-fs/aran-cli/releases/download/v0.6.3/aran-cli_0.6.3_amd64.deb
-sudo apt install ./aran-cli_0.6.3_amd64.deb
+# Replace 0.7.1 and amd64 (or arm64) as needed
+curl -fsSLO https://github.com/aran-fs/aran-cli/releases/download/v0.7.1/aran-cli_0.7.1_amd64.deb
+sudo apt install ./aran-cli_0.7.1_amd64.deb
 aran-cli --version
 ```
 
 ### Fedora / RHEL / Rocky / Alma (`dnf` / `yum`)
 
 ```bash
-# Replace 0.6.3 and x86_64 (or aarch64) as needed
-curl -fsSLO https://github.com/aran-fs/aran-cli/releases/download/v0.6.3/aran-cli-0.6.3-1.x86_64.rpm
-sudo dnf install ./aran-cli-0.6.3-1.x86_64.rpm
+# Replace 0.7.1 and x86_64 (or aarch64) as needed
+curl -fsSLO https://github.com/aran-fs/aran-cli/releases/download/v0.7.1/aran-cli-0.7.1-1.x86_64.rpm
+sudo dnf install ./aran-cli-0.7.1-1.x86_64.rpm
 aran-cli --version
 ```
 
@@ -34,13 +34,13 @@ aran-cli --version
 
 ```bash
 # Generate vendored source archives + .dsc (Debian) + .src.rpm (RPM) from a tag:
-python3 packaging/linux/scripts/build_source_bundle.py --ref v0.6.3 --version 0.6.3
+python3 packaging/linux/scripts/build_source_bundle.py --ref v0.7.1 --version 0.7.1
 ```
 
 Outputs in `packaging/linux/dist-src/`:
 
-- `aran-cli_0.6.3.orig.tar.gz`, `aran-cli_0.6.3-1.dsc`, `aran-cli_0.6.3-1.debian.tar.xz` (when `dpkg-source` is installed)
-- `aran-cli-0.6.3.tar.gz`, `aran-cli.spec`, `aran-cli-0.6.3-1.src.rpm` (when `rpmbuild` is installed)
+- `aran-cli_0.7.1.orig.tar.gz`, `aran-cli_0.7.1-1.dsc`, `aran-cli_0.7.1-1.debian.tar.xz` (when `dpkg-source` is installed)
+- `aran-cli-0.7.1.tar.gz`, `aran-cli.spec`, `aran-cli-0.7.1-1.src.rpm` (when `rpmbuild` is installed)
 
 ### Submitting to Fedora COPR (`ivjnus/aran-cli`)
 
@@ -57,7 +57,7 @@ Maintainer build submission:
 
 ```bash
 # Submit the generated SRPM (or paste the GitHub Release .src.rpm URL in Copr Web UI):
-copr-cli build ivjnus/aran-cli https://github.com/aran-fs/aran-cli/releases/download/v0.6.3/aran-cli-0.6.3-1.src.rpm
+copr-cli build ivjnus/aran-cli https://github.com/aran-fs/aran-cli/releases/download/v0.7.1/aran-cli-0.7.1-1.src.rpm
 ```
 
 ### Submitting to Ubuntu PPA (Launchpad — `ppa:aran-fs/aran-cli`)
@@ -75,18 +75,18 @@ Maintainer upload workflow:
 
 ```bash
 # 1. Generate vendored source archive & Debian packaging targeting Ubuntu series (noble / jammy / resolute):
-python3 packaging/linux/scripts/build_source_bundle.py --ref v0.6.3 --version 0.6.3 --distro noble
+python3 packaging/linux/scripts/build_source_bundle.py --ref v0.7.1 --version 0.7.1 --distro noble
 # 2. Unpack, sign with the Launchpad-registered OpenPGP key & upload:
-dpkg-source -x packaging/linux/dist-src/aran-cli_0.6.3-1.dsc /tmp/aran-cli-ppa
+dpkg-source -x packaging/linux/dist-src/aran-cli_0.7.1-1.dsc /tmp/aran-cli-ppa
 (cd /tmp/aran-cli-ppa && dpkg-buildpackage -S -sa -d -nc -k7799A912C8C7A485273768D500E98AE3D338D098)
-dput ppa:aran-fs/aran-cli /tmp/aran-cli_0.6.3-1_source.changes
+dput ppa:aran-fs/aran-cli /tmp/aran-cli_0.7.1-1_source.changes
 ```
 
 ### Submitting to openSUSE Build Service (OBS — Multi-Distro Official APT + YUM)
 
 OBS can build **Debian, Ubuntu, Fedora, RHEL/EPEL, and openSUSE** repositories with GPG signing from the single vendored source bundle:
 
-- Upload `aran-cli_0.6.3.orig.tar.gz`, `aran-cli_0.6.3-1.dsc`, `aran-cli_0.6.3-1.debian.tar.xz` (for Debian/Ubuntu targets) and `aran-cli-0.6.3.tar.gz` + `aran-cli.spec` (for Fedora/RHEL/openSUSE targets) into your OBS package directory via `osc`.
+- Upload `aran-cli_0.7.1.orig.tar.gz`, `aran-cli_0.7.1-1.dsc`, `aran-cli_0.7.1-1.debian.tar.xz` (for Debian/Ubuntu targets) and `aran-cli-0.7.1.tar.gz` + `aran-cli.spec` (for Fedora/RHEL/openSUSE targets) into your OBS package directory via `osc`.
 
 ## 3. Local Binary Package Build & Smoke Test (Linux)
 

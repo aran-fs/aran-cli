@@ -169,10 +169,11 @@ func buildCDNBlockSources(explicitCDN, manifestURL string, urlInfo *AranURLInfo)
 	return out
 }
 
-// FetchOptions configures standalone .Aran decryption & download from a CDN or BlockServer (no login required).
+// FetchOptions configures standalone .Aran decryption & download from a local pool, CDN, or BlockServer (no login required).
 type FetchOptions struct {
 	Source        string // local .Aran file path, http(s):// URL, or aran:// / web+aran:// URL
 	OutputPath    string // destination local file path; auto-derived if empty
+	PoolDir       string // optional local block pool directory (offline decrypt; auto-detected at <manifest-dir>/meta when no CDN/BlockServer specified)
 	CDNEndpoint   string // CDN base URL (default: infer <origin>/meta from URL, else https://cdn.ivjn.cn/meta)
 	BlockServer   string // optional BlockServer base URL (<base>/v1/blocks/<HASH> or /meta/<HASH>)
 	PublicMeta    bool   // use BlockServer /meta/<HASH> when BlockServer is set
@@ -186,6 +187,33 @@ type FetchOptions struct {
 	CacheDir      string // optional local disk cache dir ("" = user cache dir, "-" = disable disk cache)
 	Progress      io.Writer
 	HTTPClient    *http.Client // optional HTTP client override (used in tests)
+}
+
+type localPoolBlockFetcher struct {
+	dir      string
+	fallback aran.BlockFetcher
+}
+
+func (f *localPoolBlockFetcher) FetchBlock(ctx context.Context, hash string) ([]byte, error) {
+	norm := strings.ToUpper(strings.TrimSpace(hash))
+	if !blockHex40Re.MatchString(norm) {
+		return nil, fmt.Errorf("invalid block hash %q", hash)
+	}
+	p := filepath.Join(f.dir, norm)
+	data, err := os.ReadFile(p)
+	if err == nil {
+		if aran.BlockHash(data) != norm {
+			if f.fallback != nil {
+				return f.fallback.FetchBlock(ctx, norm)
+			}
+			return nil, fmt.Errorf("local pool block %s corrupted: %w", norm, aran.ErrBlockIntegrity)
+		}
+		return data, nil
+	}
+	if f.fallback != nil {
+		return f.fallback.FetchBlock(ctx, norm)
+	}
+	return nil, fmt.Errorf("local pool %s missing block %s: %w", f.dir, norm, err)
 }
 
 // FetchResult summarizes a completed FetchFromCDN / DownloadFile transfer.
@@ -252,6 +280,7 @@ func FetchFromCDN(ctx context.Context, opts FetchOptions) (*FetchResult, error) 
 	var rawManifest []byte
 	var err error
 	var inferredName string
+	isLocalManifest := false
 
 	if strings.HasPrefix(fetchSrc, "http://") || strings.HasPrefix(fetchSrc, "https://") {
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, fetchSrc, nil)
@@ -275,6 +304,7 @@ func FetchFromCDN(ctx context.Context, opts FetchOptions) (*FetchResult, error) 
 			inferredName = path.Base(u.Path)
 		}
 	} else {
+		isLocalManifest = true
 		rawManifest, err = os.ReadFile(fetchSrc)
 		if err != nil {
 			return nil, fmt.Errorf("read local manifest %s: %w", fetchSrc, err)
@@ -328,48 +358,78 @@ func FetchFromCDN(ctx context.Context, opts FetchOptions) (*FetchResult, error) 
 		return nil, fmt.Errorf("resolve decryption key: %w", err)
 	}
 
-	var sources []BlockSourceInfo
-	if bs := strings.TrimSpace(opts.BlockServer); bs != "" {
-		sources = append(sources, BlockSourceInfo{
-			Name:          "cli-blockserver",
-			Kind:          protocol.BlockSourceBlockServer,
-			Endpoint:      strings.TrimRight(bs, "/"),
-			APIKey:        strings.TrimSpace(opts.APIKey),
-			UsePublicMeta: opts.PublicMeta,
-			Priority:      10,
-		})
-	}
-	if len(sources) == 0 || strings.TrimSpace(opts.CDNEndpoint) != "" {
-		sources = append(sources, buildCDNBlockSources(opts.CDNEndpoint, fetchSrc, urlInfo)...)
+	explicitPool := strings.TrimSpace(opts.PoolDir)
+	explicitRemote := strings.TrimSpace(opts.CDNEndpoint) != "" || strings.TrimSpace(opts.BlockServer) != ""
+	poolDir := explicitPool
+	if poolDir != "" {
+		fi, statErr := os.Stat(poolDir)
+		if statErr != nil || !fi.IsDir() {
+			return nil, fmt.Errorf("本地块池目录不存在或不是目录: %s", poolDir)
+		}
+	} else if isLocalManifest && !explicitRemote {
+		candidate := filepath.Join(filepath.Dir(fetchSrc), "meta")
+		if fi, statErr := os.Stat(candidate); statErr == nil && fi.IsDir() {
+			poolDir = candidate
+		}
 	}
 
-	cacheDir := opts.CacheDir
-	var diskMax int64 = 1 << 30 // 1 GiB default for CLI cache
-	if cacheDir == "-" {
-		cacheDir = ""
-		diskMax = 0
-	} else if cacheDir == "" {
-		cacheDir = DefaultCacheDir()
-	}
-	blkCache := arancache.NewTieredCache(64<<20, cacheDir, diskMax)
+	var blockFetcher aran.BlockFetcher
+	if explicitPool != "" && !explicitRemote {
+		blockFetcher = &localPoolBlockFetcher{dir: poolDir}
+	} else {
+		var sources []BlockSourceInfo
+		if bs := strings.TrimSpace(opts.BlockServer); bs != "" {
+			sources = append(sources, BlockSourceInfo{
+				Name:          "cli-blockserver",
+				Kind:          protocol.BlockSourceBlockServer,
+				Endpoint:      strings.TrimRight(bs, "/"),
+				APIKey:        strings.TrimSpace(opts.APIKey),
+				UsePublicMeta: opts.PublicMeta,
+				Priority:      10,
+			})
+		}
+		if len(sources) == 0 || strings.TrimSpace(opts.CDNEndpoint) != "" {
+			sources = append(sources, buildCDNBlockSources(opts.CDNEndpoint, fetchSrc, urlInfo)...)
+		}
 
-	cfg := protocol.DefaultClientConfig([16]byte{})
-	cfg.DirectBlockFetch = true
-	bundle := &ConfigBundle{
-		Config:       cfg,
-		BlockSources: sources,
+		cacheDir := opts.CacheDir
+		var diskMax int64 = 1 << 30 // 1 GiB default for CLI cache
+		if cacheDir == "-" {
+			cacheDir = ""
+			diskMax = 0
+		} else if cacheDir == "" {
+			cacheDir = DefaultCacheDir()
+		}
+		blkCache := arancache.NewTieredCache(64<<20, cacheDir, diskMax)
+
+		cfg := protocol.DefaultClientConfig([16]byte{})
+		cfg.DirectBlockFetch = true
+		bundle := &ConfigBundle{
+			Config:       cfg,
+			BlockSources: sources,
+		}
+		fetcher := NewCachingBlockFetcher(nil, blkCache, "cdn", bundle)
+		if opts.HTTPClient != nil {
+			fetcher.httpClient = opts.HTTPClient
+		}
+		defer fetcher.Close()
+
+		if poolDir != "" {
+			blockFetcher = &localPoolBlockFetcher{dir: poolDir, fallback: fetcher}
+		} else {
+			blockFetcher = fetcher
+		}
 	}
-	fetcher := NewCachingBlockFetcher(nil, blkCache, "cdn", bundle)
-	if opts.HTTPClient != nil {
-		fetcher.httpClient = opts.HTTPClient
-	}
-	defer fetcher.Close()
 
 	workers := resolveDownloadWorkers(opts.Concurrency, opts.Prefetch)
-	written, err := downloadManifestParallel(ctx, outPath, manifest, resolvedKey, fetcher, workers, opts.Progress)
+	Debugf("transfer", "fetch start: source=%s out=%s blocks=%d method=%s workers=%d pool=%s",
+		redactSourceURL(src), outPath, len(manifest.BlockList), manifest.Method, workers, poolDir)
+	written, err := downloadManifestParallel(ctx, outPath, manifest, resolvedKey, blockFetcher, workers, opts.Progress)
 	if err != nil {
+		Debugf("transfer", "fetch failed: source=%s err=%v", redactSourceURL(src), err)
 		return nil, err
 	}
+	Debugf("transfer", "fetch done: out=%s bytes=%d dur=%s", outPath, written, time.Since(start).Round(time.Millisecond))
 	return &FetchResult{
 		OutputPath: outPath,
 		Bytes:      written,
@@ -381,9 +441,9 @@ func FetchFromCDN(ctx context.Context, opts FetchOptions) (*FetchResult, error) 
 
 // UploadOptions configures uploading a local file to a logged-in MetaServer vault.
 type UploadOptions struct {
-	Vault      string
-	LocalPath  string
-	RemotePath string
+	Vault        string
+	LocalPath    string
+	RemotePath   string
 	Method       string // AES | AES-GCM | AES-GCM-DET | SM4 | BLOWFISH | NONE (empty = vault default)
 	BlockSize    int    // 0 = vault default
 	Key          string // optional explicit encryption key
@@ -392,16 +452,18 @@ type UploadOptions struct {
 	KEM          string // optional ML-KEM algorithm (ml-kem-768 | ml-kem-1024)
 	Concurrency  int    // concurrent block upload workers (default 4, 1-16)
 	Raw          bool   // upload local file directly as a .Aran manifest without re-encrypting
+	Progress     io.Writer
 }
 
 // UploadResult summarizes an uploaded file.
 type UploadResult struct {
-	Vault      string
-	RemotePath string
-	SizeBytes  int64
-	Blocks     int
-	Method     string
-	Duration   time.Duration
+	Vault      string        `json:"vault"`
+	RemotePath string        `json:"remote_path"`
+	SizeBytes  int64         `json:"size_bytes"`
+	Blocks     int           `json:"blocks"`
+	Method     string        `json:"method"`
+	Duration   time.Duration `json:"-"`
+	DurationMs int64         `json:"duration_ms"`
 }
 
 // DownloadOptions configures downloading a file from a logged-in MetaServer vault.
@@ -466,7 +528,15 @@ func buildProfileFetcher(api *APIClient, prof *Profile, bundle *ConfigBundle, va
 			}
 		}
 	}
-	cacheDir := ScopedCacheDirForProfile(cacheBase, prof)
+	disableDiskCache := strings.TrimSpace(cacheBase) == "-"
+	cacheDir := ""
+	if disableDiskCache {
+		diskMax = 0
+		diskMaxPct = 0
+		cacheBase = DefaultCacheDir()
+	} else {
+		cacheDir = ScopedCacheDirForProfile(cacheBase, prof)
+	}
 	blkCache := arancache.NewTieredCache(memMax, cacheDir, diskMax)
 	if diskMaxPct > 0 {
 		blkCache.SetDiskLimit(0, diskMaxPct)
@@ -518,6 +588,58 @@ func ListVaultPath(ctx context.Context, prof *Profile, vaultOverride, remotePath
 		return "", nil, err
 	}
 	return vault, entries, nil
+}
+
+// MakeVaultDir creates a directory on MetaServer.
+func MakeVaultDir(ctx context.Context, prof *Profile, vaultOverride, remotePath string) (string, string, error) {
+	api, _, vault, _, err := resolveProfileSession(ctx, prof, vaultOverride)
+	if err != nil {
+		return "", "", err
+	}
+	norm, err := protocol.NormalizePath(remotePath)
+	if err != nil || norm == "/" {
+		return "", "", fmt.Errorf("无效的远端目录路径 %q", remotePath)
+	}
+	if err := api.Mkdir(ctx, vault, norm); err != nil {
+		return "", "", err
+	}
+	return vault, norm, nil
+}
+
+// MoveVaultNode moves or renames a file or directory on MetaServer.
+func MoveVaultNode(ctx context.Context, prof *Profile, vaultOverride, srcPath, dstPath string, overwrite bool) (string, string, string, error) {
+	api, _, vault, _, err := resolveProfileSession(ctx, prof, vaultOverride)
+	if err != nil {
+		return "", "", "", err
+	}
+	normSrc, err := protocol.NormalizePath(srcPath)
+	if err != nil || normSrc == "/" {
+		return "", "", "", fmt.Errorf("无效的源路径 %q", srcPath)
+	}
+	normDst, err := protocol.NormalizePath(dstPath)
+	if err != nil || normDst == "/" {
+		return "", "", "", fmt.Errorf("无效的目标路径 %q", dstPath)
+	}
+	if err := api.MoveNode(ctx, vault, normSrc, normDst, overwrite); err != nil {
+		return "", "", "", err
+	}
+	return vault, normSrc, normDst, nil
+}
+
+// DeleteVaultNode deletes a file or directory on MetaServer.
+func DeleteVaultNode(ctx context.Context, prof *Profile, vaultOverride, targetPath string, recursive bool) (string, string, error) {
+	api, _, vault, _, err := resolveProfileSession(ctx, prof, vaultOverride)
+	if err != nil {
+		return "", "", err
+	}
+	norm, err := protocol.NormalizePath(targetPath)
+	if err != nil || norm == "/" {
+		return "", "", fmt.Errorf("拒绝删除根目录或无效路径 %q", targetPath)
+	}
+	if err := api.DeleteNode(ctx, vault, norm, recursive); err != nil {
+		return "", "", err
+	}
+	return vault, norm, nil
 }
 
 // ValidateCipherMethod returns the normalized uppercase .Aran cipher method or an error if unsupported.
@@ -609,6 +731,17 @@ func UploadFile(ctx context.Context, prof *Profile, opts UploadOptions) (*Upload
 	if localPath == "" {
 		return nil, fmt.Errorf("local file path is required")
 	}
+	fi, statErr := os.Stat(localPath)
+	if statErr != nil {
+		return nil, fmt.Errorf("open local file %s: %w", localPath, statErr)
+	}
+	if fi.IsDir() {
+		dstHint := strings.TrimSpace(opts.RemotePath)
+		if dstHint == "" {
+			dstHint = "/" + filepath.Base(localPath)
+		}
+		return nil, fmt.Errorf("%q 是目录而非单文件；请使用 'aran-cli upload --pack %s %s' 打包上传目录", localPath, localPath, dstHint)
+	}
 	f, err := os.Open(localPath)
 	if err != nil {
 		return nil, fmt.Errorf("open local file %s: %w", localPath, err)
@@ -640,13 +773,15 @@ func UploadFile(ctx context.Context, prof *Profile, opts UploadOptions) (*Upload
 		if _, err := api.PutManifest(ctx, vault, normRemote, rawManifest); err != nil {
 			return nil, err
 		}
+		dur := time.Since(start)
 		return &UploadResult{
 			Vault:      vault,
 			RemotePath: normRemote,
 			SizeBytes:  m.Size,
 			Blocks:     len(m.BlockList),
 			Method:     m.Method,
-			Duration:   time.Since(start),
+			Duration:   dur,
+			DurationMs: dur.Milliseconds(),
 		}, nil
 	}
 
@@ -663,8 +798,22 @@ func UploadFile(ctx context.Context, prof *Profile, opts UploadOptions) (*Upload
 	fetcher := buildProfileFetcher(api, prof, bundle, vault)
 	defer fetcher.Close()
 
-	manifest, rawManifest, err := aran.EncryptStream(ctx, f, encOpts, fetcher)
+	var reader io.Reader = f
+	var stopProg func(ok bool)
+	if opts.Progress != nil && fi.Size() > 0 {
+		pr, done := newUploadProgressReader(f, fi.Size(), opts.Progress, encOpts.Concurrency)
+		reader = pr
+		stopProg = done
+	}
+
+	Debugf("transfer", "upload start: local=%s remote=%s vault=%s method=%s workers=%d",
+		localPath, normRemote, vault, encOpts.Method, encOpts.Concurrency)
+	manifest, rawManifest, err := aran.EncryptStream(ctx, reader, encOpts, fetcher)
+	if stopProg != nil {
+		stopProg(err == nil)
+	}
 	if err != nil {
+		Debugf("transfer", "upload failed: remote=%s err=%v", normRemote, err)
 		return nil, fmt.Errorf("encrypt & upload blocks: %w", err)
 	}
 
@@ -672,13 +821,15 @@ func UploadFile(ctx context.Context, prof *Profile, opts UploadOptions) (*Upload
 		return nil, fmt.Errorf("save manifest to MetaServer: %w", err)
 	}
 
+	dur := time.Since(start)
 	return &UploadResult{
 		Vault:      vault,
 		RemotePath: normRemote,
 		SizeBytes:  manifest.Size,
 		Blocks:     len(manifest.BlockList),
 		Method:     manifest.Method,
-		Duration:   time.Since(start),
+		Duration:   dur,
+		DurationMs: dur.Milliseconds(),
 	}, nil
 }
 
@@ -1081,4 +1232,76 @@ func writeFileAtomic(outPath string, writeFn func(w io.Writer) (int64, error)) e
 	}
 	success = true
 	return nil
+}
+
+type uploadProgressReader struct {
+	r    io.Reader
+	read atomic.Int64
+}
+
+func (u *uploadProgressReader) Read(p []byte) (int, error) {
+	n, err := u.r.Read(p)
+	if n > 0 {
+		u.read.Add(int64(n))
+	}
+	return n, err
+}
+
+func newUploadProgressReader(r io.Reader, total int64, progress io.Writer, workers int) (io.Reader, func(ok bool)) {
+	pr := &uploadProgressReader{r: r}
+	start := time.Now()
+	stopCh := make(chan struct{})
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		ticker := time.NewTicker(350 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				done := pr.read.Load()
+				elapsed := time.Since(start).Seconds()
+				speedMB := 0.0
+				if elapsed > 0.05 {
+					speedMB = float64(done) / (1024 * 1024) / elapsed
+				}
+				if total > 0 {
+					pct := float64(done) * 100 / float64(total)
+					if pct > 100 {
+						pct = 100
+					}
+					fmt.Fprintf(progress, "\r上传进度: %.1f%% (%.2f / %.2f MB | %.2f MB/s | %d 线程)   ",
+						pct, float64(done)/(1024*1024), float64(total)/(1024*1024), speedMB, workers)
+				} else {
+					fmt.Fprintf(progress, "\r已读取: %.2f MB (%.2f MB/s | %d 线程)   ",
+						float64(done)/(1024*1024), speedMB, workers)
+				}
+			}
+		}
+	}()
+	var once sync.Once
+	finish := func(ok bool) {
+		once.Do(func() {
+			close(stopCh)
+			<-doneCh
+			done := pr.read.Load()
+			if done > 0 {
+				if ok {
+					elapsed := time.Since(start).Seconds()
+					speedMB := 0.0
+					if elapsed > 0.01 {
+						speedMB = float64(done) / (1024 * 1024) / elapsed
+					}
+					fmt.Fprintf(progress, "\r上传加密完成: %.2f MB (平均 %.2f MB/s | %d 线程)                    \n",
+						float64(done)/(1024*1024), speedMB, workers)
+				} else {
+					fmt.Fprintf(progress, "\r上传已中断: 已读取 %.2f MB                                        \n",
+						float64(done)/(1024*1024))
+				}
+			}
+		})
+	}
+	return pr, finish
 }

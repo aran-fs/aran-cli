@@ -1303,6 +1303,36 @@ func TestFetchFromCDNParallelDefault4Threads(t *testing.T) {
 	}
 }
 
+func TestUploadProgressReaderSuccessAndFailure(t *testing.T) {
+	payload := bytes.Repeat([]byte("A"), 2048)
+
+	// Failure / interrupted upload must NOT print "上传加密完成"
+	var failBuf bytes.Buffer
+	prFail, finishFail := newUploadProgressReader(bytes.NewReader(payload), int64(len(payload)), &failBuf, 4)
+	tmp := make([]byte, 512)
+	if _, err := prFail.Read(tmp); err != nil {
+		t.Fatal(err)
+	}
+	finishFail(false)
+	if strings.Contains(failBuf.String(), "上传加密完成") {
+		t.Fatalf("failed upload must not print completion message, got %q", failBuf.String())
+	}
+	if !strings.Contains(failBuf.String(), "上传已中断") {
+		t.Fatalf("expected interrupted message on finish(false), got %q", failBuf.String())
+	}
+
+	// Successful upload prints "上传加密完成"
+	var okBuf bytes.Buffer
+	prOK, finishOK := newUploadProgressReader(bytes.NewReader(payload), int64(len(payload)), &okBuf, 4)
+	if _, err := io.ReadAll(prOK); err != nil {
+		t.Fatal(err)
+	}
+	finishOK(true)
+	if !strings.Contains(okBuf.String(), "上传加密完成") {
+		t.Fatalf("expected completion message on finish(true), got %q", okBuf.String())
+	}
+}
+
 
 
 
