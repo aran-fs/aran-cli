@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           aran-cli
-Version:        0.7.1
+Version:        0.7.2
 Release:        1%{?dist}
 Summary:        Local cache client for Aran MetaServer (WebDAV, SMB2, NFSv3, P2P)
 
@@ -47,6 +47,9 @@ ln -sf aran-cli %{buildroot}%{_bindir}/aran-client
 %{_bindir}/aran-client
 
 %changelog
+* Sat Dec 12 2026 Aran Maintainers <maintainers@aran.ivjn.us> - 0.7.2-1
+- Harden block/manifest retries, integrity logging, singleflight cancellation isolation, and NFS/WinFsp write-open safety; add offline decrypt, remote fs commands, and opt-in debug/Sentry diagnostics
+
 * Thu Dec 10 2026 Aran Maintainers <maintainers@aran.ivjn.us> - 0.7.1-1
 - Default 4-thread parallel concurrency across fetch, download, upload, warm, cache fill, autonomy, compact/unpack, and verify
 

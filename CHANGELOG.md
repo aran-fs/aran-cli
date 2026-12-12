@@ -2,6 +2,18 @@
 
 All notable changes to `aran-cli` are documented in this file.
 
+## [0.7.2] - 2026-12-12
+
+### Added
+- **CLI offline `decrypt` & remote `mkdir` / `mv` / `rm` commands**: Decrypt local `.Aran` archives offline, manage MetaServer directories/files from the CLI, and monitor live upload progress.
+- **Opt-in Debug Logging & Sentry Diagnostics**: Disabled by default; configurable via CLI (`debug` / `--debug` / env vars) and Web UI with secret redaction.
+
+### Fixed & Hardened
+- **Multi-attempt Block & API Retries with Integrity Logging**: Added exponential-backoff retries (3 attempts, jitter, `Retry-After` support) across direct CDN/BlockServer fetches, MetaServer proxy fetches, idempotent block uploads, `HEAD` warm-ups, and HTTP manifest/GET API calls; added bounded body limits, `Content-Length` truncation detection, HTTP transport timeouts + `ProxyFromEnvironment`, and explicit `ErrBlockIntegrity` preservation with structured retry/recovery/failure logs.
+- **Singleflight Cancellation Isolation**: Prevented a cancelled caller's context from poisoning concurrent waiters sharing the same in-flight block fetch.
+- **Prevent Silent File Truncation on NFS / WinFsp Write-Open**: Aborted non-truncating read-write opens when seeding existing file blocks fails (cleaning up temporary files and logging the failure) instead of silently truncating files; added WebDAV/Web/SMB/NFS/WinFsp stream read error logging.
+- **CLI & Desktop UX Fixes**: Fixed login credential precedence, status auth/bind address detection, CLI help/exit codes, upload JSON `duration_ms`, Windows mount fallback errors, and tray mount error state.
+
 ## [0.7.1] - 2026-12-10
 
 ### Changed & Improved

@@ -1,3 +1,14 @@
+aran-cli (0.7.2-1) unstable; urgency=medium
+
+  * Harden block/manifest transfer retries, integrity error logging, and
+    singleflight cancellation isolation.
+  * Fix silent truncation on NFS/WinFsp read-write seed failures and add
+    mount stream read error logs.
+  * Add offline decrypt, remote mkdir/mv/rm commands, and opt-in debug &
+    Sentry diagnostics.
+
+ -- Aran Maintainers <maintainers@aran.ivjn.us>  Sat, 12 Dec 2026 14:00:00 +0000
+
 aran-cli (0.7.1-1) unstable; urgency=medium
 
   * Default 4-thread parallel block downloading (fetch/download), upload,
