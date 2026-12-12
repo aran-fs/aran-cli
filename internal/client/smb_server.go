@@ -676,6 +676,7 @@ func (h *smbAranHandle) ensureWritableLocked(ctx context.Context) error {
 			name := tmp.Name()
 			_ = tmp.Close()
 			_ = os.Remove(name)
+			log.Printf("[aran-smb] open-write seed copy failed for %s (aborted to prevent truncation): %v", h.logicalPath, copyErr)
 			return copyErr
 		}
 	}
@@ -695,17 +696,25 @@ func (h *smbAranHandle) Read(ctx context.Context, offset int64, p []byte) (int, 
 		return tmp.ReadAt(p, offset)
 	}
 	if err := h.ensureReaderLocked(ctx); err != nil {
+		logical := h.logicalPath
 		h.mu.Unlock()
+		log.Printf("[aran-smb] open reader failed for %s: %v", logical, err)
 		return 0, err
 	}
 	rawR := h.rawR
 	decR := h.decR
+	logical := h.logicalPath
 	h.mu.Unlock()
 
 	if h.rawMode {
 		return rawR.ReadAt(p, offset)
 	}
-	return decR.ReadAt(p, offset)
+	n, err := decR.ReadAt(p, offset)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+		log.Printf("[aran-smb] readAt(%d) failed for %s: %v", offset, logical, err)
+		Debugf("smb", "readAt(%d) failed for %s: %v", offset, logical, err)
+	}
+	return n, err
 }
 
 func (h *smbAranHandle) Write(ctx context.Context, offset int64, p []byte) (int, error) {

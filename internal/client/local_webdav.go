@@ -773,20 +773,30 @@ func (w *safeContentResponseWriter) Write(p []byte) (int, error) {
 //   - /raw/...   -> raw .Aran manifest WebDAV (when mode is "both" or "raw")
 //   - /...       -> decrypted WebDAV (or raw when mode == "raw")
 func (s *LocalServer) Handler() http.Handler {
+	davLogger := func(r *http.Request, err error) {
+		if err == nil || errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrNotFound) || errors.Is(err, context.Canceled) {
+			return
+		}
+		log.Printf("[aran-client] webdav %s %s failed: %v", r.Method, r.URL.Path, err)
+		Debugf("webdav", "%s %s failed: %v", r.Method, r.URL.Path, err)
+	}
 	rawHandler := &webdav.Handler{
 		Prefix:     "/raw",
 		FileSystem: &localWebDAVFS{srv: s, rawMode: true},
 		LockSystem: s.lockSys,
+		Logger:     davLogger,
 	}
 	rootRawHandler := &webdav.Handler{
 		Prefix:     "",
 		FileSystem: &localWebDAVFS{srv: s, rawMode: true},
 		LockSystem: s.lockSys,
+		Logger:     davLogger,
 	}
 	decHandler := &webdav.Handler{
 		Prefix:     "",
 		FileSystem: &localWebDAVFS{srv: s, rawMode: false},
 		LockSystem: s.lockSys,
+		Logger:     davLogger,
 	}
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1422,9 +1432,15 @@ func (f *localDecryptedReadFile) Close() error {
 }
 func (f *localDecryptedReadFile) Read(p []byte) (int, error) {
 	if err := f.ensureReader(); err != nil {
+		log.Printf("[aran-client] webdav open reader failed for %s: %v", f.node.Path, err)
 		return 0, err
 	}
-	return f.r.Read(p)
+	n, err := f.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+		log.Printf("[aran-client] webdav read failed for %s: %v", f.node.Path, err)
+		Debugf("webdav", "read failed for %s: %v", f.node.Path, err)
+	}
+	return n, err
 }
 func (f *localDecryptedReadFile) Seek(off int64, whence int) (int64, error) {
 	if err := f.ensureReader(); err != nil {

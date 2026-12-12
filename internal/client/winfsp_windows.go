@@ -453,14 +453,42 @@ func (w *winfspAranFS) OpenFile(name string, flag int, perm os.FileMode) (gofs.F
 		if err != nil {
 			return nil, err
 		}
-		// If opening an existing file without O_TRUNC, seed temp file with existing content
+		// If opening an existing file without O_TRUNC, seed temp file with existing content.
+		// Never silently proceed on seed failure, otherwise a subsequent write would truncate/corrupt the file.
 		if flag&os.O_TRUNC == 0 {
-			if existing, err := w.lookupCaseAware(ctx, p); err == nil && !existing.IsDir {
-				if rf, err := w.openReadFile(existing); err == nil {
-					_, _ = io.Copy(tmp, rf)
-					_ = rf.Close()
-					if flag&os.O_APPEND == 0 {
-						_, _ = tmp.Seek(0, io.SeekStart)
+			existing, lookupErr := w.lookupCaseAware(ctx, p)
+			if lookupErr != nil {
+				if !errors.Is(lookupErr, os.ErrNotExist) && !errors.Is(lookupErr, ErrNotFound) {
+					tmpName := tmp.Name()
+					_ = tmp.Close()
+					_ = os.Remove(tmpName)
+					log.Printf("[winfsp] open-write lookup failed for %s: %v", p, lookupErr)
+					return nil, lookupErr
+				}
+			} else if !existing.IsDir {
+				rf, openErr := w.openReadFile(existing)
+				if openErr != nil {
+					tmpName := tmp.Name()
+					_ = tmp.Close()
+					_ = os.Remove(tmpName)
+					log.Printf("[winfsp] open-write reader failed for %s: %v", p, openErr)
+					return nil, openErr
+				}
+				_, copyErr := io.Copy(tmp, rf)
+				_ = rf.Close()
+				if copyErr != nil {
+					tmpName := tmp.Name()
+					_ = tmp.Close()
+					_ = os.Remove(tmpName)
+					log.Printf("[winfsp] open-write seed copy failed for %s (aborted to prevent truncation): %v", p, copyErr)
+					return nil, copyErr
+				}
+				if flag&os.O_APPEND == 0 {
+					if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
+						tmpName := tmp.Name()
+						_ = tmp.Close()
+						_ = os.Remove(tmpName)
+						return nil, seekErr
 					}
 				}
 			}
@@ -588,13 +616,19 @@ func (f *winfspReadFile) Read(p []byte) (int, error) {
 	if f.rawMode {
 		return f.rawR.Read(p)
 	}
-	return f.decR.Read(p)
+	n, err := f.decR.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+		log.Printf("[winfsp] read failed for %s: %v", f.node.Path, err)
+		Debugf("winfsp", "read failed for %s: %v", f.node.Path, err)
+	}
+	return n, err
 }
 
 func (f *winfspReadFile) ReadAt(p []byte, off int64) (int, error) {
 	f.mu.Lock()
 	if err := f.ensureLocked(); err != nil {
 		f.mu.Unlock()
+		log.Printf("[winfsp] open reader failed for %s: %v", f.node.Path, err)
 		return 0, err
 	}
 	rawR := f.rawR
@@ -604,7 +638,12 @@ func (f *winfspReadFile) ReadAt(p []byte, off int64) (int, error) {
 	if f.rawMode {
 		return rawR.ReadAt(p, off)
 	}
-	return decR.ReadAt(p, off)
+	n, err := decR.ReadAt(p, off)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+		log.Printf("[winfsp] readAt(%d) failed for %s: %v", off, f.node.Path, err)
+		Debugf("winfsp", "readAt(%d) failed for %s: %v", off, f.node.Path, err)
+	}
+	return n, err
 }
 
 func (f *winfspReadFile) Seek(off int64, whence int) (int64, error) {
@@ -691,11 +730,12 @@ func (f *winfspWriteFile) Sync() error {
 		return nil
 	}
 	lw := &localWriteFile{
-		fs:      f.dav,
-		ctx:     context.Background(),
-		vault:   f.vault,
-		logical: f.logical,
-		tmp:     f.tmp,
+		fs:          f.dav,
+		ctx:         context.Background(),
+		vault:       f.vault,
+		logical:     f.logical,
+		tmp:         f.tmp,
+		expectedLen: -1,
 	}
 	if err := lw.commit(); err != nil {
 		return err
@@ -744,11 +784,12 @@ func (f *winfspWriteFile) Close() error {
 		return err
 	}
 	lw := &localWriteFile{
-		fs:      f.dav,
-		ctx:     context.Background(),
-		vault:   f.vault,
-		logical: f.logical,
-		tmp:     f.tmp,
+		fs:          f.dav,
+		ctx:         context.Background(),
+		vault:       f.vault,
+		logical:     f.logical,
+		tmp:         f.tmp,
+		expectedLen: -1,
 	}
 	err := lw.Close()
 	if err != nil {

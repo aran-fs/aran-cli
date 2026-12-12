@@ -248,12 +248,39 @@ func (fs *aranBillyFS) OpenFile(filename string, flag int, _ os.FileMode) (billy
 			return nil, err
 		}
 		if flag&os.O_TRUNC == 0 {
-			if existing, err := fs.dav.lookupNode(context.Background(), p); err == nil && !existing.IsDir {
-				if r, err := fs.srv.openDecryptedReader(context.Background(), existing); err == nil {
-					_, _ = io.Copy(tmp, r)
-					_ = r.Close()
-					if flag&os.O_APPEND == 0 {
-						_, _ = tmp.Seek(0, io.SeekStart)
+			existing, lookupErr := fs.dav.lookupNode(context.Background(), p)
+			if lookupErr != nil {
+				if !errors.Is(lookupErr, os.ErrNotExist) && !errors.Is(lookupErr, ErrNotFound) {
+					name := tmp.Name()
+					_ = tmp.Close()
+					_ = os.Remove(name)
+					log.Printf("[aran-client] NFS open-write lookup failed for %s: %v", p, lookupErr)
+					return nil, lookupErr
+				}
+			} else if !existing.IsDir {
+				r, openErr := fs.srv.openDecryptedReader(context.Background(), existing)
+				if openErr != nil {
+					name := tmp.Name()
+					_ = tmp.Close()
+					_ = os.Remove(name)
+					log.Printf("[aran-client] NFS open-write reader failed for %s: %v", p, openErr)
+					return nil, openErr
+				}
+				_, copyErr := io.Copy(tmp, r)
+				_ = r.Close()
+				if copyErr != nil {
+					name := tmp.Name()
+					_ = tmp.Close()
+					_ = os.Remove(name)
+					log.Printf("[aran-client] NFS open-write seed copy failed for %s (aborted to prevent truncation): %v", p, copyErr)
+					return nil, copyErr
+				}
+				if flag&os.O_APPEND == 0 {
+					if _, seekErr := tmp.Seek(0, io.SeekStart); seekErr != nil {
+						name := tmp.Name()
+						_ = tmp.Close()
+						_ = os.Remove(name)
+						return nil, seekErr
 					}
 				}
 			}
@@ -341,7 +368,12 @@ func (f *aranBillyFile) Read(p []byte) (int, error) {
 	if err := f.ensureReaderLocked(); err != nil {
 		return 0, err
 	}
-	return f.r.Read(p)
+	n, err := f.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+		log.Printf("[aran-client] NFS read failed for %s: %v", f.name, err)
+		Debugf("nfs", "read failed for %s: %v", f.name, err)
+	}
+	return n, err
 }
 
 func (f *aranBillyFile) ReadAt(p []byte, off int64) (int, error) {
@@ -353,11 +385,17 @@ func (f *aranBillyFile) ReadAt(p []byte, off int64) (int, error) {
 	}
 	if err := f.ensureReaderLocked(); err != nil {
 		f.mu.Unlock()
+		log.Printf("[aran-client] NFS open reader failed for %s: %v", f.name, err)
 		return 0, err
 	}
 	r := f.r
 	f.mu.Unlock()
-	return r.ReadAt(p, off)
+	n, err := r.ReadAt(p, off)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+		log.Printf("[aran-client] NFS readAt(%d) failed for %s: %v", off, f.name, err)
+		Debugf("nfs", "readAt(%d) failed for %s: %v", off, f.name, err)
+	}
+	return n, err
 }
 
 func (f *aranBillyFile) Seek(off int64, whence int) (int64, error) {
@@ -418,12 +456,17 @@ func (f *aranBillyFile) Close() error {
 	if tmp != nil {
 		if dirty {
 			lw := &localWriteFile{
-				fs:      f.fs.dav,
-				ctx:     context.Background(),
-				logical: f.name,
-				tmp:     tmp,
+				fs:          f.fs.dav,
+				ctx:         context.Background(),
+				logical:     f.name,
+				tmp:         tmp,
+				expectedLen: -1,
 			}
-			return lw.Close()
+			err := lw.Close()
+			if err != nil {
+				log.Printf("[aran-client] NFS commit failed for %s: %v", f.name, err)
+			}
+			return err
 		}
 		name := tmp.Name()
 		_ = tmp.Close()

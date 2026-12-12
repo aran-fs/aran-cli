@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"net"
 	"net/http"
@@ -1129,7 +1130,28 @@ func (m *Manager) apiFileGet(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": node.Name}))
 	}
-	http.ServeContent(w, r, node.Name, node.UpdatedAt, reader)
+	http.ServeContent(w, r, node.Name, node.UpdatedAt, &loggingReadSeeker{
+		rs:   reader,
+		path: node.Path,
+	})
+}
+
+type loggingReadSeeker struct {
+	rs   io.ReadSeeker
+	path string
+}
+
+func (l *loggingReadSeeker) Read(p []byte) (int, error) {
+	n, err := l.rs.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) {
+		log.Printf("[aran-client] web download stream read failed for %s: %v", l.path, err)
+		Debugf("http", "download stream read failed for %s: %v", l.path, err)
+	}
+	return n, err
+}
+
+func (l *loggingReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	return l.rs.Seek(offset, whence)
 }
 
 func (m *Manager) apiFilePut(w http.ResponseWriter, r *http.Request) {

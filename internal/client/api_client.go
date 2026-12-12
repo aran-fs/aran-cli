@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -41,9 +42,11 @@ type TreeNode struct {
 
 // APIClient talks to a remote Aran MetaServer over HTTPS/HTTP.
 type APIClient struct {
-	BaseURL    string
-	Token      string
-	HTTPClient *http.Client
+	BaseURL        string
+	Token          string
+	HTTPClient     *http.Client
+	maxGetAttempts int
+	retryBaseDelay time.Duration
 }
 
 func NewAPIClient(baseURL, token string) *APIClient {
@@ -51,58 +54,103 @@ func NewAPIClient(baseURL, token string) *APIClient {
 		BaseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
 		Token:   strings.TrimSpace(token),
 		HTTPClient: &http.Client{
-			Timeout: 60 * time.Second,
-			Transport: &http.Transport{
-				MaxIdleConns:        64,
-				MaxIdleConnsPerHost: 32,
-				IdleConnTimeout:     90 * time.Second,
-			},
+			Timeout:   60 * time.Second,
+			Transport: newResilientHTTPTransport(),
 		},
+		maxGetAttempts: defaultHTTPMaxAttempts,
+		retryBaseDelay: defaultHTTPRetryBaseWait,
 	}
+}
+
+func (c *APIClient) getAttempts() int {
+	if c.maxGetAttempts > 0 {
+		return c.maxGetAttempts
+	}
+	return defaultHTTPMaxAttempts
+}
+
+func (c *APIClient) retryDelay() time.Duration {
+	if c.retryBaseDelay > 0 {
+		return c.retryBaseDelay
+	}
+	return defaultHTTPRetryBaseWait
 }
 
 func (c *APIClient) doJSON(ctx context.Context, method, path string, reqBody any, dst any) error {
-	var bodyReader io.Reader
+	var rawReq []byte
 	if reqBody != nil {
-		raw, err := json.Marshal(reqBody)
+		var err error
+		rawReq, err = json.Marshal(reqBody)
 		if err != nil {
 			return err
 		}
-		bodyReader = bytes.NewReader(raw)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, bodyReader)
-	if err != nil {
-		return err
+	maxAttempts := 1
+	if method == http.MethodGet {
+		maxAttempts = c.getAttempts()
 	}
-	if reqBody != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if c.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Token)
-	}
-	start := time.Now()
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		Debugf("api", "%s %s failed (%s): %v", method, path, time.Since(start).Round(time.Millisecond), err)
-		return err
-	}
-	defer resp.Body.Close()
-	Debugf("api", "%s %s -> HTTP %d (%s)", method, path, resp.StatusCode, time.Since(start).Round(time.Millisecond))
+	baseDelay := c.retryDelay()
+	var lastErr error
 
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return err
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if attempt > 1 {
+			if err := sleepWithContext(ctx, retryBackoff(attempt-1, baseDelay, lastErr)); err != nil {
+				return err
+			}
+		}
+		var bodyReader io.Reader
+		if rawReq != nil {
+			bodyReader = bytes.NewReader(rawReq)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, bodyReader)
+		if err != nil {
+			return err
+		}
+		if rawReq != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if c.Token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.Token)
+		}
+		start := time.Now()
+		resp, err := c.HTTPClient.Do(req)
+		if err != nil {
+			Debugf("api", "%s %s failed (%s, attempt %d/%d): %v", method, path, time.Since(start).Round(time.Millisecond), attempt, maxAttempts, err)
+			lastErr = err
+		} else {
+			Debugf("api", "%s %s -> HTTP %d (%s, attempt %d/%d)", method, path, resp.StatusCode, time.Since(start).Round(time.Millisecond), attempt, maxAttempts)
+			raw, readErr := readBoundedBody(resp.Body, resp.ContentLength, maxManifestBytes)
+			_ = resp.Body.Close()
+			if readErr != nil {
+				lastErr = readErr
+			} else if resp.StatusCode >= 300 {
+				lastErr = mapHTTPErrWithHeader(resp.StatusCode, raw, resp.Header)
+			} else {
+				if attempt > 1 {
+					log.Printf("[aran-client] API %s %s recovered on attempt %d/%d", method, path, attempt, maxAttempts)
+				}
+				if dst != nil && len(raw) > 0 {
+					return json.Unmarshal(raw, dst)
+				}
+				return nil
+			}
+		}
+		if attempt == maxAttempts || !isRetryableErr(ctx, lastErr) {
+			break
+		}
+		log.Printf("[aran-client] API %s %s failed (attempt %d/%d): %v; retrying", method, path, attempt, maxAttempts, lastErr)
 	}
-	if resp.StatusCode >= 300 {
-		return mapHTTPErr(resp.StatusCode, raw)
-	}
-	if dst != nil && len(raw) > 0 {
-		return json.Unmarshal(raw, dst)
-	}
-	return nil
+	return lastErr
 }
 
 func mapHTTPErr(code int, body []byte) error {
+	return mapHTTPErrWithHeader(code, body, nil)
+}
+
+func mapHTTPErrWithHeader(code int, body []byte, hdr http.Header) error {
 	var e struct {
 		Error string `json:"error"`
 	}
@@ -110,15 +158,24 @@ func mapHTTPErr(code int, body []byte) error {
 	if json.Unmarshal(body, &e) == nil && e.Error != "" {
 		msg = e.Error
 	}
+	var ra time.Duration
+	if hdr != nil {
+		ra = parseRetryAfter(hdr.Get("Retry-After"))
+	}
+	var wrapped error
 	switch code {
 	case http.StatusNotFound:
-		return fmt.Errorf("%w: %s", ErrNotFound, msg)
+		wrapped = ErrNotFound
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return fmt.Errorf("%w: %s", ErrUnauthorized, msg)
+		wrapped = ErrUnauthorized
 	case http.StatusConflict:
-		return fmt.Errorf("%w: %s", ErrConflict, msg)
-	default:
-		return fmt.Errorf("HTTP %d: %s", code, msg)
+		wrapped = ErrConflict
+	}
+	return &httpStatusError{
+		StatusCode: code,
+		RetryAfter: ra,
+		Message:    msg,
+		Wrapped:    wrapped,
 	}
 }
 
@@ -177,29 +234,55 @@ func (c *APIClient) ListTree(ctx context.Context, vault, dirPath string, include
 
 func (c *APIClient) GetManifest(ctx context.Context, vault, filePath string) ([]byte, error) {
 	u := fmt.Sprintf("%s/v1/vaults/%s/manifests?path=%s", c.BaseURL, url.PathEscape(vault), url.QueryEscape(filePath))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return nil, err
+	maxAttempts := c.getAttempts()
+	baseDelay := c.retryDelay()
+	var lastErr error
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if attempt > 1 {
+			if err := sleepWithContext(ctx, retryBackoff(attempt-1, baseDelay, lastErr)); err != nil {
+				return nil, err
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		if err != nil {
+			return nil, err
+		}
+		if c.Token != "" {
+			req.Header.Set("Authorization", "Bearer "+c.Token)
+		}
+		start := time.Now()
+		resp, err := c.HTTPClient.Do(req)
+		if err != nil {
+			Debugf("api", "GET manifest %s (%s) failed (attempt %d/%d): %v", filePath, vault, attempt, maxAttempts, err)
+			lastErr = err
+		} else {
+			Debugf("api", "GET manifest %s (%s) -> HTTP %d (%s, attempt %d/%d)", filePath, vault, resp.StatusCode, time.Since(start).Round(time.Millisecond), attempt, maxAttempts)
+			if resp.StatusCode >= 300 {
+				snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+				_ = resp.Body.Close()
+				lastErr = mapHTTPErrWithHeader(resp.StatusCode, snippet, resp.Header)
+			} else {
+				raw, readErr := readBoundedBody(resp.Body, resp.ContentLength, maxManifestBytes)
+				_ = resp.Body.Close()
+				if readErr == nil {
+					if attempt > 1 {
+						log.Printf("[aran-client] GET manifest %s (%s) recovered on attempt %d/%d", filePath, vault, attempt, maxAttempts)
+					}
+					return raw, nil
+				}
+				lastErr = readErr
+			}
+		}
+		if attempt == maxAttempts || !isRetryableErr(ctx, lastErr) {
+			break
+		}
+		log.Printf("[aran-client] GET manifest %s (%s) failed (attempt %d/%d): %v; retrying", filePath, vault, attempt, maxAttempts, lastErr)
 	}
-	if c.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.Token)
-	}
-	start := time.Now()
-	resp, err := c.HTTPClient.Do(req)
-	if err != nil {
-		Debugf("api", "GET manifest %s (%s) failed: %v", filePath, vault, err)
-		return nil, err
-	}
-	defer resp.Body.Close()
-	Debugf("api", "GET manifest %s (%s) -> HTTP %d (%s)", filePath, vault, resp.StatusCode, time.Since(start).Round(time.Millisecond))
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 300 {
-		return nil, mapHTTPErr(resp.StatusCode, raw)
-	}
-	return raw, nil
+	return nil, lastErr
 }
 
 func (c *APIClient) PutManifest(ctx context.Context, vault, filePath string, manifestJSON []byte) (*TreeNode, error) {
@@ -270,14 +353,11 @@ func (c *APIClient) FetchBlockProxy(ctx context.Context, vault, hash string) ([]
 		return nil, err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, mapHTTPErr(resp.StatusCode, raw)
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return nil, mapHTTPErrWithHeader(resp.StatusCode, snippet, resp.Header)
 	}
-	return raw, nil
+	return readBoundedBody(resp.Body, resp.ContentLength, maxBlockTransferBytes)
 }
 
 func (c *APIClient) CheckBlocksProxy(ctx context.Context, vault string, hashes []string) (map[string]bool, error) {
@@ -315,12 +395,12 @@ func (c *APIClient) UploadBlockProxy(ctx context.Context, vault string, cipherte
 		return "", err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(resp.Body)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if err != nil {
 		return "", err
 	}
 	if resp.StatusCode >= 300 {
-		return "", mapHTTPErr(resp.StatusCode, raw)
+		return "", mapHTTPErrWithHeader(resp.StatusCode, raw, resp.Header)
 	}
 	var out struct {
 		Hash string `json:"hash"`

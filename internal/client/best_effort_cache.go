@@ -869,7 +869,14 @@ func (m *BestEffortCacheManager) executeRun(ctx context.Context, cfg BestEffortC
 					if fillCtx.Err() != nil {
 						return
 					}
-					failed.Add(1)
+					failCount := failed.Add(1)
+					m.mu.Lock()
+					m.status.BlocksFailed = int(failCount)
+					m.status.LastError = fmt.Sprintf("block %s (%s): %v", shortHash(task.hash), task.filePath, err)
+					m.mu.Unlock()
+					if failCount <= 5 {
+						log.Printf("[aran-client] best-effort cache block %s (%s) failed: %v", shortHash(task.hash), task.filePath, err)
+					}
 					continue
 				}
 

@@ -429,7 +429,10 @@ func WarmSource(ctx context.Context, opts WarmSourceOptions) (*WarmResult, error
 
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 60 * time.Second}
+		httpClient = &http.Client{
+			Timeout:   60 * time.Second,
+			Transport: newResilientHTTPTransport(),
+		}
 	}
 
 	var diskMax int64 = 4 << 30
@@ -506,22 +509,9 @@ func WarmSource(ctx context.Context, opts WarmSourceOptions) (*WarmResult, error
 	}
 
 	if strings.HasPrefix(fetchSrc, "http://") || strings.HasPrefix(fetchSrc, "https://") {
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, fetchSrc, nil)
-		if reqErr != nil {
-			return nil, fmt.Errorf("build manifest request: %w", reqErr)
-		}
-		resp, doErr := httpClient.Do(req)
-		if doErr != nil {
-			return nil, fmt.Errorf("download manifest %s: %w", targetLabel, doErr)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			return nil, fmt.Errorf("download manifest %s: HTTP %d: %s", targetLabel, resp.StatusCode, strings.TrimSpace(string(body)))
-		}
-		rawManifest, err := readBoundedManifest(resp.Body)
+		rawManifest, err := doHTTPGetWithRetry(ctx, httpClient, fetchSrc, maxManifestBytes, defaultHTTPMaxAttempts, defaultHTTPRetryBaseWait, "warm manifest")
 		if err != nil {
-			return nil, fmt.Errorf("read manifest %s: %w", targetLabel, err)
+			return nil, fmt.Errorf("download manifest %s: %w", targetLabel, err)
 		}
 		scan.FilesTotal = 1
 		if err := addManifestBytes(targetLabel, rawManifest); err != nil {

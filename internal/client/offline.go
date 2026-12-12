@@ -288,23 +288,14 @@ func inspectManifestWithClient(ctx context.Context, source string, httpClient *h
 	var err error
 	if strings.HasPrefix(fetchTarget, "http://") || strings.HasPrefix(fetchTarget, "https://") {
 		if httpClient == nil {
-			httpClient = &http.Client{Timeout: 30 * time.Second}
+			httpClient = &http.Client{
+				Timeout:   30 * time.Second,
+				Transport: newResilientHTTPTransport(),
+			}
 		}
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, fetchTarget, nil)
-		if reqErr != nil {
-			return nil, fmt.Errorf("build request: %w", reqErr)
-		}
-		resp, doErr := httpClient.Do(req)
-		if doErr != nil {
-			return nil, fmt.Errorf("fetch manifest %s: %w", fetchTarget, doErr)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			return nil, fmt.Errorf("fetch manifest %s: HTTP %d", fetchTarget, resp.StatusCode)
-		}
-		raw, err = readBoundedManifest(resp.Body)
+		raw, err = doHTTPGetWithRetry(ctx, httpClient, fetchTarget, maxManifestBytes, defaultHTTPMaxAttempts, defaultHTTPRetryBaseWait, "inspect manifest")
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("fetch manifest %s: %w", redactSourceURL(fetchTarget), err)
 		}
 	} else {
 		raw, err = os.ReadFile(fetchTarget)

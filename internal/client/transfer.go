@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -203,6 +204,7 @@ func (f *localPoolBlockFetcher) FetchBlock(ctx context.Context, hash string) ([]
 	data, err := os.ReadFile(p)
 	if err == nil {
 		if aran.BlockHash(data) != norm {
+			log.Printf("[aran-client] local pool block %s corrupted (dir=%s); falling back=%v", shortHash(norm), f.dir, f.fallback != nil)
 			if f.fallback != nil {
 				return f.fallback.FetchBlock(ctx, norm)
 			}
@@ -263,7 +265,10 @@ func FetchFromCDN(ctx context.Context, opts FetchOptions) (*FetchResult, error) 
 
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 60 * time.Second}
+		httpClient = &http.Client{
+			Timeout:   60 * time.Second,
+			Transport: newResilientHTTPTransport(),
+		}
 	}
 
 	var urlInfo *AranURLInfo
@@ -283,22 +288,9 @@ func FetchFromCDN(ctx context.Context, opts FetchOptions) (*FetchResult, error) 
 	isLocalManifest := false
 
 	if strings.HasPrefix(fetchSrc, "http://") || strings.HasPrefix(fetchSrc, "https://") {
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, fetchSrc, nil)
-		if reqErr != nil {
-			return nil, fmt.Errorf("build manifest request: %w", reqErr)
-		}
-		resp, doErr := httpClient.Do(req)
-		if doErr != nil {
-			return nil, fmt.Errorf("download manifest %s: %w", fetchSrc, doErr)
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			return nil, fmt.Errorf("download manifest %s: HTTP %d: %s", fetchSrc, resp.StatusCode, strings.TrimSpace(string(body)))
-		}
-		rawManifest, err = readBoundedManifest(resp.Body)
+		rawManifest, err = doHTTPGetWithRetry(ctx, httpClient, fetchSrc, maxManifestBytes, defaultHTTPMaxAttempts, defaultHTTPRetryBaseWait, "download manifest")
 		if err != nil {
-			return nil, fmt.Errorf("read manifest body: %w", err)
+			return nil, fmt.Errorf("download manifest %s: %w", redactSourceURL(fetchSrc), err)
 		}
 		if u, uErr := url.Parse(fetchSrc); uErr == nil {
 			inferredName = path.Base(u.Path)
@@ -924,10 +916,14 @@ func DownloadFile(ctx context.Context, prof *Profile, opts DownloadOptions) (*Fe
 	defer fetcher.Close()
 
 	workers := resolveDownloadWorkers(opts.Concurrency, opts.Prefetch)
+	Debugf("transfer", "download start: remote=%s vault=%s out=%s blocks=%d method=%s workers=%d",
+		normRemote, vault, outPath, len(manifest.BlockList), manifest.Method, workers)
 	written, err := downloadManifestParallel(ctx, outPath, manifest, resolvedKey, fetcher, workers, opts.Progress)
 	if err != nil {
+		Debugf("transfer", "download failed: remote=%s vault=%s err=%v", normRemote, vault, err)
 		return nil, err
 	}
+	Debugf("transfer", "download done: remote=%s out=%s bytes=%d dur=%s", normRemote, outPath, written, time.Since(start).Round(time.Millisecond))
 	return &FetchResult{
 		OutputPath: outPath,
 		Bytes:      written,
@@ -1121,11 +1117,15 @@ func downloadManifestParallel(
 					return
 				}
 				if aran.BlockHash(ciphertext) != job.hash {
+					log.Printf("[aran-client] download integrity mismatch on block %d (%s): got %s",
+						job.extents[0].blockIdx, shortHash(job.hash), shortHash(aran.BlockHash(ciphertext)))
 					setErr(fmt.Errorf("block %d (%s): %w", job.extents[0].blockIdx, job.hash, aran.ErrBlockIntegrity))
 					return
 				}
 				plain, err := aran.DecryptBlockWithBlockSize(ciphertext, manifest.Method, resolvedKey, manifest.BlockSize, 0)
 				if err != nil {
+					log.Printf("[aran-client] download decrypt failed on block %d (%s): %v",
+						job.extents[0].blockIdx, shortHash(job.hash), err)
 					setErr(fmt.Errorf("block %d (%s): decrypt: %w", job.extents[0].blockIdx, job.hash, err))
 					return
 				}

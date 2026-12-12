@@ -52,6 +52,10 @@ type CachingBlockFetcher struct {
 	collabCancel   context.CancelFunc
 	collabFlushCh  chan struct{}
 	collabWg       sync.WaitGroup
+
+	maxFetchAttempts  int
+	maxUploadAttempts int
+	retryBaseDelay    time.Duration
 }
 
 func NewCachingBlockFetcher(api *APIClient, cache *arancache.TieredCache, vaultSlug string, bundle *ConfigBundle) *CachingBlockFetcher {
@@ -60,16 +64,36 @@ func NewCachingBlockFetcher(api *APIClient, cache *arancache.TieredCache, vaultS
 		cache:     cache,
 		vaultSlug: vaultSlug,
 		httpClient: &http.Client{
-			Timeout: 60 * time.Second,
-			Transport: &http.Transport{
-				MaxIdleConns:        64,
-				MaxIdleConnsPerHost: 32,
-				IdleConnTimeout:     90 * time.Second,
-			},
+			Timeout:   60 * time.Second,
+			Transport: newResilientHTTPTransport(),
 		},
+		maxFetchAttempts:  defaultHTTPMaxAttempts,
+		maxUploadAttempts: defaultHTTPMaxAttempts,
+		retryBaseDelay:    defaultHTTPRetryBaseWait,
 	}
 	f.UpdateBundle(bundle)
 	return f
+}
+
+func (f *CachingBlockFetcher) fetchAttempts() int {
+	if f.maxFetchAttempts > 0 {
+		return f.maxFetchAttempts
+	}
+	return defaultHTTPMaxAttempts
+}
+
+func (f *CachingBlockFetcher) uploadAttempts() int {
+	if f.maxUploadAttempts > 0 {
+		return f.maxUploadAttempts
+	}
+	return defaultHTTPMaxAttempts
+}
+
+func (f *CachingBlockFetcher) retryDelay() time.Duration {
+	if f.retryBaseDelay > 0 {
+		return f.retryBaseDelay
+	}
+	return defaultHTTPRetryBaseWait
 }
 
 func (f *CachingBlockFetcher) UpdateBundle(b *ConfigBundle) {
@@ -544,102 +568,142 @@ func (f *CachingBlockFetcher) FetchBlock(ctx context.Context, hash string) ([]by
 		}
 	}
 
-	v, err, _ := f.sf.Do(hash, func() (any, error) {
-		if f.cache != nil {
-			if data, ok := f.cache.Get(hash); ok {
-				return data, nil
-			}
+	const maxForeignCancelRetries = 3
+	for sfTry := 0; sfTry < maxForeignCancelRetries; sfTry++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
+		ch := f.sf.DoChan(hash, func() (any, error) {
+			if f.cache != nil {
+				if data, ok := f.cache.Get(hash); ok {
+					return data, nil
+				}
+			}
 
-		f.mu.RLock()
-		direct := f.directFetch
-		proxyOK := f.proxyOK
-		sources := append([]BlockSourceInfo(nil), f.sources...)
-		vault := f.vaultSlug
-		p2pNode := f.p2pNode
-		raceHTTP := f.p2pRaceHTTP
-		autoNode := f.autonomyNode
-		autoCfg := f.autonomyCfg
-		autoErr := f.autonomyErr
-		f.mu.RUnlock()
+			f.mu.RLock()
+			direct := f.directFetch
+			proxyOK := f.proxyOK
+			sources := append([]BlockSourceInfo(nil), f.sources...)
+			vault := f.vaultSlug
+			p2pNode := f.p2pNode
+			raceHTTP := f.p2pRaceHTTP
+			autoNode := f.autonomyNode
+			autoCfg := f.autonomyCfg
+			autoErr := f.autonomyErr
+			f.mu.RUnlock()
 
-		var data []byte
-		var err error
+			var data []byte
+			var err error
+			loggedHTTP := false
 
-		if autoCfg.Enabled {
-			// Regional Autonomy read path: local store -> peer cluster (+ P2P UDP) -> optional legacy HTTP fallback.
-			if autoNode != nil {
-				if localData, ok := autoNode.Store().Get(hash); ok {
-					data = localData
+			if autoCfg.Enabled {
+				// Regional Autonomy read path: local store -> peer cluster (+ P2P UDP) -> optional legacy HTTP fallback.
+				if autoNode != nil {
+					if localData, ok := autoNode.Store().Get(hash); ok {
+						data = localData
+					} else {
+						data, err = f.fetchFromAutonomySwarm(ctx, autoNode, p2pNode, hash)
+					}
 				} else {
-					data, err = f.fetchFromAutonomySwarm(ctx, autoNode, p2pNode, hash)
+					err = autonomyUnavailableError(autoErr)
+				}
+				if err != nil && ctx.Err() == nil && autoCfg.AllowRemoteFallback {
+					loggedHTTP = true
+					httpData, httpErr := f.fetchHTTP(ctx, hash, direct, proxyOK, sources, vault)
+					if httpErr == nil {
+						data, err = httpData, nil
+					}
 				}
 			} else {
-				err = autonomyUnavailableError(autoErr)
-			}
-			if err != nil && ctx.Err() == nil && autoCfg.AllowRemoteFallback {
-				httpData, httpErr := f.fetchHTTP(ctx, hash, direct, proxyOK, sources, vault)
-				if httpErr == nil {
-					data, err = httpData, nil
+				// Domain Acceleration (peer cache reuse) & Domain Collaboration (un-uploaded staged block sharing):
+				// Check online LAN peers in the same autonomy domain BEFORE hitting remote BlockServer/CDN.
+				if autoNode != nil && (autoCfg.IsDomainAccelEnabled() || autoCfg.IsDomainCollabEnabled()) && autoNode.HasOnlinePeers() {
+					lanCtx, lanCancel := context.WithTimeout(ctx, 2*time.Second)
+					lanData, _, lanErr := autoNode.FetchBlockWithSource(lanCtx, hash)
+					lanCancel()
+					if lanErr == nil && len(lanData) > 0 {
+						if verifyBlockIntegrity(hash, lanData) == nil {
+							data, err = lanData, nil
+						} else {
+							log.Printf("[aran-client] block %s LAN peer returned corrupt data; falling back to remote", shortHash(hash))
+						}
+					}
+				}
+				if data == nil {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					switch {
+					case p2pNode != nil && raceHTTP:
+						loggedHTTP = true
+						data, err = f.fetchRaceP2PAndHTTP(ctx, p2pNode, hash, direct, proxyOK, sources, vault)
+					case p2pNode != nil:
+						data, err = p2pNode.FetchBlock(ctx, hash)
+						if err == nil && verifyBlockIntegrity(hash, data) == nil {
+							p2pNode.RecordWin(true)
+						} else if ctx.Err() != nil {
+							return nil, ctx.Err()
+						} else {
+							p2pErr := err
+							if p2pErr == nil {
+								p2pErr = verifyBlockIntegrity(hash, data)
+								log.Printf("[aran-client] block %s P2P integrity mismatch (%v); falling back to HTTP", shortHash(hash), p2pErr)
+							}
+							loggedHTTP = true
+							data, err = f.fetchHTTP(ctx, hash, direct, proxyOK, sources, vault)
+							if err == nil {
+								p2pNode.RecordWin(false)
+							} else if p2pErr != nil {
+								err = fmt.Errorf("p2p (%v) and http (%w)", p2pErr, err)
+							}
+						}
+					default:
+						loggedHTTP = true
+						data, err = f.fetchHTTP(ctx, hash, direct, proxyOK, sources, vault)
+					}
 				}
 			}
-		} else {
-			// Domain Acceleration (peer cache reuse) & Domain Collaboration (un-uploaded staged block sharing):
-			// Check online LAN peers in the same autonomy domain BEFORE hitting remote BlockServer/CDN.
-			if autoNode != nil && (autoCfg.IsDomainAccelEnabled() || autoCfg.IsDomainCollabEnabled()) && autoNode.HasOnlinePeers() {
-				lanCtx, lanCancel := context.WithTimeout(ctx, 2*time.Second)
-				lanData, _, lanErr := autoNode.FetchBlockWithSource(lanCtx, hash)
-				lanCancel()
-				if lanErr == nil && len(lanData) > 0 {
-					data, err = lanData, nil
+
+			if err != nil {
+				if !loggedHTTP && ctx.Err() == nil {
+					log.Printf("[aran-client] block %s fetch failed: %v", shortHash(hash), err)
+					Debugf("block", "block %s fetch failed: %v", hash, err)
 				}
+				return nil, err
 			}
 			if data == nil {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				switch {
-				case p2pNode != nil && raceHTTP:
-					data, err = f.fetchRaceP2PAndHTTP(ctx, p2pNode, hash, direct, proxyOK, sources, vault)
-				case p2pNode != nil:
-					data, err = p2pNode.FetchBlock(ctx, hash)
-					if err == nil && aran.BlockHash(data) == hash {
-						p2pNode.RecordWin(true)
-					} else if ctx.Err() != nil {
-						return nil, ctx.Err()
-					} else {
-						p2pErr := err
-						data, err = f.fetchHTTP(ctx, hash, direct, proxyOK, sources, vault)
-						if err == nil {
-							p2pNode.RecordWin(false)
-						} else if p2pErr != nil {
-							err = fmt.Errorf("p2p (%v) and http (%w)", p2pErr, err)
-						}
-					}
-				default:
-					data, err = f.fetchHTTP(ctx, hash, direct, proxyOK, sources, vault)
-				}
+				return nil, fmt.Errorf("block %s fetch returned empty result", hash)
 			}
-		}
+			if intErr := verifyBlockIntegrity(hash, data); intErr != nil {
+				log.Printf("[aran-client] block %s final integrity verification failed: %v", shortHash(hash), intErr)
+				return nil, fmt.Errorf("block %s: %w", hash, intErr)
+			}
+			if f.cache != nil {
+				f.cache.Put(hash, data)
+			}
+			return data, nil
+		})
 
-		if err != nil {
-			return nil, err
-		}
-		if data == nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case res := <-ch:
+			if res.Err != nil {
+				// If a concurrent caller's cancellation poisoned the shared singleflight execution
+				// while our own ctx is still active, forget the key and retry with our own ctx.
+				if res.Shared && ctx.Err() == nil && (errors.Is(res.Err, context.Canceled) || errors.Is(res.Err, context.DeadlineExceeded)) {
+					f.sf.Forget(hash)
+					continue
+				}
+				return nil, res.Err
 			}
-			return nil, fmt.Errorf("block %s fetch returned empty result", hash)
+			return res.Val.([]byte), nil
 		}
-		if f.cache != nil {
-			f.cache.Put(hash, data)
-		}
-		return data, nil
-	})
-	if err != nil {
-		return nil, err
 	}
-	return v.([]byte), nil
+	return nil, fmt.Errorf("fetch block %s failed: shared call interrupted by concurrent cancellation", hash)
 }
 
 func (f *CachingBlockFetcher) fetchFromAutonomySwarm(ctx context.Context, autoNode *AutonomyPeerNode, _ *p2p.Node, hash string) ([]byte, error) {
@@ -703,37 +767,109 @@ func (f *CachingBlockFetcher) fetchHTTP(
 	sources []BlockSourceInfo,
 	vault string,
 ) ([]byte, error) {
-	var lastErr error
+	type fetchCandidate struct {
+		name  string
+		fetch func(context.Context) ([]byte, error)
+	}
 
-	// Direct BlockServer / CDN fetch (bypassing MetaServer bandwidth)
+	candidates := make([]fetchCandidate, 0, len(sources)+1)
 	if direct {
-		for _, src := range sources {
-			data, err := f.directGet(ctx, src, hash)
-			if err == nil && aran.BlockHash(data) == hash {
-				return data, nil
+		for _, s := range sources {
+			src := s
+			label := src.Name
+			if strings.TrimSpace(label) == "" {
+				label = string(src.Kind)
 			}
-			if err != nil {
-				lastErr = fmt.Errorf("direct %s: %w", src.Name, err)
+			candidates = append(candidates, fetchCandidate{
+				name: "direct " + label,
+				fetch: func(c context.Context) ([]byte, error) {
+					return f.directGet(c, src, hash)
+				},
+			})
+		}
+	}
+	if proxyOK && f.api != nil {
+		candidates = append(candidates, fetchCandidate{
+			name: "proxy",
+			fetch: func(c context.Context) ([]byte, error) {
+				return f.api.FetchBlockProxy(c, vault, hash)
+			},
+		})
+	}
+	if len(candidates) == 0 {
+		return nil, fmt.Errorf("block %s not found: no block sources available", hash)
+	}
+
+	maxAttempts := f.fetchAttempts()
+	baseDelay := f.retryDelay()
+	dead := make([]bool, len(candidates))
+	var lastErr error
+	hadRetryableFailure := false
+	attemptsRun := 0
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if attempt > 1 {
+			wait := retryBackoff(attempt-1, baseDelay, lastErr)
+			if err := sleepWithContext(ctx, wait); err != nil {
+				return nil, err
+			}
+		}
+		attemptsRun = attempt
+		anyRetryableLeft := false
+
+		for i, cand := range candidates {
+			if dead[i] {
+				continue
 			}
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-		}
-	}
 
-	// Fallback to MetaServer authenticated block proxy
-	if proxyOK && f.api != nil {
-		data, err := f.api.FetchBlockProxy(ctx, vault, hash)
-		if err == nil && aran.BlockHash(data) == hash {
-			return data, nil
+			data, err := cand.fetch(ctx)
+			if err == nil {
+				err = verifyBlockIntegrity(hash, data)
+			}
+			if err == nil {
+				if hadRetryableFailure || attempt > 1 {
+					log.Printf("[aran-client] block %s recovered via %s (attempt %d/%d)", shortHash(hash), cand.name, attempt, maxAttempts)
+					Debugf("block", "block %s recovered via %s (attempt %d/%d)", hash, cand.name, attempt, maxAttempts)
+				}
+				return data, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+
+			lastErr = fmt.Errorf("%s: %w", cand.name, err)
+
+			if !isRetryableErr(ctx, err) {
+				dead[i] = true
+				Debugf("block", "block %s from %s non-retryable error (attempt %d/%d): %v", hash, cand.name, attempt, maxAttempts, err)
+				continue
+			}
+
+			hadRetryableFailure = true
+			anyRetryableLeft = true
+			if errors.Is(err, aran.ErrBlockIntegrity) {
+				log.Printf("[aran-client] block %s integrity mismatch from %s (attempt %d/%d): %v", shortHash(hash), cand.name, attempt, maxAttempts, err)
+			} else if attempt < maxAttempts || i < len(candidates)-1 {
+				log.Printf("[aran-client] block %s fetch from %s failed (attempt %d/%d): %v; retrying", shortHash(hash), cand.name, attempt, maxAttempts, err)
+			}
+			Debugf("block", "block %s from %s failed (attempt %d/%d): %v", hash, cand.name, attempt, maxAttempts, err)
 		}
-		if err != nil {
-			lastErr = fmt.Errorf("proxy: %w", err)
+
+		if !anyRetryableLeft {
+			break
 		}
 	}
 
 	if lastErr != nil {
-		return nil, fmt.Errorf("fetch block %s failed: %w", hash, lastErr)
+		log.Printf("[aran-client] block %s fetch failed after %d attempt(s): %v", shortHash(hash), attemptsRun, lastErr)
+		Debugf("block", "block %s fetch failed after %d attempt(s): %v", hash, attemptsRun, lastErr)
+		return nil, fmt.Errorf("fetch block %s failed after %d attempt(s): %w", hash, attemptsRun, lastErr)
 	}
 	return nil, fmt.Errorf("block %s not found", hash)
 }
@@ -770,9 +906,14 @@ func (f *CachingBlockFetcher) directGet(ctx context.Context, src BlockSourceInfo
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return nil, &httpStatusError{
+			StatusCode: resp.StatusCode,
+			RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+			Message:    strings.TrimSpace(string(snippet)),
+		}
 	}
-	return io.ReadAll(resp.Body)
+	return readBoundedBody(resp.Body, resp.ContentLength, maxBlockTransferBytes)
 }
 
 func (f *CachingBlockFetcher) firstDirectWritable() (BlockSourceInfo, bool) {
@@ -845,7 +986,7 @@ func (f *CachingBlockFetcher) FetchBlockRawForFill(ctx context.Context, hash str
 			lanCtx, lanCancel := context.WithTimeout(ctx, 2*time.Second)
 			lanData, _, lanErr := autoNode.FetchBlockWithSource(lanCtx, hash)
 			lanCancel()
-			if lanErr == nil && len(lanData) > 0 {
+			if lanErr == nil && len(lanData) > 0 && verifyBlockIntegrity(hash, lanData) == nil {
 				return lanData, nil
 			}
 		}
@@ -982,10 +1123,26 @@ func (f *CachingBlockFetcher) UploadBlock(ctx context.Context, ciphertext []byte
 }
 
 func (f *CachingBlockFetcher) uploadBlockRemote(ctx context.Context, vault, hash string, ciphertext []byte) (string, error) {
+	maxAttempts := f.uploadAttempts()
+	baseDelay := f.retryDelay()
+	var lastErr error
+
 	if src, ok := f.firstDirectWritable(); ok {
 		u := strings.TrimRight(src.Endpoint, "/") + "/v1/blocks"
-		req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(ciphertext))
-		if err == nil {
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			if attempt > 1 {
+				if err := sleepWithContext(ctx, retryBackoff(attempt-1, baseDelay, lastErr)); err != nil {
+					return "", err
+				}
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(ciphertext))
+			if err != nil {
+				lastErr = err
+				break
+			}
 			req.Header.Set("Content-Type", "application/octet-stream")
 			if src.APIKey != "" {
 				req.Header.Set("Authorization", "Bearer "+src.APIKey)
@@ -993,15 +1150,38 @@ func (f *CachingBlockFetcher) uploadBlockRemote(ctx context.Context, vault, hash
 			for k, v := range src.ExtraHeaders {
 				req.Header.Set(k, v)
 			}
-			if resp, err := f.httpClient.Do(req); err == nil {
-				defer resp.Body.Close()
+			resp, err := f.httpClient.Do(req)
+			var rawErr error
+			if err != nil {
+				rawErr = err
+				lastErr = fmt.Errorf("direct upload %s: %w", src.Name, err)
+			} else {
+				snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+				_ = resp.Body.Close()
 				if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated {
+					if attempt > 1 {
+						log.Printf("[aran-client] block %s direct upload recovered via %s (attempt %d/%d)", shortHash(hash), src.Name, attempt, maxAttempts)
+					}
 					if f.cache != nil {
 						f.cache.Put(hash, ciphertext)
 					}
 					return hash, nil
 				}
+				rawErr = &httpStatusError{
+					StatusCode: resp.StatusCode,
+					RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+					Message:    strings.TrimSpace(string(snippet)),
+				}
+				lastErr = fmt.Errorf("direct upload %s: %w", src.Name, rawErr)
 			}
+			if !isRetryableErr(ctx, rawErr) || attempt == maxAttempts {
+				break
+			}
+			log.Printf("[aran-client] block %s direct upload via %s failed (attempt %d/%d): %v; retrying", shortHash(hash), src.Name, attempt, maxAttempts, rawErr)
+			Debugf("block", "block %s direct upload failed (attempt %d/%d): %v", hash, attempt, maxAttempts, rawErr)
+		}
+		if lastErr != nil && f.api != nil {
+			log.Printf("[aran-client] block %s direct upload failed (%v); falling back to MetaServer proxy", shortHash(hash), lastErr)
 		}
 	}
 
@@ -1011,17 +1191,41 @@ func (f *CachingBlockFetcher) uploadBlockRemote(ctx context.Context, vault, hash
 			vault = f.vaultSlug
 			f.mu.RUnlock()
 		}
-		got, err := f.api.UploadBlockProxy(ctx, vault, ciphertext)
-		if err != nil {
-			return "", err
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			if attempt > 1 {
+				if err := sleepWithContext(ctx, retryBackoff(attempt-1, baseDelay, lastErr)); err != nil {
+					return "", err
+				}
+			}
+			got, err := f.api.UploadBlockProxy(ctx, vault, ciphertext)
+			if err == nil {
+				if attempt > 1 {
+					log.Printf("[aran-client] block %s proxy upload recovered (attempt %d/%d)", shortHash(hash), attempt, maxAttempts)
+				}
+				if f.cache != nil {
+					f.cache.Put(hash, ciphertext)
+				}
+				if got == "" {
+					got = hash
+				}
+				return got, nil
+			}
+			lastErr = fmt.Errorf("proxy upload: %w", err)
+			if !isRetryableErr(ctx, err) || attempt == maxAttempts {
+				break
+			}
+			log.Printf("[aran-client] block %s proxy upload failed (attempt %d/%d): %v; retrying", shortHash(hash), attempt, maxAttempts, err)
+			Debugf("block", "block %s proxy upload failed (attempt %d/%d): %v", hash, attempt, maxAttempts, err)
 		}
-		if f.cache != nil {
-			f.cache.Put(hash, ciphertext)
-		}
-		if got == "" {
-			got = hash
-		}
-		return got, nil
+		log.Printf("[aran-client] block %s upload failed: %v", shortHash(hash), lastErr)
+		return "", lastErr
+	}
+	if lastErr != nil {
+		log.Printf("[aran-client] block %s upload failed: %v", shortHash(hash), lastErr)
+		return "", lastErr
 	}
 	return "", fmt.Errorf("no writable block source available")
 }
@@ -1118,6 +1322,8 @@ func (f *CachingBlockFetcher) WarmBlockHead(ctx context.Context, hash string) er
 
 	var attempted int
 	var lastErr error
+	maxAttempts := f.fetchAttempts()
+	baseDelay := f.retryDelay()
 	for _, src := range sources {
 		base := strings.TrimRight(strings.TrimSpace(src.Endpoint), "/")
 		if base == "" {
@@ -1137,31 +1343,51 @@ func (f *CachingBlockFetcher) WarmBlockHead(ctx context.Context, hash string) er
 			continue
 		}
 		attempted++
-		req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
-		if err != nil {
-			lastErr = fmt.Errorf("head %s: %w", src.Name, err)
-			continue
-		}
-		if src.APIKey != "" {
-			req.Header.Set("Authorization", "Bearer "+src.APIKey)
-		}
-		for k, v := range src.ExtraHeaders {
-			req.Header.Set(k, v)
-		}
-		resp, err := f.httpClient.Do(req)
-		if err != nil {
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			lastErr = fmt.Errorf("head %s: %w", src.Name, err)
-			continue
+			if attempt > 1 {
+				if err := sleepWithContext(ctx, retryBackoff(attempt-1, baseDelay, lastErr)); err != nil {
+					return err
+				}
+			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
+			if err != nil {
+				lastErr = fmt.Errorf("head %s: %w", src.Name, err)
+				break
+			}
+			if src.APIKey != "" {
+				req.Header.Set("Authorization", "Bearer "+src.APIKey)
+			}
+			for k, v := range src.ExtraHeaders {
+				req.Header.Set(k, v)
+			}
+			resp, err := f.httpClient.Do(req)
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				lastErr = fmt.Errorf("head %s: %w", src.Name, err)
+				if !isRetryableErr(ctx, err) || attempt == maxAttempts {
+					break
+				}
+				continue
+			}
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				return nil
+			}
+			statusErr := &httpStatusError{
+				StatusCode: resp.StatusCode,
+				RetryAfter: parseRetryAfter(resp.Header.Get("Retry-After")),
+			}
+			lastErr = fmt.Errorf("head %s: %w", src.Name, statusErr)
+			if !isRetryableErr(ctx, statusErr) || attempt == maxAttempts {
+				break
+			}
 		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		_ = resp.Body.Close()
-		if resp.StatusCode == http.StatusOK {
-			return nil
-		}
-		lastErr = fmt.Errorf("head %s: HTTP %d", src.Name, resp.StatusCode)
 	}
 	if attempted == 0 {
 		return fmt.Errorf("no direct CDN/BlockServer source configured for HEAD warm-up")
