@@ -73,13 +73,24 @@ type pipeHandle struct {
 }
 
 func (h *pipeHandle) Read(ctx context.Context, offset int64, p []byte) (int, error) {
+	stop := context.AfterFunc(ctx, func() {
+		h.mu.Lock()
+		h.mu.Unlock()
+		h.cond.Broadcast()
+	})
+	defer stop()
+
 	h.mu.Lock()
-	for !h.hasWrite && h.readPos >= len(h.readBuf) && !h.closed {
+	for !h.hasWrite && h.readPos >= len(h.readBuf) && !h.closed && ctx.Err() == nil {
 		h.cond.Wait()
 	}
 	if h.closed {
 		h.mu.Unlock()
 		return 0, io.EOF
+	}
+	if !h.hasWrite && h.readPos >= len(h.readBuf) && ctx.Err() != nil {
+		h.mu.Unlock()
+		return 0, ctx.Err()
 	}
 
 	var data []byte

@@ -31,6 +31,11 @@ func platformMount(ctx context.Context, opts MountOptions) (*MountHandle, error)
 	if mp == "" {
 		mp = platformDefaultMountPoint()
 	}
+	var err error
+	mp, err = validateUnixMountPoint(mp)
+	if err != nil {
+		return nil, err
+	}
 	opts.MountPoint = mp
 	driver := strings.ToLower(strings.TrimSpace(opts.Driver))
 	urlArg := strings.TrimRight(opts.WebDAVURL, "/") + "/"
@@ -68,7 +73,7 @@ func platformMount(ctx context.Context, opts MountOptions) (*MountHandle, error)
 			if opts.ReadOnly {
 				mountOpts += ",ro"
 			}
-			cmd := exec.CommandContext(ctx, "mount", "-t", "davfs", "-o", mountOpts, urlArg, mp)
+			cmd := exec.CommandContext(ctx, "mount", "-t", "davfs", "-o", mountOpts, "--", urlArg, mp)
 			out, mErr := cmd.CombinedOutput()
 			if mErr == nil {
 				return &MountHandle{
@@ -120,15 +125,23 @@ func platformUnmount(mountPoint string) error {
 		mp = platformDefaultMountPoint()
 	}
 	if strings.HasPrefix(mp, "dav://") || strings.HasPrefix(mp, "davs://") {
-		return exec.Command("gio", "mount", "-u", mp).Run()
+		if strings.ContainsAny(mp, "\x00\r\n") {
+			return fmt.Errorf("invalid dav mount URI %q", mp)
+		}
+		return exec.Command("gio", "mount", "-u", "--", mp).Run()
+	}
+	var err error
+	mp, err = validateUnixMountPoint(mp)
+	if err != nil {
+		return err
 	}
 	for _, cmdArgs := range [][]string{
-		{"fusermount3", "-u", mp},
-		{"fusermount3", "-uz", mp},
-		{"fusermount", "-u", mp},
-		{"fusermount", "-uz", mp},
-		{"umount", mp},
-		{"umount", "-l", mp},
+		{"fusermount3", "-u", "--", mp},
+		{"fusermount3", "-uz", "--", mp},
+		{"fusermount", "-u", "--", mp},
+		{"fusermount", "-uz", "--", mp},
+		{"umount", "--", mp},
+		{"umount", "-l", "--", mp},
 	} {
 		if _, err := exec.LookPath(cmdArgs[0]); err == nil {
 			if err := exec.Command(cmdArgs[0], cmdArgs[1:]...).Run(); err == nil {

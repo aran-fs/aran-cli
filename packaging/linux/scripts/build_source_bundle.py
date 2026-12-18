@@ -47,7 +47,7 @@ def export_git_tree(ref: str, dest: Path) -> None:
         tar_path = Path(tf.name)
     try:
         with tarfile.open(tar_path, "r") as archive:
-            archive.extractall(dest)
+            archive.extractall(dest, filter="data")
     finally:
         tar_path.unlink(missing_ok=True)
 

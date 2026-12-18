@@ -38,9 +38,10 @@ export function runAranClient(
 
     for (const sig of signals) {
       const handler = (): void => {
-        if (isWindows && sig === "SIGINT") {
-          // Windows delivers CTRL_C_EVENT directly to the console group;
-          // let the Go binary handle graceful unmount & shutdown without killing the wrapper early.
+        if (sig === "SIGINT" && (isWindows || process.stdin.isTTY)) {
+          // On Windows consoles and POSIX foreground TTYs, Ctrl+C is already
+          // delivered by the OS to the child's process group; avoid double-signaling
+          // so the Go binary can finish graceful unmount & shutdown.
           return;
         }
         try {

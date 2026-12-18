@@ -103,7 +103,16 @@ function syncPackageJson(pkgDir, version) {
   console.log(`[build] Synced ${path.relative(repoRoot, pkgPath)} -> v${version}`);
 }
 
-function buildTarget(target, opts) {
+const SEMVER_RE = /^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$/;
+
+function validateVersion(version) {
+  if (!SEMVER_RE.test(version)) {
+    throw new Error(`Invalid version string: ${JSON.stringify(version)}`);
+  }
+  return version;
+}
+
+function buildTarget(target, opts, version) {
   fs.mkdirSync(binariesDir, { recursive: true });
   const outBin = path.join(binariesDir, target.fileName);
 
@@ -124,7 +133,7 @@ function buildTarget(target, opts) {
     };
     execFileSync(
       "go",
-      ["build", "-trimpath", "-ldflags=-s -w", "-o", outBin, "./cmd/aran-cli"],
+      ["build", "-trimpath", `-ldflags=-s -w -X main.version=${version}`, "-o", outBin, "./cmd/aran-cli"],
       { cwd: repoRoot, env, stdio: "inherit" },
     );
   }
@@ -134,14 +143,19 @@ function buildTarget(target, opts) {
   }
 }
 
-function writeChecksums(targets, outPath) {
-  const lines = [];
+function computeChecksums(targets) {
+  const map = {};
   for (const target of targets) {
     const binPath = path.join(binariesDir, target.fileName);
     if (!fs.existsSync(binPath)) continue;
-    const hash = crypto.createHash("sha256").update(fs.readFileSync(binPath)).digest("hex");
-    lines.push(`${hash}  ${target.fileName}`);
+    map[target.fileName] = crypto.createHash("sha256").update(fs.readFileSync(binPath)).digest("hex");
   }
+  return map;
+}
+
+function writeChecksums(targets, outPath) {
+  const map = computeChecksums(targets);
+  const lines = Object.entries(map).map(([fileName, hash]) => `${hash}  ${fileName}`);
   if (lines.length > 0) {
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
     fs.writeFileSync(outPath, lines.join("\n") + "\n", "utf8");
@@ -149,9 +163,20 @@ function writeChecksums(targets, outPath) {
   }
 }
 
+function writeEmbeddedSlimChecksums(targets, version) {
+  const map = computeChecksums(targets);
+  if (Object.keys(map).length === 0) return;
+  const outPath = path.join(slimPkgDir, "dist", "checksums.json");
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  fs.writeFileSync(outPath, JSON.stringify({ version, sha256: map }, null, 2) + "\n", "utf8");
+  console.log(
+    `[build] Embedded ${Object.keys(map).length} SHA-256 checksum(s) -> ${path.relative(repoRoot, outPath)}`,
+  );
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const version = opts.version || readGoVersion();
+  const version = validateVersion(opts.version || readGoVersion());
 
   compilePackageLauncher(mainPkgDir, "aran-cli.js");
   compilePackageLauncher(slimPkgDir, "aran-cli-slim.js");
@@ -171,8 +196,10 @@ function main() {
   }
 
   for (const target of selected) {
-    buildTarget(target, opts);
+    buildTarget(target, opts, version);
   }
+
+  writeEmbeddedSlimChecksums(selected, version);
 
   if (opts.checksumsOut) {
     writeChecksums(selected, opts.checksumsOut);

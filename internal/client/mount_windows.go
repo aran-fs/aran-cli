@@ -28,20 +28,35 @@ func platformMountHint(webdavURL, mountPoint string) string {
 	return fmt.Sprintf("net use %s %s  (或 rclone mount :webdav: %s --webdav-url %s --webdav-vendor other)", mountPoint, webdavURL, mountPoint, webdavURL)
 }
 
-func normalizeWindowsDrive(mp string) string {
+func isValidWindowsDrive(mp string) bool {
+	return len(mp) == 2 && mp[1] == ':' && mp[0] >= 'A' && mp[0] <= 'Z'
+}
+
+func normalizeWindowsDrive(mp string) (string, error) {
 	mp = strings.TrimSpace(mp)
 	if mp == "" {
-		return platformDefaultMountPoint()
+		return platformDefaultMountPoint(), nil
+	}
+	if strings.ContainsRune(mp, 0) || strings.HasPrefix(mp, "-") || strings.HasPrefix(mp, "/") || strings.HasPrefix(mp, `\\`) {
+		return "", fmt.Errorf("invalid Windows mount point %q", mp)
 	}
 	mp = strings.TrimRight(mp, `\/`)
 	if len(mp) == 1 {
 		mp = strings.ToUpper(mp) + ":"
+	} else if len(mp) == 2 && mp[1] == ':' {
+		mp = strings.ToUpper(mp[:1]) + ":"
 	}
-	return mp
+	if !isValidWindowsDrive(mp) {
+		return "", fmt.Errorf("invalid Windows drive letter %q (expected e.g. Z:)", mp)
+	}
+	return mp, nil
 }
 
 func platformMount(ctx context.Context, opts MountOptions) (*MountHandle, error) {
-	mp := normalizeWindowsDrive(opts.MountPoint)
+	mp, err := normalizeWindowsDrive(opts.MountPoint)
+	if err != nil {
+		return nil, err
+	}
 	opts.MountPoint = mp
 	driver := strings.ToLower(strings.TrimSpace(opts.Driver))
 
@@ -104,7 +119,10 @@ func platformMount(ctx context.Context, opts MountOptions) (*MountHandle, error)
 }
 
 func platformUnmount(mountPoint string) error {
-	mp := normalizeWindowsDrive(mountPoint)
+	mp, err := normalizeWindowsDrive(mountPoint)
+	if err != nil {
+		return err
+	}
 	out, err := exec.Command("net", "use", mp, "/delete", "/y").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("unmount %s: %v (%s)", mp, err, strings.TrimSpace(string(out)))

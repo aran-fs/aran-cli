@@ -32,8 +32,7 @@ on:
         default: true
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
   build-binaries:
@@ -83,12 +82,24 @@ jobs:
           CGO_ENABLED: ${{ matrix.cgo }}
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
+          INPUT_VERSION: ${{ inputs.version }}
+          MATRIX_OUT: ${{ matrix.out }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           mkdir -p dist-bin
-          VER="${{ inputs.version }}"
-          if [ -z "$VER" ]; then VER="${GITHUB_REF_NAME#v}"; fi
-          if [ -z "$VER" ]; then echo "Missing version input" >&2; exit 1; fi
-          go build -trimpath -ldflags="-s -w -X main.version=${VER}" -o "dist-bin/${{ matrix.out }}" ./cmd/aran-cli
+          VER="${INPUT_VERSION#v}"
+          if [ -z "$VER" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then
+              echo "workflow_dispatch without existing_release_tag requires explicit version input" >&2
+              exit 1
+            fi
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid release version: '$VER'" >&2
+            exit 1
+          fi
+          go build -trimpath -ldflags="-s -w -X main.version=${VER}" -o "dist-bin/${MATRIX_OUT}" ./cmd/aran-cli
       - uses: actions/upload-artifact@v4
         with:
           name: bin-${{ matrix.goos }}-${{ matrix.goarch }}
@@ -98,6 +109,9 @@ jobs:
     if: ${{ github.event_name == 'push' || inputs.existing_release_tag == '' }}
     needs: build-binaries
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -111,14 +125,32 @@ jobs:
       - name: Resolve version
         id: ver
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ -n "${{ inputs.version }}" ]; then
-            echo "version=${{ inputs.version }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          VER="${INPUT_VERSION#v}"
+          if [ -z "$VER" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then
+              echo "workflow_dispatch without existing_release_tag requires explicit version input" >&2
+              exit 1
+            fi
+            VER="${GITHUB_REF_NAME#v}"
           fi
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid release version: '$VER'" >&2
+            exit 1
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
       - name: Assemble npm packages & SHA256SUMS
-        run: node npm/scripts/build.mjs --version "${{ steps.ver.outputs.version }}" --prebuilt-dir prebuilt --checksums-out prebuilt/SHA256SUMS.txt
+        env:
+          RELEASE_VER: ${{ steps.ver.outputs.version }}
+        run: node npm/scripts/build.mjs --version "$RELEASE_VER" --prebuilt-dir prebuilt --checksums-out prebuilt/SHA256SUMS.txt
+      - name: Upload SHA256SUMS artifact for downstream packaging jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: prebuilt/SHA256SUMS.txt
       - name: Verify npx smoke test on Linux (fat + slim)
         run: node npm/scripts/verify.mjs
       - name: Create GitHub Release
@@ -157,19 +189,36 @@ jobs:
       - name: Resolve version
         id: ver
         shell: bash
+        env:
+          INPUT_EXISTING_TAG: ${{ inputs.existing_release_tag }}
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ -n "${{ inputs.existing_release_tag }}" ]; then
-            TAG="${{ inputs.existing_release_tag }}"
-            VER="${{ inputs.version }}"
+          if [ -n "$INPUT_EXISTING_TAG" ]; then
+            if ! [[ "$INPUT_EXISTING_TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+              echo "Invalid existing_release_tag: '$INPUT_EXISTING_TAG'" >&2
+              exit 1
+            fi
+            TAG="$INPUT_EXISTING_TAG"
+            VER="${INPUT_VERSION#v}"
             if [ -z "$VER" ]; then VER="${TAG#v}"; fi
-          elif [ -n "${{ inputs.version }}" ]; then
-            VER="${{ inputs.version }}"
+          elif [ -n "$INPUT_VERSION" ]; then
+            VER="${INPUT_VERSION#v}"
           else
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then
+              echo "workflow_dispatch requires version or existing_release_tag" >&2
+              exit 1
+            fi
             VER="${GITHUB_REF_NAME#v}"
           fi
-          VER="${VER#v}"
-          if [ -z "$VER" ]; then echo "Could not resolve version" >&2; exit 1; fi
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid release version: '$VER'" >&2
+            exit 1
+          fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          if [ -n "$INPUT_EXISTING_TAG" ]; then
+            echo "tag=${INPUT_EXISTING_TAG}" >> "$GITHUB_OUTPUT"
+          fi
       - name: Download newly built binaries
         if: ${{ github.event_name == 'push' || inputs.existing_release_tag == '' }}
         uses: actions/download-artifact@v4
@@ -180,26 +229,31 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.existing_release_tag != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
         run: |
           mkdir -p prebuilt
-          gh release download "${{ inputs.existing_release_tag }}" --dir prebuilt
+          gh release download "$RELEASE_TAG" --dir prebuilt
       - name: Build 6 platform wheels for PyPI / uvx
         shell: bash
+        env:
+          RELEASE_VER: ${{ steps.ver.outputs.version }}
         run: |
-          CHECKSUM_ARG=()
-          if [ -f prebuilt/SHA256SUMS.txt ]; then
-            CHECKSUM_ARG=(--checksums prebuilt/SHA256SUMS.txt)
+          if [ ! -f prebuilt/SHA256SUMS.txt ]; then
+            echo "Missing prebuilt/SHA256SUMS.txt; refusing to build unverified wheels." >&2
+            exit 1
           fi
           python3 python/scripts/build_wheels.py \
-            --version "${{ steps.ver.outputs.version }}" \
+            --version "$RELEASE_VER" \
             --prebuilt-dir prebuilt \
-            "${CHECKSUM_ARG[@]}" \
+            --checksums prebuilt/SHA256SUMS.txt \
             --out-dir python/dist
       - name: Verify wheels & uvx smoke test on Linux
+        env:
+          RELEASE_VER: ${{ steps.ver.outputs.version }}
         run: |
           python3 python/scripts/verify_wheels.py \
             --dist-dir python/dist \
-            --version "${{ steps.ver.outputs.version }}" \
+            --version "$RELEASE_VER" \
             --require-uvx
       - name: Publish wheels to PyPI (OIDC Trusted Publishing)
         uses: pypa/gh-action-pypi-publish@release/v1
@@ -228,32 +282,49 @@ jobs:
       - name: Resolve version & tag
         id: ver
         shell: bash
+        env:
+          INPUT_EXISTING_TAG: ${{ inputs.existing_release_tag }}
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ -n "${{ inputs.existing_release_tag }}" ]; then
-            TAG="${{ inputs.existing_release_tag }}"
-            VER="${{ inputs.version }}"
+          if [ -n "$INPUT_EXISTING_TAG" ]; then
+            TAG="$INPUT_EXISTING_TAG"
+            VER="${INPUT_VERSION#v}"
             if [ -z "$VER" ]; then VER="${TAG#v}"; fi
-          elif [ -n "${{ inputs.version }}" ]; then
-            VER="${{ inputs.version }}"
-            TAG="v${VER#v}"
+          elif [ -n "$INPUT_VERSION" ]; then
+            VER="${INPUT_VERSION#v}"
+            TAG="v${VER}"
           else
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then
+              echo "workflow_dispatch requires version or existing_release_tag" >&2
+              exit 1
+            fi
             VER="${GITHUB_REF_NAME#v}"
             TAG="${GITHUB_REF_NAME}"
           fi
-          VER="${VER#v}"
-          if [ -z "$VER" ]; then echo "Could not resolve version" >&2; exit 1; fi
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid release version: '$VER'" >&2
+            exit 1
+          fi
+          if ! [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid release tag: '$TAG'" >&2
+            exit 1
+          fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
       - name: Download SHA256SUMS.txt from GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
         run: |
           mkdir -p prebuilt
-          gh release download "${{ steps.ver.outputs.tag }}" --pattern "SHA256SUMS.txt" --dir prebuilt
+          gh release download "$RELEASE_TAG" --pattern "SHA256SUMS.txt" --dir prebuilt
       - name: Generate Formula/aran-cli.rb
+        env:
+          RELEASE_VER: ${{ steps.ver.outputs.version }}
         run: |
           python3 homebrew/scripts/generate_formula.py \
-            --version "${{ steps.ver.outputs.version }}" \
+            --version "$RELEASE_VER" \
             --checksums prebuilt/SHA256SUMS.txt \
             --out homebrew/Formula/aran-cli.rb
       - uses: actions/upload-artifact@v4
@@ -263,12 +334,14 @@ jobs:
       - name: Push Formula to aran-fs/homebrew-tap
         env:
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_VER: ${{ steps.ver.outputs.version }}
         run: |
           if [ -z "$TAP_TOKEN" ]; then
             echo "::notice::HOMEBREW_TAP_TOKEN secret is not configured; skipped direct push to aran-fs/homebrew-tap (the tap's sync.yml workflow will sync automatically)."
             exit 0
           fi
-          git clone "https://x-access-token:${TAP_TOKEN}@github.com/aran-fs/homebrew-tap.git" tap-repo
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$TAP_TOKEN" | base64 -w0)"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" clone https://github.com/aran-fs/homebrew-tap.git tap-repo
           mkdir -p tap-repo/Formula
           cp homebrew/Formula/aran-cli.rb tap-repo/Formula/aran-cli.rb
           cd tap-repo
@@ -279,8 +352,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add Formula/aran-cli.rb
-          git commit -m "chore(aran-cli): update formula to v${{ steps.ver.outputs.version }}"
-          git push origin HEAD:main
+          git commit -m "chore(aran-cli): update formula to v${RELEASE_VER}"
+          git -c "http.https://github.com/.extraheader=${AUTH_HEADER}" push origin HEAD:main
 
   publish-linux-packages:
     needs: [build-binaries, release-and-publish]
@@ -311,20 +384,34 @@ jobs:
       - name: Resolve version & tag
         id: ver
         shell: bash
+        env:
+          INPUT_EXISTING_TAG: ${{ inputs.existing_release_tag }}
+          INPUT_VERSION: ${{ inputs.version }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
-          if [ -n "${{ inputs.existing_release_tag }}" ]; then
-            TAG="${{ inputs.existing_release_tag }}"
-            VER="${{ inputs.version }}"
+          if [ -n "$INPUT_EXISTING_TAG" ]; then
+            TAG="$INPUT_EXISTING_TAG"
+            VER="${INPUT_VERSION#v}"
             if [ -z "$VER" ]; then VER="${TAG#v}"; fi
-          elif [ -n "${{ inputs.version }}" ]; then
-            VER="${{ inputs.version }}"
-            TAG="v${VER#v}"
+          elif [ -n "$INPUT_VERSION" ]; then
+            VER="${INPUT_VERSION#v}"
+            TAG="v${VER}"
           else
+            if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "${GITHUB_REF_TYPE:-}" != "tag" ]; then
+              echo "workflow_dispatch requires version or existing_release_tag" >&2
+              exit 1
+            fi
             VER="${GITHUB_REF_NAME#v}"
             TAG="${GITHUB_REF_NAME}"
           fi
-          VER="${VER#v}"
-          if [ -z "$VER" ]; then echo "Could not resolve version" >&2; exit 1; fi
+          if ! [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid release version: '$VER'" >&2
+            exit 1
+          fi
+          if ! [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$ ]]; then
+            echo "Invalid release tag: '$TAG'" >&2
+            exit 1
+          fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
       - name: Download newly built binaries
@@ -337,46 +424,63 @@ jobs:
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.existing_release_tag != '' }}
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
         run: |
           mkdir -p prebuilt
-          gh release download "${{ steps.ver.outputs.tag }}" \
+          gh release download "$RELEASE_TAG" \
             --pattern "aran-client-linux-*" \
             --pattern "SHA256SUMS.txt" \
             --dir prebuilt
       - name: Build & verify .deb and .rpm packages (amd64 + arm64)
         shell: bash
+        env:
+          RELEASE_VER: ${{ steps.ver.outputs.version }}
         run: |
-          CHECKSUM_ARG=()
-          if [ -f prebuilt/SHA256SUMS.txt ]; then
-            CHECKSUM_ARG=(--checksums prebuilt/SHA256SUMS.txt)
+          if [ ! -f prebuilt/SHA256SUMS.txt ]; then
+            echo "Missing prebuilt/SHA256SUMS.txt; refusing to package unverified binaries." >&2
+            exit 1
           fi
           python3 packaging/linux/scripts/build_packages.py \
-            --version "${{ steps.ver.outputs.version }}" \
+            --version "$RELEASE_VER" \
             --prebuilt-dir prebuilt \
-            "${CHECKSUM_ARG[@]}" \
+            --checksums prebuilt/SHA256SUMS.txt \
             --out-dir packaging/linux/dist
           python3 packaging/linux/scripts/verify_packages.py \
             --dist-dir packaging/linux/dist \
-            --version "${{ steps.ver.outputs.version }}"
+            --version "$RELEASE_VER"
           sudo apt-get install -y ./packaging/linux/dist/aran-cli_*_amd64.deb
           aran-cli --version
           aran-client --version
       - name: Build offline vendored source bundles (.orig.tar.gz, .dsc, .src.rpm)
+        env:
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+          RELEASE_VER: ${{ steps.ver.outputs.version }}
         run: |
           python3 packaging/linux/scripts/build_source_bundle.py \
-            --ref "${{ steps.ver.outputs.tag }}" \
-            --version "${{ steps.ver.outputs.version }}" \
+            --ref "$RELEASE_TAG" \
+            --version "$RELEASE_VER" \
             --out-dir packaging/linux/dist-src
           ls -lh packaging/linux/dist-src/
       - name: Upload Linux packages & source bundles to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
         run: |
-          gh release upload "${{ steps.ver.outputs.tag }}" \
-            packaging/linux/dist/*.deb \
-            packaging/linux/dist/*.rpm \
-            packaging/linux/dist-src/*.src.rpm \
-            packaging/linux/dist-src/*.orig.tar.gz \
-            packaging/linux/dist-src/*.dsc \
-            packaging/linux/dist-src/*.debian.tar.* \
+          shopt -s nullglob
+          FILES=(
+            packaging/linux/dist/*.deb
+            packaging/linux/dist/*.rpm
+            packaging/linux/dist-src/*.src.rpm
+            packaging/linux/dist-src/*.orig.tar.gz
+            packaging/linux/dist-src/*.dsc
+            packaging/linux/dist-src/*.debian.tar.*
+          )
+          (
+            for f in "${FILES[@]}"; do
+              printf '%s  %s\n' "$(sha256sum "$f" | awk '{print $1}')" "$(basename "$f")"
+            done
+          ) > packaging/linux/SHA256SUMS-linux-packages.txt
+          gh release upload "$RELEASE_TAG" \
+            "${FILES[@]}" \
+            packaging/linux/SHA256SUMS-linux-packages.txt \
             --clobber

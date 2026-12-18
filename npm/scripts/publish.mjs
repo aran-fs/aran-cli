@@ -38,6 +38,20 @@ function parseArgs(argv) {
   return opts;
 }
 
+function resolveNpmTool() {
+  if (process.platform !== "win32") {
+    return { cmd: "npm", prefix: [] };
+  }
+  const nodeDir = path.dirname(process.execPath);
+  const script = path.join(nodeDir, "node_modules", "npm", "bin", "npm-cli.js");
+  if (fs.existsSync(script)) {
+    return { cmd: process.execPath, prefix: [script] };
+  }
+  throw new Error(
+    `Could not locate npm-cli.js next to ${process.execPath}; refusing to invoke npm.cmd via cmd.exe shell.`,
+  );
+}
+
 function publishOne(pkgDir, opts) {
   const pkg = JSON.parse(fs.readFileSync(path.join(pkgDir, "package.json"), "utf8"));
   const args = ["publish", "--access", "public", "--registry", opts.registry];
@@ -47,8 +61,8 @@ function publishOne(pkgDir, opts) {
   if (opts.provenance) args.push("--provenance");
 
   console.log(`\n[publish] ${pkg.name}@${pkg.version} (${opts.dryRun ? "dry-run" : opts.registry})`);
-  const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
-  execFileSync(npmCmd, args, { cwd: pkgDir, stdio: "inherit", shell: process.platform === "win32" });
+  const { cmd, prefix } = resolveNpmTool();
+  execFileSync(cmd, [...prefix, ...args], { cwd: pkgDir, stdio: "inherit" });
 }
 
 function main() {

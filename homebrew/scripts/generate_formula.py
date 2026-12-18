@@ -30,16 +30,23 @@ def parse_checksums(path: Path) -> dict[str, str]:
     return sums
 
 
+SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z]+)*$")
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
 def render_formula(version: str, sums: dict[str, str], repo: str = "aran-fs/aran-cli") -> str:
     ver = version.strip().lstrip("v")
-    if not ver:
-        raise ValueError("Version must not be empty")
+    if not SEMVER_RE.fullmatch(ver):
+        raise ValueError(f"Invalid release version: {version!r}")
+    repo_clean = repo.strip()
+    if not REPO_RE.fullmatch(repo_clean):
+        raise ValueError(f"Invalid GitHub repository slug: {repo!r}")
 
     missing = [name for name in REQUIRED_BINARIES if name not in sums]
     if missing:
         raise RuntimeError(f"Missing required SHA-256 entries: {', '.join(missing)}")
 
-    base_url = f"https://github.com/{repo}/releases/download/v{ver}"
+    base_url = f"https://github.com/{repo_clean}/releases/download/v{ver}"
     return f'''class AranCli < Formula
   desc "Local cache client for Aran MetaServer (WebDAV, SMB2, NFSv3, P2P, tray)"
   homepage "https://aran.ivjn.us"

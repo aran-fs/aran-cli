@@ -68,7 +68,10 @@ func (c *conn) handleChangeNotify(ctx context.Context, msg []byte, hdr *wire.Hea
 		return wire.StatusInvalidHandle, false
 	}
 
-	op := c.registerPending(hdr.MessageId)
+	op := c.registerPending(hdr.MessageId, req.FileId)
+	if op == nil {
+		return wire.StatusInsufficientResources, false
+	}
 	c.out = append(c.out, c.buildAsyncInterim(hdr, op.asyncID)...)
 
 	var signKey []byte

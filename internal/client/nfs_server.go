@@ -21,6 +21,7 @@ import (
 	nfshelper "github.com/willscott/go-nfs/helpers"
 
 	"github.com/aran-fs/aran-core/aran"
+	"github.com/aran-fs/aran-core/protocol"
 )
 
 // NFSStatus reports live status of the embedded pure-Go NFSv3 server.
@@ -58,6 +59,14 @@ func NewNFSServer(local *LocalServer, listenAddr string) *NFSServer {
 }
 
 func (s *NFSServer) Start() error {
+	host := extractHostOnly(s.addr)
+	if !isLoopbackHost(host) && strings.TrimSpace(os.Getenv("ARAN_ALLOW_NONLOOPBACK_NFS")) != "1" {
+		err := fmt.Errorf("refusing unauthenticated NFSv3 listener on non-loopback address %q (bind 127.0.0.1 or set ARAN_ALLOW_NONLOOPBACK_NFS=1 on a trusted LAN)", s.addr)
+		s.mu.Lock()
+		s.lastErr = err.Error()
+		s.mu.Unlock()
+		return err
+	}
 	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
 		s.mu.Lock()
@@ -69,9 +78,10 @@ func (s *NFSServer) Start() error {
 	s.addr = ln.Addr().String()
 
 	bfs := &aranBillyFS{
-		srv:  s.local,
-		dav:  &localWebDAVFS{srv: s.local, rawMode: false},
-		root: "/",
+		srv:        s.local,
+		dav:        &localWebDAVFS{srv: s.local, rawMode: false},
+		root:       "/",
+		writeLocks: &[256]sync.Mutex{},
 	}
 	handler := nfshelper.NewCachingHandler(nfshelper.NewNullAuthHandler(bfs), 2048)
 
@@ -148,22 +158,55 @@ func nfsMountHint(listenAddr string) string {
 // --- go-billy Filesystem Adapter for NFSv3 ---
 
 type aranBillyFS struct {
-	srv  *LocalServer
-	dav  *localWebDAVFS
-	root string
+	srv        *LocalServer
+	dav        *localWebDAVFS
+	root       string
+	writeLocks *[256]sync.Mutex
 }
 
 var _ billy.Filesystem = (*aranBillyFS)(nil)
 
+func (fs *aranBillyFS) lockForWrite(vault, logical string) *sync.Mutex {
+	if fs.writeLocks == nil {
+		return nil
+	}
+	var h uint32 = 2166136261
+	for i := 0; i < len(vault); i++ {
+		h ^= uint32(vault[i])
+		h *= 16777619
+	}
+	h ^= '|'
+	h *= 16777619
+	for i := 0; i < len(logical); i++ {
+		h ^= uint32(logical[i])
+		h *= 16777619
+	}
+	mu := &fs.writeLocks[h%uint32(len(fs.writeLocks))]
+	mu.Lock()
+	return mu
+}
+
 func (fs *aranBillyFS) resolve(p string) string {
 	s := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
-	if s == "" || s == "." || s == "/" {
+	if s == "" || s == "." || s == "/" || strings.ContainsRune(s, 0) {
 		return fs.root
 	}
-	if strings.HasPrefix(s, "/") {
-		return path.Clean(path.Join(fs.root, s))
+	// Normalize sub-path first so ".." cannot escape fs.root when chrooted.
+	cleanRel, err := protocol.NormalizePath("/" + strings.TrimLeft(s, "/"))
+	if err != nil {
+		return fs.root
 	}
-	return path.Clean(path.Join(fs.root, s))
+	if fs.root == "/" || fs.root == "" {
+		return cleanRel
+	}
+	if cleanRel == "/" {
+		return fs.root
+	}
+	joined := path.Clean(fs.root + cleanRel)
+	if joined != fs.root && !strings.HasPrefix(joined, fs.root+"/") {
+		return fs.root
+	}
+	return joined
 }
 
 func (fs *aranBillyFS) Join(elem ...string) string {
@@ -173,7 +216,7 @@ func (fs *aranBillyFS) Join(elem ...string) string {
 func (fs *aranBillyFS) Root() string { return fs.root }
 
 func (fs *aranBillyFS) Chroot(p string) (billy.Filesystem, error) {
-	return &aranBillyFS{srv: fs.srv, dav: fs.dav, root: fs.resolve(p)}, nil
+	return &aranBillyFS{srv: fs.srv, dav: fs.dav, root: fs.resolve(p), writeLocks: fs.writeLocks}, nil
 }
 
 func (fs *aranBillyFS) Stat(filename string) (os.FileInfo, error) {
@@ -240,29 +283,53 @@ func (fs *aranBillyFS) OpenFile(filename string, flag int, _ os.FileMode) (billy
 	isWrite := flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC|os.O_APPEND) != 0
 
 	if isWrite {
-		if !fs.srv.allowWrite {
+		if !fs.srv.AllowWrite() {
 			return nil, os.ErrPermission
 		}
+		if p == "/" {
+			return nil, os.ErrInvalid
+		}
+		capturedVault := fs.srv.VaultSlug()
+		// Serialize concurrent NFS WRITE open-seed-write-close cycles on the same path to prevent lost updates.
+		pathMu := fs.lockForWrite(capturedVault, p)
+		releaseLock := func() {
+			if pathMu != nil {
+				pathMu.Unlock()
+			}
+		}
+
 		tmp, err := os.CreateTemp("", "aran-nfs-upload-*")
 		if err != nil {
+			releaseLock()
 			return nil, err
 		}
-		if flag&os.O_TRUNC == 0 {
-			existing, lookupErr := fs.dav.lookupNode(context.Background(), p)
-			if lookupErr != nil {
-				if !errors.Is(lookupErr, os.ErrNotExist) && !errors.Is(lookupErr, ErrNotFound) {
-					name := tmp.Name()
-					_ = tmp.Close()
-					_ = os.Remove(name)
-					log.Printf("[aran-client] NFS open-write lookup failed for %s: %v", p, lookupErr)
-					return nil, lookupErr
-				}
-			} else if !existing.IsDir {
-				r, openErr := fs.srv.openDecryptedReader(context.Background(), existing)
+		existedBefore := false
+		existing, lookupErr := fs.dav.lookupNode(context.Background(), p)
+		if lookupErr != nil {
+			if !errors.Is(lookupErr, os.ErrNotExist) && !errors.Is(lookupErr, ErrNotFound) {
+				name := tmp.Name()
+				_ = tmp.Close()
+				_ = os.Remove(name)
+				releaseLock()
+				log.Printf("[aran-client] NFS open-write lookup failed for %s: %v", p, lookupErr)
+				return nil, lookupErr
+			}
+		} else if existing != nil {
+			if existing.IsDir {
+				name := tmp.Name()
+				_ = tmp.Close()
+				_ = os.Remove(name)
+				releaseLock()
+				return nil, os.ErrInvalid
+			}
+			existedBefore = true
+			if flag&os.O_TRUNC == 0 {
+				r, openErr := fs.srv.openDecryptedReaderForVault(context.Background(), capturedVault, existing)
 				if openErr != nil {
 					name := tmp.Name()
 					_ = tmp.Close()
 					_ = os.Remove(name)
+					releaseLock()
 					log.Printf("[aran-client] NFS open-write reader failed for %s: %v", p, openErr)
 					return nil, openErr
 				}
@@ -272,6 +339,7 @@ func (fs *aranBillyFS) OpenFile(filename string, flag int, _ os.FileMode) (billy
 					name := tmp.Name()
 					_ = tmp.Close()
 					_ = os.Remove(name)
+					releaseLock()
 					log.Printf("[aran-client] NFS open-write seed copy failed for %s (aborted to prevent truncation): %v", p, copyErr)
 					return nil, copyErr
 				}
@@ -280,16 +348,20 @@ func (fs *aranBillyFS) OpenFile(filename string, flag int, _ os.FileMode) (billy
 						name := tmp.Name()
 						_ = tmp.Close()
 						_ = os.Remove(name)
+						releaseLock()
 						return nil, seekErr
 					}
 				}
 			}
 		}
+		initialDirty := (!existedBefore && flag&os.O_CREATE != 0) || (flag&os.O_TRUNC != 0)
 		return &aranBillyFile{
-			fs:      fs,
-			name:    p,
-			tmp:     tmp,
-			dirty:   flag&(os.O_CREATE|os.O_TRUNC) != 0,
+			fs:     fs,
+			vault:  capturedVault,
+			name:   p,
+			tmp:    tmp,
+			pathMu: pathMu,
+			dirty:  initialDirty,
 		}, nil
 	}
 
@@ -335,10 +407,12 @@ func (w *nfsFileInfoWrapper) Sys() any {
 type aranBillyFile struct {
 	mu     sync.Mutex
 	fs     *aranBillyFS
+	vault  string
 	name   string
 	node   TreeNode
 	r      *aran.Reader
 	tmp    *os.File
+	pathMu *sync.Mutex
 	dirty  bool
 	closed bool
 }
@@ -447,9 +521,15 @@ func (f *aranBillyFile) Close() error {
 	f.r = nil
 	tmp := f.tmp
 	dirty := f.dirty
+	vault := f.vault
+	pathMu := f.pathMu
 	f.tmp = nil
+	f.pathMu = nil
 	f.mu.Unlock()
 
+	if pathMu != nil {
+		defer pathMu.Unlock()
+	}
 	if r != nil {
 		_ = r.Close()
 	}
@@ -458,6 +538,7 @@ func (f *aranBillyFile) Close() error {
 			lw := &localWriteFile{
 				fs:          f.fs.dav,
 				ctx:         context.Background(),
+				vault:       vault,
 				logical:     f.name,
 				tmp:         tmp,
 				expectedLen: -1,

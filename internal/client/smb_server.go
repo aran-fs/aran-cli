@@ -79,6 +79,16 @@ func NewSMBServer(local *LocalServer, listenAddr, user, pass string) *SMBServer 
 }
 
 func (s *SMBServer) Start() error {
+	isLoopback := isLoopbackHost(extractHostOnly(s.addr))
+	hasCreds := s.user != "" && s.pass != ""
+	if !isLoopback && !hasCreds {
+		err := fmt.Errorf("refusing anonymous guest SMB listener on non-loopback address %q: configure smb_user and smb_pass first", s.addr)
+		s.mu.Lock()
+		s.lastErr = err.Error()
+		s.mu.Unlock()
+		return err
+	}
+
 	ln, err := net.Listen("tcp", s.addr)
 	if err != nil {
 		s.mu.Lock()
@@ -122,13 +132,17 @@ func (s *SMBServer) Start() error {
 		Level: slog.LevelWarn,
 	}))
 
-	srv, err := smbserver.New(
+	smbOpts := []smbserver.Option{
 		smbserver.WithAddr(actualAddr),
 		smbserver.WithShares(shares...),
 		smbserver.WithHiddenShares(vfs.NewDiskShare("aran-raw", rawBackend)),
 		smbserver.WithAuth(authFactory),
 		smbserver.WithLogger(smbLogger),
-	)
+	}
+	if !isLoopback && hasCreds {
+		smbOpts = append(smbOpts, smbserver.WithEncryptionRequired())
+	}
+	srv, err := smbserver.New(smbOpts...)
 	if err != nil {
 		_ = ln.Close()
 		s.mu.Lock()
@@ -143,11 +157,13 @@ func (s *SMBServer) Start() error {
 	s.addr = actualAddr
 
 	var mdnsSvc string
-	if adv, advErr := startSMBMDNS(actualAddr); advErr == nil && adv != nil {
-		s.mdns = adv
-		mdnsSvc = adv.ServiceName()
-	} else if advErr != nil {
-		log.Printf("[aran-client] SMB mDNS discovery disabled: %v", advErr)
+	if hasCreds {
+		if adv, advErr := startSMBMDNS(actualAddr); advErr == nil && adv != nil {
+			s.mdns = adv
+			mdnsSvc = adv.ServiceName()
+		} else if advErr != nil {
+			log.Printf("[aran-client] SMB mDNS discovery disabled: %v", advErr)
+		}
 	}
 
 	s.mu.Lock()
@@ -528,7 +544,7 @@ func (b *smbAranBackend) newReadHandle(rt smbRoute, vault string, node TreeNode,
 }
 
 func (b *smbAranBackend) openWriteHandle(_ context.Context, rt smbRoute, vault, smbPath string, isNew bool, existing *TreeNode) (*smbAranHandle, error) {
-	if !b.srv.allowWrite {
+	if !b.srv.AllowWrite() {
 		return nil, os.ErrPermission
 	}
 	if rt.isVirtualRawRoot || rt.subPath == "/" {
@@ -598,7 +614,7 @@ func (h *smbAranHandle) WasCreated() bool {
 }
 
 func (h *smbAranHandle) RemoveHandle(ctx context.Context) error {
-	if !h.b.srv.allowWrite {
+	if !h.b.srv.AllowWrite() {
 		return os.ErrPermission
 	}
 	h.mu.Lock()
@@ -645,10 +661,13 @@ func (h *smbAranHandle) ensureReaderLocked(ctx context.Context) error {
 }
 
 func (h *smbAranHandle) ensureWritableLocked(ctx context.Context) error {
+	if h.closed {
+		return os.ErrClosed
+	}
 	if h.tmp != nil {
 		return nil
 	}
-	if !h.b.srv.allowWrite || h.isDir || h.isVirtualRawRoot {
+	if !h.b.srv.AllowWrite() || h.isDir || h.isVirtualRawRoot {
 		return os.ErrPermission
 	}
 	tmp, err := os.CreateTemp("", "aran-smb-rw-*")
@@ -690,6 +709,10 @@ func (h *smbAranHandle) Read(ctx context.Context, offset int64, p []byte) (int, 
 		return 0, wire.NewNTError(wire.StatusFileIsADirectory)
 	}
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return 0, os.ErrClosed
+	}
 	if h.tmp != nil {
 		tmp := h.tmp
 		h.mu.Unlock()
@@ -723,6 +746,9 @@ func (h *smbAranHandle) Write(ctx context.Context, offset int64, p []byte) (int,
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.closed {
+		return 0, os.ErrClosed
+	}
 	if err := h.ensureWritableLocked(ctx); err != nil {
 		return 0, err
 	}
@@ -739,7 +765,7 @@ func (h *smbAranHandle) Stat(_ context.Context) (vfs.FileInfo, error) {
 	if h.isVirtualRawRoot {
 		now := time.Now().UTC()
 		attr := smbAttrDirectory
-		if !h.b.srv.allowWrite {
+		if !h.b.srv.AllowWrite() {
 			attr |= smbAttrReadOnly
 		}
 		return vfs.FileInfo{
@@ -774,7 +800,7 @@ func (h *smbAranHandle) Stat(_ context.Context) (vfs.FileInfo, error) {
 			ChangeTime:   mod,
 		}, nil
 	}
-	return treeNodeToSMBInfo(&h.node, h.rawMode, h.b.srv.allowWrite), nil
+	return treeNodeToSMBInfo(&h.node, h.rawMode, h.b.srv.AllowWrite()), nil
 }
 
 func (h *smbAranHandle) Enumerate(ctx context.Context, pattern string) iter.Seq2[vfs.FileInfo, error] {
@@ -799,7 +825,7 @@ func (h *smbAranHandle) Enumerate(ctx context.Context, pattern string) iter.Seq2
 			if matchSMBPattern(pattern, "raw") {
 				now := time.Now().UTC()
 				attr := smbAttrDirectory
-				if !h.b.srv.allowWrite {
+				if !h.b.srv.AllowWrite() {
 					attr |= smbAttrReadOnly
 				}
 				rawFI := vfs.FileInfo{
@@ -821,7 +847,7 @@ func (h *smbAranHandle) Enumerate(ctx context.Context, pattern string) iter.Seq2
 			if injectRaw && strings.EqualFold(entries[i].Name, "raw") {
 				continue
 			}
-			fi := treeNodeToSMBInfo(&entries[i], rawMode, h.b.srv.allowWrite)
+			fi := treeNodeToSMBInfo(&entries[i], rawMode, h.b.srv.AllowWrite())
 			if !matchSMBPattern(pattern, fi.Name) {
 				continue
 			}
@@ -850,7 +876,7 @@ func (h *smbAranHandle) existsRemoteUncached(ctx context.Context, vault, logical
 }
 
 func (h *smbAranHandle) Rename(ctx context.Context, newPath string, replaceIfExists bool) error {
-	if !h.b.srv.allowWrite || h.isVirtualRawRoot {
+	if !h.b.srv.AllowWrite() || h.isVirtualRawRoot {
 		return os.ErrPermission
 	}
 	cleanedNew := cleanSMBPath(newPath)
@@ -951,8 +977,15 @@ func (h *smbAranHandle) SetInfo(ctx context.Context, info *vfs.SetInfoRequest) e
 		return nil
 	}
 	if info.EndOfFile != nil {
+		const maxSMBEndOfFile = int64(16) << 30 // 16 GiB safety cap against sparse truncation DoS
+		if *info.EndOfFile < 0 || *info.EndOfFile > maxSMBEndOfFile {
+			return os.ErrInvalid
+		}
 		h.mu.Lock()
 		defer h.mu.Unlock()
+		if h.closed {
+			return os.ErrClosed
+		}
 		if err := h.ensureWritableLocked(ctx); err != nil {
 			return err
 		}

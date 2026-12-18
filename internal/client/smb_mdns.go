@@ -202,8 +202,9 @@ func (a *smbMDNSAdvertiser) handlePacket(c *net.UDPConn, mcastAddr, src *net.UDP
 		// Response packet, ignore.
 		return
 	}
+	const maxMDNSQuestions = 32
 	qdCount := int(binary.BigEndian.Uint16(pkt[4:6]))
-	if qdCount == 0 {
+	if qdCount == 0 || qdCount > maxMDNSQuestions {
 		return
 	}
 	txID := binary.BigEndian.Uint16(pkt[0:2])
@@ -255,8 +256,14 @@ func (a *smbMDNSAdvertiser) handlePacket(c *net.UDPConn, mcastAddr, src *net.UDP
 	// RFC 6762 section 6.7: legacy unicast queries (src port != 5353) must echo
 	// the question section, clear the cache-flush bit, and cap TTL to 10s.
 	if src != nil && src.Port != mdnsMulticastPort {
+		const maxUnicastPayload = 1472
+		if off-12 > 512 {
+			return
+		}
 		resp := a.buildLegacyUnicastResponse(txID, uint16(parsedQuestions), pkt[12:off], wantMeta, wantPTR, wantSRVTXT, wantA)
-		_, _ = c.WriteToUDP(resp, src)
+		if len(resp) <= maxUnicastPayload {
+			_, _ = c.WriteToUDP(resp, src)
+		}
 		return
 	}
 
@@ -351,10 +358,12 @@ func encodeDNSName(fqdn string) []byte {
 }
 
 func parseDNSName(pkt []byte, offset int) (string, int, bool) {
+	const maxDNSNameLen = 255
 	var labels []string
 	cur := offset
 	nextOff := -1
 	jumps := 0
+	totalLen := 0
 	for {
 		if cur >= len(pkt) {
 			return "", 0, false
@@ -375,13 +384,18 @@ func parseDNSName(pkt []byte, offset int) (string, int, bool) {
 				nextOff = cur + 2
 			}
 			jumps++
-			if jumps > 16 || ptr >= len(pkt) {
+			// RFC 1035 compression pointers must strictly point backwards to prior occurrences.
+			if jumps > 16 || ptr >= cur || ptr >= len(pkt) {
 				return "", 0, false
 			}
 			cur = ptr
 			continue
 		}
 		if l > 63 || cur+1+l > len(pkt) {
+			return "", 0, false
+		}
+		totalLen += l + 1
+		if totalLen > maxDNSNameLen {
 			return "", 0, false
 		}
 		labels = append(labels, string(pkt[cur+1:cur+1+l]))

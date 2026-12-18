@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -41,6 +42,7 @@ type Manager struct {
 
 	mu          sync.RWMutex
 	mountOpMu   sync.Mutex
+	closed      bool
 	mountBusy   bool
 	localSrv    *LocalServer
 	syncCancel  context.CancelFunc
@@ -110,9 +112,17 @@ func (m *Manager) StartSync(parent context.Context) {
 	m.mu.Unlock()
 }
 
-// Shutdown cleanly unmounts any active OS mount, stops P2P node, and stops background sync.
-func (m *Manager) Shutdown() {
+// resetSession cleanly unmounts any active OS mount, cancels background jobs, and closes LocalServer.
+// When markClosed is true, no subsequent MountLocal or apiLogin may re-open resources.
+func (m *Manager) resetSession(markClosed bool) {
+	m.cancelWarmJob(false)
+	m.cancelCompactJob(false)
+
+	m.mountOpMu.Lock()
 	m.mu.Lock()
+	if markClosed {
+		m.closed = true
+	}
 	if m.syncCancel != nil {
 		m.syncCancel()
 		m.syncCancel = nil
@@ -120,15 +130,21 @@ func (m *Manager) Shutdown() {
 	mh := m.mountHandle
 	m.mountHandle = nil
 	ls := m.localSrv
+	m.localSrv = nil
 	m.mu.Unlock()
-	m.cancelWarmJob(false)
-	m.cancelCompactJob(false)
 	if mh != nil {
 		_ = mh.Unmount()
 	}
+	m.mountOpMu.Unlock()
+
 	if ls != nil {
 		ls.Close()
 	}
+}
+
+// Shutdown cleanly unmounts any active OS mount, stops P2P/Autonomy/SMB/NFS nodes, and stops background sync.
+func (m *Manager) Shutdown() {
+	m.resetSession(true)
 }
 
 // MountStatus returns the current OS mount state.
@@ -157,16 +173,21 @@ func localConnectAddr(bound string) string {
 
 // MountLocal mounts the local WebDAV server onto the host OS and tracks the handle.
 func (m *Manager) MountLocal(mountPoint, driver, mode string, readOnly bool) (*MountHandle, error) {
-	ls := m.LocalServer()
-	if ls == nil {
-		return nil, errors.New("请先登录账号再挂载")
-	}
 	if !m.mountOpMu.TryLock() {
 		return nil, errors.New("挂载或卸载操作正在进行中，请稍候")
 	}
 	defer m.mountOpMu.Unlock()
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, errors.New("服务已关闭")
+	}
+	ls := m.localSrv
+	if ls == nil {
+		m.mu.Unlock()
+		return nil, errors.New("请先登录账号再挂载")
+	}
 	if m.mountHandle != nil {
 		mp := m.mountHandle.MountPoint
 		m.mu.Unlock()
@@ -223,6 +244,11 @@ func (m *Manager) MountLocal(mountPoint, driver, mode string, readOnly bool) (*M
 	}
 
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		_ = h.Unmount()
+		return nil, errors.New("服务已关闭")
+	}
 	m.mountHandle = h
 	m.mountMode = mode
 	m.mountErr = ""
@@ -302,8 +328,17 @@ func (m *Manager) ToggleMount(defaultPoint string, rawMode bool) (mounted bool, 
 	return true, h.MountPoint, nil
 }
 
-// OpenBrowser opens a URL in the user's default browser.
-func OpenBrowser(u string) {
+// OpenBrowser opens an HTTP(S) URL in the user's default browser.
+func OpenBrowser(rawURL string) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Host == "" {
+		return
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return
+	}
+	u := parsed.String()
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
@@ -313,24 +348,45 @@ func OpenBrowser(u string) {
 	default:
 		cmd = exec.Command("xdg-open", u)
 	}
-	_ = cmd.Start()
+	if err := cmd.Start(); err == nil {
+		go func() { _ = cmd.Wait() }()
+	}
 }
 
-// OpenPath opens a local folder or Windows drive in Explorer / Finder / file manager.
+// OpenPath opens an existing local folder or Windows drive in Explorer / Finder / file manager.
 func OpenPath(p string) {
+	p = strings.TrimSpace(p)
+	if p == "" || strings.ContainsRune(p, 0) || strings.HasPrefix(p, "-") || strings.HasPrefix(p, `\\`) {
+		return
+	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
-		if len(p) == 2 && p[1] == ':' {
-			p += `\`
+		if len(p) == 2 && p[1] == ':' && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) {
+			p = strings.ToUpper(p[:1]) + `:\`
+		} else {
+			fi, err := os.Stat(p)
+			if err != nil || !fi.IsDir() {
+				return
+			}
 		}
 		cmd = exec.Command("explorer", p)
 	case "darwin":
-		cmd = exec.Command("open", p)
+		fi, err := os.Stat(p)
+		if err != nil || !fi.IsDir() {
+			return
+		}
+		cmd = exec.Command("open", "--", p)
 	default:
+		fi, err := os.Stat(p)
+		if err != nil || !fi.IsDir() {
+			return
+		}
 		cmd = exec.Command("xdg-open", p)
 	}
-	_ = cmd.Start()
+	if err := cmd.Start(); err == nil {
+		go func() { _ = cmd.Wait() }()
+	}
 }
 
 type debugStatusRecorder struct {
@@ -372,21 +428,28 @@ func (m *Manager) Handler() http.Handler {
 		// Optional Basic Auth if user explicitly bound to non-loopback with --auth
 		if m.authUser != "" || m.authPass != "" {
 			u, p, ok := r.BasicAuth()
-			if !ok || u != m.authUser || p != m.authPass {
+			if !ok || !constantTimeBasicAuth(u, p, m.authUser, m.authPass) {
 				w.Header().Set("WWW-Authenticate", `Basic realm="Aran Local Client"`)
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
 		}
 
+		// Block DNS-rebinding across ALL routes (/_ui, /_api/*, /_status, and WebDAV / & /raw/)
+		if !m.validateHostHeader(r) {
+			writeLocalError(w, http.StatusForbidden, "forbidden Host header")
+			return
+		}
+		// Reject browser cross-site requests on all routes (non-browser WebDAV/CLI clients omit Sec-Fetch-Site)
+		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs == "cross-site" {
+			writeLocalError(w, http.StatusForbidden, "cross-site request blocked")
+			return
+		}
+
 		// Embedded Web UI
 		if r.URL.Path == "/_ui" || r.URL.Path == "/_ui/" {
-			if !m.validateHostHeader(r) {
-				writeLocalError(w, http.StatusForbidden, "forbidden Host header")
-				return
-			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 			w.Header().Set("X-Frame-Options", "DENY")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("Referrer-Policy", "no-referrer")
@@ -459,7 +522,7 @@ func (m *Manager) validateHostHeader(r *http.Request) bool {
 	}
 	reqHost := extractHostOnly(r.Host)
 	if reqHost == "" {
-		return true
+		return false
 	}
 	if isLoopbackHost(boundHost) {
 		return isLoopbackHost(reqHost)
@@ -790,6 +853,10 @@ func (m *Manager) apiLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Tear down any existing session/mount/protocol listeners BEFORE starting the new LocalServer
+	// so re-login never collides on SMB/NFS/Autonomy ports or leaves a dangling mount pointing at prevLS.
+	m.resetSession(false)
+
 	opts := m.defaultOpts
 	opts.Profile = prof
 	opts.ProfilePath = m.profilePath
@@ -800,17 +867,21 @@ func (m *Manager) apiLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	m.mu.Lock()
-	if m.syncCancel != nil {
-		m.syncCancel()
-		m.syncCancel = nil
+	if m.closed {
+		m.mu.Unlock()
+		ls.Close()
+		writeLocalError(w, http.StatusServiceUnavailable, "service shutting down")
+		return
 	}
+	prevCancel := m.syncCancel
 	prevLS := m.localSrv
 	m.localSrv = ls
 	ctx, cancel := context.WithCancel(context.Background())
 	m.syncCancel = cancel
 	m.mu.Unlock()
-	m.cancelWarmJob(false)
-	m.cancelCompactJob(false)
+	if prevCancel != nil {
+		prevCancel()
+	}
 	if prevLS != nil {
 		prevLS.Close()
 	}
@@ -822,10 +893,7 @@ func (m *Manager) apiLogin(w http.ResponseWriter, r *http.Request) {
 func (m *Manager) apiLogout(w http.ResponseWriter, _ *http.Request) {
 	m.cancelWarmJob(true)
 	m.cancelCompactJob(true)
-	m.Shutdown()
-	m.mu.Lock()
-	m.localSrv = nil
-	m.mu.Unlock()
+	m.resetSession(false)
 	_ = DeleteProfile(m.profilePath)
 	writeLocalJSON(w, http.StatusOK, map[string]any{"logged_in": false})
 }
@@ -1041,7 +1109,7 @@ func (m *Manager) apiTree(w http.ResponseWriter, r *http.Request) {
 		entries = []TreeNode{}
 	}
 	writeLocalJSON(w, http.StatusOK, map[string]any{
-		"vault":   ls.vaultSlug,
+		"vault":   ls.VaultSlug(),
 		"path":    p,
 		"entries": entries,
 	})
@@ -1267,11 +1335,16 @@ func (m *Manager) apiMkdir(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Path string `json:"path"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Path == "" {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil || strings.TrimSpace(req.Path) == "" {
 		writeLocalError(w, http.StatusBadRequest, "path is required")
 		return
 	}
-	if err := ls.api.Mkdir(r.Context(), ls.vaultSlug, req.Path); err != nil {
+	normPath, err := protocol.NormalizePath(req.Path)
+	if err != nil || normPath == "/" {
+		writeLocalError(w, http.StatusBadRequest, "valid path is required")
+		return
+	}
+	if err := ls.api.Mkdir(r.Context(), ls.VaultSlug(), normPath); err != nil {
 		writeLocalError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -1293,11 +1366,21 @@ func (m *Manager) apiMove(w http.ResponseWriter, r *http.Request) {
 		Src string `json:"src"`
 		Dst string `json:"dst"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Src == "" || req.Dst == "" {
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil || strings.TrimSpace(req.Src) == "" || strings.TrimSpace(req.Dst) == "" {
 		writeLocalError(w, http.StatusBadRequest, "src and dst are required")
 		return
 	}
-	if err := ls.api.MoveNode(r.Context(), ls.vaultSlug, req.Src, req.Dst, false); err != nil {
+	normSrc, err := protocol.NormalizePath(req.Src)
+	if err != nil || normSrc == "/" {
+		writeLocalError(w, http.StatusBadRequest, "valid src path is required")
+		return
+	}
+	normDst, err := protocol.NormalizePath(req.Dst)
+	if err != nil || normDst == "/" {
+		writeLocalError(w, http.StatusBadRequest, "valid dst path is required")
+		return
+	}
+	if err := ls.api.MoveNode(r.Context(), ls.VaultSlug(), normSrc, normDst, false); err != nil {
 		writeLocalError(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -1315,17 +1398,17 @@ func (m *Manager) apiDelete(w http.ResponseWriter, r *http.Request) {
 		writeLocalError(w, http.StatusForbidden, "当前配置已禁用本地写入 (allow_write=false)")
 		return
 	}
-	p := r.URL.Query().Get("path")
-	if p == "" || p == "/" {
+	normPath, err := protocol.NormalizePath(r.URL.Query().Get("path"))
+	if err != nil || normPath == "/" {
 		writeLocalError(w, http.StatusBadRequest, "valid path is required")
 		return
 	}
-	if err := ls.api.DeleteNode(r.Context(), ls.vaultSlug, p, true); err != nil {
+	if err := ls.api.DeleteNode(r.Context(), ls.VaultSlug(), normPath, true); err != nil {
 		writeLocalError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	ls.InvalidateTreeCache()
-	writeLocalJSON(w, http.StatusOK, map[string]any{"deleted": p})
+	writeLocalJSON(w, http.StatusOK, map[string]any{"deleted": normPath})
 }
 
 // WarmStatus returns a snapshot of the current or most recent background warm-up job (or nil if none).
@@ -1465,11 +1548,11 @@ func (m *Manager) apiWarmStart(w http.ResponseWriter, r *http.Request) {
 		fin := time.Now()
 		m.warmMu.Lock()
 		defer m.warmMu.Unlock()
-		m.warmActive = false
-		m.warmCancel = nil
 		if m.warmState == nil || m.warmState.ID != jobID {
 			return
 		}
+		m.warmActive = false
+		m.warmCancel = nil
 		m.warmState.Running = false
 		m.warmState.FinishedAt = &fin
 		m.warmState.Result = res
@@ -1684,11 +1767,11 @@ func (m *Manager) apiCompactStart(w http.ResponseWriter, r *http.Request) {
 		fin := time.Now()
 		m.compactMu.Lock()
 		defer m.compactMu.Unlock()
-		m.compactActive = false
-		m.compactCancel = nil
 		if m.compactState == nil || m.compactState.ID != jobID {
 			return
 		}
+		m.compactActive = false
+		m.compactCancel = nil
 		m.compactState.Running = false
 		m.compactState.FinishedAt = &fin
 		m.compactState.Result = res
@@ -1972,7 +2055,17 @@ func (m *Manager) apiDebugPut(w http.ResponseWriter, r *http.Request) {
 	if req.ClearLogFile {
 		cfg.LogFile = ""
 	} else if req.LogFile != nil {
-		cfg.LogFile = strings.TrimSpace(*req.LogFile)
+		rawLF := strings.TrimSpace(*req.LogFile)
+		if rawLF == "" {
+			cfg.LogFile = ""
+		} else {
+			safeLF, lfErr := validateManagedLogFile(m.profilePath, rawLF)
+			if lfErr != nil {
+				writeLocalError(w, http.StatusBadRequest, lfErr.Error())
+				return
+			}
+			cfg.LogFile = safeLF
+		}
 	}
 	if req.SentryEnabled != nil {
 		cfg.SentryEnabled = *req.SentryEnabled
@@ -1980,7 +2073,12 @@ func (m *Manager) apiDebugPut(w http.ResponseWriter, r *http.Request) {
 	if req.ClearSentryDSN {
 		cfg.SentryDSN = ""
 	} else if req.SentryDSN != nil && strings.TrimSpace(*req.SentryDSN) != "" {
-		cfg.SentryDSN = strings.TrimSpace(*req.SentryDSN)
+		dsn := strings.TrimSpace(*req.SentryDSN)
+		if dsnErr := ValidateSentryDSN(dsn); dsnErr != nil {
+			writeLocalError(w, http.StatusBadRequest, dsnErr.Error())
+			return
+		}
+		cfg.SentryDSN = dsn
 	}
 	if req.SentryEnvironment != nil && strings.TrimSpace(*req.SentryEnvironment) != "" {
 		cfg.SentryEnvironment = strings.TrimSpace(*req.SentryEnvironment)
@@ -2043,4 +2141,73 @@ func writeLocalJSON(w http.ResponseWriter, code int, v any) {
 
 func writeLocalError(w http.ResponseWriter, code int, msg string) {
 	writeLocalJSON(w, code, map[string]any{"error": msg})
+}
+
+// validateManagedLogFile restricts Web API log_file configuration to files inside
+// the managed logs directory adjacent to profile.json, blocking arbitrary file append/symlink attacks.
+func validateManagedLogFile(profilePath, raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	if strings.ContainsRune(raw, 0) {
+		return "", errors.New("log_file contains invalid NUL byte")
+	}
+	pPath := strings.TrimSpace(profilePath)
+	if pPath == "" {
+		if defP, dErr := DefaultProfilePath(); dErr == nil {
+			pPath = defP
+		}
+	}
+	logsRoot, err := filepath.Abs(filepath.Join(filepath.Dir(pPath), "logs"))
+	if err != nil {
+		return "", fmt.Errorf("resolve logs root: %w", err)
+	}
+	var candidate string
+	if filepath.IsAbs(raw) {
+		candidate = filepath.Clean(raw)
+	} else {
+		candidate = filepath.Clean(filepath.Join(logsRoot, raw))
+	}
+	rel, err := filepath.Rel(logsRoot, candidate)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("log_file via HTTP API must reside inside %s (use CLI --debug-log-file for custom paths)", logsRoot)
+	}
+	// Resolve symlinks on logsRoot and the nearest existing ancestor of candidate
+	// so a symlinked subdirectory inside logs/ cannot escape logsRoot.
+	resolvedRoot := logsRoot
+	if evalRoot, rErr := filepath.EvalSymlinks(logsRoot); rErr == nil {
+		resolvedRoot = evalRoot
+	}
+	anc := filepath.Dir(candidate)
+	for {
+		if info, aErr := os.Lstat(anc); aErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", errors.New("log_file ancestor must not be a symlink")
+			}
+			if evalAnc, eErr := filepath.EvalSymlinks(anc); eErr == nil {
+				if rAnc, rErr := filepath.Rel(resolvedRoot, evalAnc); rErr != nil || rAnc == ".." || strings.HasPrefix(rAnc, ".."+string(filepath.Separator)) || filepath.IsAbs(rAnc) {
+					// If logsRoot itself did not exist yet, allow anc == filepath.Dir(logsRoot) (profile dir).
+					if evalAnc != filepath.Dir(resolvedRoot) {
+						return "", fmt.Errorf("log_file resolves outside %s", logsRoot)
+					}
+				}
+			}
+			break
+		}
+		parent := filepath.Dir(anc)
+		if parent == anc {
+			break
+		}
+		anc = parent
+	}
+	if info, lErr := os.Lstat(candidate); lErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("log_file must not be a symlink")
+		}
+		if info.IsDir() {
+			return "", errors.New("log_file must not be a directory")
+		}
+	}
+	return candidate, nil
 }

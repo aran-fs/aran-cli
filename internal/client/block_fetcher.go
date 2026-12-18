@@ -473,6 +473,9 @@ func (f *CachingBlockFetcher) InheritAutonomyFrom(parent *CachingBlockFetcher) {
 	f.mu.Lock()
 	f.autonomyNode = node
 	f.autonomyShared = true
+	// Child fetchers do not own a collabFlushLoop; force sync uploads so manifests are never committed
+	// referencing blocks stranded in staging without a background flusher.
+	cfg.CollabAsyncUpload = false
 	f.autonomyCfg = cfg
 	f.autonomyErr = errStr
 	f.mu.Unlock()
@@ -505,6 +508,9 @@ func (f *CachingBlockFetcher) Close() {
 	}
 	if oldP2P != nil {
 		oldP2P.Close()
+	}
+	if f.httpClient != nil {
+		f.httpClient.CloseIdleConnections()
 	}
 }
 
@@ -732,7 +738,7 @@ func (f *CachingBlockFetcher) fetchRaceP2PAndHTTP(
 	go func() {
 		d, err := p2pNode.FetchBlock(raceCtx, hash)
 		if err == nil && aran.BlockHash(d) != hash {
-			err = fmt.Errorf("p2p hash mismatch")
+			err = fmt.Errorf("p2p hash mismatch: %w", aran.ErrBlockIntegrity)
 		}
 		ch <- raceResult{data: d, err: err, isP2P: true}
 	}()
@@ -755,7 +761,7 @@ func (f *CachingBlockFetcher) fetchRaceP2PAndHTTP(
 		}
 	}
 	if len(errs) > 0 {
-		return nil, fmt.Errorf("fetch block %s failed: %v", hash, errs)
+		return nil, fmt.Errorf("fetch block %s failed: %w", hash, errors.Join(errs...))
 	}
 	return nil, fmt.Errorf("block %s not found", hash)
 }
@@ -1047,7 +1053,7 @@ func (f *CachingBlockFetcher) CheckBlocks(ctx context.Context, hashes []string) 
 					var out struct {
 						Owned []string `json:"owned"`
 					}
-					if json.NewDecoder(resp.Body).Decode(&out) == nil {
+					if json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out) == nil {
 						res := make(map[string]bool, len(out.Owned))
 						for _, h := range out.Owned {
 							res[strings.ToUpper(h)] = true
@@ -1317,14 +1323,44 @@ func (f *CachingBlockFetcher) WarmBlockHead(ctx context.Context, hash string) er
 		f.mu.RUnlock()
 		return fmt.Errorf("block fetcher is closed")
 	}
+	autoCfg := f.autonomyCfg
+	autoErr := f.autonomyErr
+	directFetch := f.directFetch
 	sources := append([]BlockSourceInfo(nil), f.sources...)
 	f.mu.RUnlock()
 
-	var attempted int
+	if autoCfg.Enabled && !autoCfg.AllowRemoteFallback {
+		return autonomyUnavailableError(autoErr)
+	}
+	if !directFetch {
+		return fmt.Errorf("direct block fetch is disabled; skipping CDN/BlockServer HEAD warm-up")
+	}
+
+	// Prefer CDN edge sources first (warm all CDN sources); only fall back to origin BlockServer
+	// when no CDN source is configured so hitting origin never skips CDN edge warming.
+	var cdnSources, originSources []BlockSourceInfo
+	for _, src := range sources {
+		if strings.TrimSpace(src.Endpoint) == "" {
+			continue
+		}
+		switch src.Kind {
+		case protocol.BlockSourceCDN:
+			cdnSources = append(cdnSources, src)
+		case protocol.BlockSourceBlockServer:
+			originSources = append(originSources, src)
+		}
+	}
+	targetSources := cdnSources
+	warmAll := len(cdnSources) > 0
+	if len(targetSources) == 0 {
+		targetSources = originSources
+	}
+
+	var attempted, succeeded int
 	var lastErr error
 	maxAttempts := f.fetchAttempts()
 	baseDelay := f.retryDelay()
-	for _, src := range sources {
+	for _, src := range targetSources {
 		base := strings.TrimRight(strings.TrimSpace(src.Endpoint), "/")
 		if base == "" {
 			continue
@@ -1343,6 +1379,7 @@ func (f *CachingBlockFetcher) WarmBlockHead(ctx context.Context, hash string) er
 			continue
 		}
 		attempted++
+		srcOK := false
 		for attempt := 1; attempt <= maxAttempts; attempt++ {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -1354,7 +1391,7 @@ func (f *CachingBlockFetcher) WarmBlockHead(ctx context.Context, hash string) er
 			}
 			req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, nil)
 			if err != nil {
-				lastErr = fmt.Errorf("head %s: %w", src.Name, err)
+				lastErr = fmt.Errorf("head %s: %w", src.Name, redactURLError(err))
 				break
 			}
 			if src.APIKey != "" {
@@ -1368,7 +1405,7 @@ func (f *CachingBlockFetcher) WarmBlockHead(ctx context.Context, hash string) er
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				lastErr = fmt.Errorf("head %s: %w", src.Name, err)
+				lastErr = fmt.Errorf("head %s: %w", src.Name, redactURLError(err))
 				if !isRetryableErr(ctx, err) || attempt == maxAttempts {
 					break
 				}
@@ -1377,7 +1414,8 @@ func (f *CachingBlockFetcher) WarmBlockHead(ctx context.Context, hash string) er
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
-				return nil
+				srcOK = true
+				break
 			}
 			statusErr := &httpStatusError{
 				StatusCode: resp.StatusCode,
@@ -1388,6 +1426,15 @@ func (f *CachingBlockFetcher) WarmBlockHead(ctx context.Context, hash string) er
 				break
 			}
 		}
+		if srcOK {
+			succeeded++
+			if !warmAll {
+				return nil
+			}
+		}
+	}
+	if succeeded > 0 {
+		return nil
 	}
 	if attempted == 0 {
 		return fmt.Errorf("no direct CDN/BlockServer source configured for HEAD warm-up")

@@ -130,39 +130,12 @@ func SaveDebugConfig(profilePath string, cfg DebugConfig) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	dir := filepath.Dir(p)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", err
-	}
 	raw, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return "", err
 	}
-	f, err := os.CreateTemp(dir, filepath.Base(p)+".*.tmp")
-	if err != nil {
+	if err := WriteFileAtomicPerm(p, raw, 0o600); err != nil {
 		return "", err
-	}
-	tmp := f.Name()
-	if _, err := f.Write(raw); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return "", err
-	}
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return "", err
-	}
-	if err := os.Rename(tmp, p); err != nil {
-		_ = os.Remove(p)
-		if err2 := os.Rename(tmp, p); err2 != nil {
-			_ = os.Remove(tmp)
-			return "", err2
-		}
 	}
 	return p, nil
 }
@@ -216,7 +189,32 @@ func ApplyDebugEnvOverrides(cfg DebugConfig) DebugConfig {
 	return cfg
 }
 
-// MaskSentryDSN redacts the public key/secret in a Sentry DSN for display.
+// ValidateSentryDSN validates that a configured Sentry DSN uses HTTPS (or loopback HTTP for tests)
+// and has a non-empty host and project path.
+func ValidateSentryDSN(dsn string) error {
+	s := strings.TrimSpace(dsn)
+	if s == "" {
+		return nil
+	}
+	u, err := url.Parse(s)
+	if err != nil {
+		return fmt.Errorf("invalid sentry_dsn: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := extractHostOnly(u.Host)
+	if host == "" || strings.Trim(u.Path, "/") == "" {
+		return errors.New("sentry_dsn must include host and project path")
+	}
+	if scheme == "https" {
+		return nil
+	}
+	if scheme == "http" && isLoopbackHost(host) {
+		return nil
+	}
+	return errors.New("sentry_dsn must use https://")
+}
+
+// MaskSentryDSN redacts the public key/secret and query/fragment in a Sentry DSN for display.
 func MaskSentryDSN(dsn string) string {
 	s := strings.TrimSpace(dsn)
 	if s == "" {
@@ -229,49 +227,124 @@ func MaskSentryDSN(dsn string) string {
 	if u.User != nil {
 		return fmt.Sprintf("%s://***@%s%s", u.Scheme, u.Host, u.Path)
 	}
-	return u.String()
+	return fmt.Sprintf("%s://%s%s", u.Scheme, u.Host, u.Path)
 }
 
 var (
-	secretBearerRe = regexp.MustCompile(`(?i)(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}`)
-	secretTokenRe  = regexp.MustCompile(`ms_live_[A-Za-z0-9_-]+`)
-	secretKVRe     = regexp.MustCompile(`(?i)\b(password|pass|token|api[_-]?key|secret|kem[_-]?private[_-]?key|authorization)\s*([=:])\s*([^\s,;&"']+)`)
+	secretBearerRe     = regexp.MustCompile(`(?i)(bearer|basic)\s+[A-Za-z0-9._~+/=%-]{6,}`)
+	secretTokenRe      = regexp.MustCompile(`ms_live_[A-Za-z0-9_-]+`)
+	secretURLCredsRe   = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)([^\s/@"'<>]+@)`)
+	secretJSONKVRe     = regexp.MustCompile(`(?i)"(password|pass|token|api[_-]?key|secret|key|kem[_-]?private[_-]?key|authorization|p2p[_-]?token|smb[_-]?pass|cookie)"\s*:\s*"[^"]*"`)
+	secretQuotedKVRe   = regexp.MustCompile(`(?i)\b(password|pass|token|api[_-]?key|secret|key|kem[_-]?private[_-]?key|authorization|p2p[_-]?token|smb[_-]?pass|cookie)\s*([=:])\s*(?:"[^"]*"|'[^']*')`)
+	secretKVRe         = regexp.MustCompile(`(?i)\b(password|pass|token|api[_-]?key|secret|key|kem[_-]?private[_-]?key|authorization|p2p[_-]?token|smb[_-]?pass|cookie)\s*([=:])\s*([^\s,;&"'\x60}]+)`)
 )
+
+func isSensitiveFieldName(k string) bool {
+	lk := strings.ToLower(strings.TrimSpace(k))
+	return strings.Contains(lk, "token") ||
+		strings.Contains(lk, "secret") ||
+		strings.Contains(lk, "password") ||
+		strings.Contains(lk, "pass") ||
+		strings.Contains(lk, "key") ||
+		strings.Contains(lk, "auth") ||
+		strings.Contains(lk, "cookie")
+}
 
 func scrubDiagnosticText(s string) string {
 	if s == "" {
 		return s
 	}
+	s = secretURLCredsRe.ReplaceAllString(s, "$1***@")
 	s = secretBearerRe.ReplaceAllString(s, "$1 [REDACTED]")
 	s = secretTokenRe.ReplaceAllString(s, "ms_live_[REDACTED]")
+	s = secretJSONKVRe.ReplaceAllString(s, `"$1":"[REDACTED]"`)
+	s = secretQuotedKVRe.ReplaceAllString(s, "$1$2[REDACTED]")
 	s = secretKVRe.ReplaceAllString(s, "$1$2[REDACTED]")
 	return s
+}
+
+func scrubAnyValue(v any) any {
+	switch tv := v.(type) {
+	case string:
+		return scrubDiagnosticText(tv)
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		for k, val := range tv {
+			if isSensitiveFieldName(k) {
+				out[k] = "[REDACTED]"
+			} else {
+				out[k] = scrubAnyValue(val)
+			}
+		}
+		return out
+	case map[string]string:
+		out := make(map[string]string, len(tv))
+		for k, val := range tv {
+			if isSensitiveFieldName(k) {
+				out[k] = "[REDACTED]"
+			} else {
+				out[k] = scrubDiagnosticText(val)
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(tv))
+		for i, item := range tv {
+			out[i] = scrubAnyValue(item)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func scrubSentryEvent(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
 	if event == nil {
 		return nil
 	}
+	event.ServerName = ""
 	event.Message = scrubDiagnosticText(event.Message)
 	for i := range event.Exception {
 		event.Exception[i].Value = scrubDiagnosticText(event.Exception[i].Value)
 	}
 	for i := range event.Breadcrumbs {
 		event.Breadcrumbs[i].Message = scrubDiagnosticText(event.Breadcrumbs[i].Message)
+		if len(event.Breadcrumbs[i].Data) > 0 {
+			for k, v := range event.Breadcrumbs[i].Data {
+				if isSensitiveFieldName(k) {
+					event.Breadcrumbs[i].Data[k] = "[REDACTED]"
+				} else {
+					event.Breadcrumbs[i].Data[k] = scrubAnyValue(v)
+				}
+			}
+		}
 	}
 	for k, v := range event.Tags {
-		lk := strings.ToLower(k)
-		if strings.Contains(lk, "token") || strings.Contains(lk, "secret") || strings.Contains(lk, "password") || strings.Contains(lk, "key") {
+		if isSensitiveFieldName(k) {
 			event.Tags[k] = "[REDACTED]"
 		} else {
 			event.Tags[k] = scrubDiagnosticText(v)
 		}
 	}
+	for ck, ctxMap := range event.Contexts {
+		for k, v := range ctxMap {
+			if isSensitiveFieldName(k) {
+				ctxMap[k] = "[REDACTED]"
+			} else {
+				ctxMap[k] = scrubAnyValue(v)
+			}
+		}
+		event.Contexts[ck] = ctxMap
+	}
 	if event.Request != nil {
-		for k := range event.Request.Headers {
-			lk := strings.ToLower(k)
-			if lk == "authorization" || lk == "cookie" || strings.Contains(lk, "token") || strings.Contains(lk, "key") || strings.Contains(lk, "password") {
+		event.Request.URL = redactSourceURL(event.Request.URL)
+		event.Request.Cookies = ""
+		event.Request.Data = scrubDiagnosticText(event.Request.Data)
+		for k, v := range event.Request.Headers {
+			if isSensitiveFieldName(k) {
 				event.Request.Headers[k] = "[REDACTED]"
+			} else {
+				event.Request.Headers[k] = scrubDiagnosticText(v)
 			}
 		}
 		event.Request.QueryString = scrubDiagnosticText(event.Request.QueryString)
@@ -304,13 +377,10 @@ var diag = &diagnosticsState{
 func InitDiagnostics(cfg DebugConfig, release, configPath string) error {
 	cfg.Normalize()
 
+	var prevSentryClient *sentry.Client
 	diag.mu.Lock()
-	defer diag.mu.Unlock()
-
-	if diag.logFile != nil {
-		_ = diag.logFile.Close()
-		diag.logFile = nil
-	}
+	oldLogFile := diag.logFile
+	diag.logFile = nil
 	diag.logger = nil
 	diag.lastErr = ""
 	diag.cfg = cfg
@@ -330,17 +400,22 @@ func InitDiagnostics(cfg DebugConfig, release, configPath string) error {
 			out = os.Stderr
 		}
 		if cfg.LogFile != "" {
-			if dir := filepath.Dir(cfg.LogFile); dir != "" && dir != "." {
-				if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
-					initErrs = append(initErrs, fmt.Sprintf("创建调试日志目录失败: %v", mkErr))
-				}
-			}
-			f, openErr := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-			if openErr != nil {
-				initErrs = append(initErrs, fmt.Sprintf("打开调试日志文件 %s 失败: %v", cfg.LogFile, openErr))
+			if info, lErr := os.Lstat(cfg.LogFile); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+				initErrs = append(initErrs, fmt.Sprintf("拒绝打开符号链接调试日志文件 %s", cfg.LogFile))
 			} else {
-				diag.logFile = f
-				out = io.MultiWriter(out, f)
+				if dir := filepath.Dir(cfg.LogFile); dir != "" && dir != "." {
+					if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+						initErrs = append(initErrs, fmt.Sprintf("创建调试日志目录失败: %v", mkErr))
+					}
+				}
+				f, openErr := os.OpenFile(cfg.LogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+				if openErr != nil {
+					initErrs = append(initErrs, fmt.Sprintf("打开调试日志文件 %s 失败: %v", cfg.LogFile, openErr))
+				} else {
+					_ = f.Chmod(0o600)
+					diag.logFile = f
+					out = io.MultiWriter(out, f)
+				}
 			}
 		}
 		diag.logger = log.New(out, "", log.LstdFlags|log.Lmicroseconds)
@@ -351,36 +426,53 @@ func InitDiagnostics(cfg DebugConfig, release, configPath string) error {
 
 	// 2. Sentry client: strictly only active when cfg.SentryEnabled == true && cfg.SentryDSN != ""
 	if cfg.SentryEnabled && cfg.SentryDSN != "" {
-		rel := diag.release
-		if rel == "" {
-			rel = "aran-cli"
-		}
-		opts := sentry.ClientOptions{
-			Dsn:              cfg.SentryDSN,
-			Release:          rel,
-			Environment:      cfg.SentryEnvironment,
-			SampleRate:       cfg.SentrySampleRate,
-			AttachStacktrace: true,
-			BeforeSend:       scrubSentryEvent,
-			Transport:        diag.transport,
-		}
-		if err := sentry.Init(opts); err != nil {
+		if dsnErr := ValidateSentryDSN(cfg.SentryDSN); dsnErr != nil {
 			diag.sentryActive.Store(false)
-			initErrs = append(initErrs, fmt.Sprintf("初始化 Sentry 失败: %v", err))
+			initErrs = append(initErrs, fmt.Sprintf("初始化 Sentry 失败: %v", dsnErr))
 		} else {
-			diag.sentryActive.Store(true)
+			rel := diag.release
+			if rel == "" {
+				rel = "aran-cli"
+			}
+			opts := sentry.ClientOptions{
+				Dsn:              cfg.SentryDSN,
+				Release:          rel,
+				Environment:      cfg.SentryEnvironment,
+				SampleRate:       cfg.SentrySampleRate,
+				AttachStacktrace: true,
+				BeforeSend:       scrubSentryEvent,
+				Transport:        diag.transport,
+			}
+			if err := sentry.Init(opts); err != nil {
+				diag.sentryActive.Store(false)
+				initErrs = append(initErrs, fmt.Sprintf("初始化 Sentry 失败: %v", err))
+			} else {
+				diag.sentryActive.Store(true)
+			}
 		}
 	} else {
 		if diag.sentryActive.Load() {
-			sentry.Flush(500 * time.Millisecond)
+			prevSentryClient = sentry.CurrentHub().Client()
 		}
-		_ = sentry.Init(sentry.ClientOptions{Dsn: ""})
 		diag.sentryActive.Store(false)
+		_ = sentry.Init(sentry.ClientOptions{Dsn: ""})
 	}
 
 	if len(initErrs) > 0 {
 		diag.lastErr = strings.Join(initErrs, "; ")
-		return errors.New(diag.lastErr)
+	}
+	lastErrStr := diag.lastErr
+	diag.mu.Unlock()
+
+	if oldLogFile != nil {
+		_ = oldLogFile.Close()
+	}
+	if prevSentryClient != nil {
+		prevSentryClient.Flush(500 * time.Millisecond)
+	}
+
+	if lastErrStr != "" {
+		return errors.New(lastErrStr)
 	}
 	return nil
 }
@@ -428,17 +520,18 @@ func Debugf(component, format string, args ...any) {
 		return
 	}
 	msg := scrubDiagnosticText(fmt.Sprintf(format, args...))
+	msg = strings.ReplaceAll(msg, "\r", `\r`)
+	msg = strings.ReplaceAll(msg, "\n", `\n`)
 	comp := strings.TrimSpace(component)
 	if comp == "" {
 		comp = "app"
 	}
 
 	diag.mu.RLock()
-	l := diag.logger
-	diag.mu.RUnlock()
-	if l != nil {
-		l.Printf("[DEBUG][%s] %s", comp, msg)
+	if diag.logger != nil {
+		diag.logger.Printf("[DEBUG][%s] %s", comp, msg)
 	}
+	diag.mu.RUnlock()
 	if diag.sentryActive.Load() {
 		sentry.AddBreadcrumb(&sentry.Breadcrumb{
 			Category:  comp,
@@ -571,9 +664,12 @@ func CloseDiagnostics() {
 		sentry.Flush(2 * time.Second)
 	}
 	diag.mu.Lock()
-	defer diag.mu.Unlock()
-	if diag.logFile != nil {
-		_ = diag.logFile.Close()
-		diag.logFile = nil
+	oldFile := diag.logFile
+	diag.logFile = nil
+	diag.logger = nil
+	diag.debugEnabled.Store(false)
+	diag.mu.Unlock()
+	if oldFile != nil {
+		_ = oldFile.Close()
 	}
 }

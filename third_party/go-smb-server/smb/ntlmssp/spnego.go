@@ -123,8 +123,8 @@ func parseContextTag(b []byte) ([]byte, error) {
 	idx++
 	if length&0x80 != 0 {
 		n := length & 0x7F
-		if idx+n > len(b) {
-			return nil, errors.New("spnego: truncated length")
+		if n == 0 || n > 4 || idx+n > len(b) {
+			return nil, errors.New("spnego: invalid length")
 		}
 		length = 0
 		for j := range n {
@@ -132,7 +132,7 @@ func parseContextTag(b []byte) ([]byte, error) {
 		}
 		idx += n
 	}
-	if idx+length > len(b) {
+	if length < 0 || length > len(b)-idx {
 		return nil, errors.New("spnego: value truncated")
 	}
 	return b[idx : idx+length], nil

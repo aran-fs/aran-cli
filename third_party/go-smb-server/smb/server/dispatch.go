@@ -11,9 +11,20 @@ import (
 	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/encryption"
 	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/ntlmssp"
 	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/signing"
+	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/transport"
 	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/vfs"
 	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/wire"
 )
+
+const (
+	maxSessionsPerConn = 64
+	maxTreesPerSession = 64
+	maxOpensPerTree    = 1024
+)
+
+func normalizeSMBKey(p string) string {
+	return strings.Trim(strings.ReplaceAll(p, "\\", "/"), "/")
+}
 
 func (c *conn) dispatch(ctx context.Context, msg []byte, hdr *wire.Header, lastFileId *[16]byte, related bool) uint32 {
 	var sess *session
@@ -163,6 +174,9 @@ func (c *conn) handleSessionSetup(ctx context.Context, msg []byte, hdr *wire.Hea
 	}
 	sess := c.getSession(hdr.SessionId)
 	if sess == nil {
+		if len(c.sessions) >= maxSessionsPerConn {
+			return c.errBody(wire.StatusInsufficientResources)
+		}
 		sess = &session{
 			auth:  c.srv.authFactory(),
 			trees: make(map[uint32]*tree),
@@ -175,6 +189,9 @@ func (c *conn) handleSessionSetup(ctx context.Context, msg []byte, hdr *wire.Hea
 
 	result, err := sess.auth.Accept(ctx, req.SecurityBuffer)
 	if err != nil {
+		if !sess.authenticated {
+			delete(c.sessions, hdr.SessionId)
+		}
 		if errors.Is(err, auth.ErrLogonFailed) {
 			return c.errBody(wire.StatusLogonFailure)
 		}
@@ -201,9 +218,11 @@ func (c *conn) handleSessionSetup(ctx context.Context, msg []byte, hdr *wire.Hea
 			sess.encryptionKey = encryption.DeriveServerEncryptionKey(result.SessionKey)
 			sess.decryptionKey = encryption.DeriveServerDecryptionKey(result.SessionKey)
 			sess.requireEncrypt = c.srv.requireEnc
+			sess.requireSign = (uint16(req.SecurityMode) & wire.SigningRequired) != 0
 		} else {
 			sess.signingKey = nil
 			sess.requireEncrypt = false
+			sess.requireSign = false
 			ssr.SessionFlags |= wire.SessionFlagIsGuest
 		}
 	}
@@ -238,6 +257,9 @@ func (c *conn) handleTreeConnect(msg []byte, hdr *wire.Header, sess *session) ui
 		return c.errBody(wire.StatusBadNetworkName)
 	}
 
+	if len(sess.trees) >= maxTreesPerSession {
+		return c.errBody(wire.StatusInsufficientResources)
+	}
 	sess.nextTreeID++
 	treeID := sess.nextTreeID
 	sess.trees[treeID] = &tree{
@@ -286,7 +308,11 @@ func (c *conn) handleTreeDisconnect(hdr *wire.Header, sess *session, tr *tree) u
 
 func (c *conn) closeAllOpens(tr *tree) {
 	ctx := context.Background()
-	for _, oh := range tr.opens {
+	for fid, oh := range tr.opens {
+		c.cancelPendingForFile(fid)
+		if tr.locks != nil {
+			tr.locks.releaseFile(oh.path, fid)
+		}
 		_ = oh.h.Close(ctx)
 	}
 	tr.opens = make(map[[16]byte]*openHandle)
@@ -297,7 +323,11 @@ func (c *conn) handleCreate(ctx context.Context, msg []byte, hdr *wire.Header, t
 	if err := req.Parse(msg); err != nil {
 		return c.errBody(wire.StatusInvalidParameter)
 	}
+	if len(tr.opens) >= maxOpensPerTree {
+		return c.errBody(wire.StatusInsufficientResources)
+	}
 	name := wire.UTF16FromBytes(req.Name)
+	normKey := normalizeSMBKey(name)
 	opts := vfs.OpenOptions{
 		Path:        name,
 		Disposition: req.CreateDisposition,
@@ -316,7 +346,7 @@ func (c *conn) handleCreate(ctx context.Context, msg []byte, hdr *wire.Header, t
 
 	tr.nextID++
 	fid := makeFileID(hdr.SessionId, hdr.TreeId, tr.nextID)
-	oh := &openHandle{h: h, fileId: fid, path: name, deletePending: req.CreateOptions&wire.FileDeleteOnClose != 0}
+	oh := &openHandle{h: h, fileId: fid, path: normKey, deletePending: req.CreateOptions&wire.FileDeleteOnClose != 0}
 	tr.opens[fid] = oh
 	*lastFileId = fid
 
@@ -339,11 +369,11 @@ func (c *conn) handleCreate(ctx context.Context, msg []byte, hdr *wire.Header, t
 		if tr.oplocks == nil {
 			tr.oplocks = newOplockTable()
 		}
-		info := &oplockInfo{fileId: fid, sessID: hdr.SessionId, treeID: hdr.TreeId, path: name}
-		if tr.oplocks.grant(name, info) {
+		info := &oplockInfo{fileId: fid, sessID: hdr.SessionId, treeID: hdr.TreeId, path: normKey}
+		if tr.oplocks.grant(normKey, info) {
 			oplock = req.RequestedOplockLevel
 		} else {
-			if broken := tr.oplocks.breakOplock(name); broken != nil {
+			if broken := tr.oplocks.breakOplock(normKey); broken != nil {
 				c.sendOplockBreak(broken)
 			}
 		}
@@ -389,6 +419,10 @@ func (c *conn) handleClose(ctx context.Context, msg []byte, tr *tree) uint32 {
 		return c.errBody(osErrToStatus(err))
 	}
 	delete(tr.opens, req.FileId)
+	c.cancelPendingForFile(req.FileId)
+	if tr.locks != nil {
+		tr.locks.releaseFile(oh.path, req.FileId)
+	}
 	if tr.oplocks != nil {
 		tr.oplocks.release(oh.path)
 	}
@@ -427,6 +461,13 @@ func (c *conn) handleRead(ctx context.Context, msg []byte, tr *tree) uint32 {
 	oh, ok := tr.opens[req.FileId]
 	if !ok {
 		return c.errBody(wire.StatusInvalidHandle)
+	}
+	maxAllowed := c.srv.maxRead
+	if frameCap := uint32(transport.MaxMessageLen - wire.HeaderSize - 16); maxAllowed == 0 || maxAllowed > frameCap {
+		maxAllowed = frameCap
+	}
+	if req.Length > maxAllowed {
+		return c.errBody(wire.StatusInvalidParameter)
 	}
 	respStart := len(c.out)
 	c.out = wire.ReadResponseAlloc(c.out, int(req.Length))

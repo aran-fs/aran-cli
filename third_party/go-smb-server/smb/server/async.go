@@ -9,6 +9,7 @@ import (
 type pendingOp struct {
 	asyncID   uint64
 	messageID uint64
+	fileId    [16]byte
 	done      chan struct{}
 	once      sync.Once
 }
@@ -17,18 +18,35 @@ func (p *pendingOp) cancel() {
 	p.once.Do(func() { close(p.done) })
 }
 
-func (c *conn) registerPending(messageID uint64) *pendingOp {
+const maxPendingPerConn = 64
+
+func (c *conn) registerPending(messageID uint64, fileId [16]byte) *pendingOp {
+	c.pendingMu.Lock()
+	if len(c.pending) >= maxPendingPerConn {
+		c.pendingMu.Unlock()
+		return nil
+	}
 	c.nextAsync++
 	op := &pendingOp{
 		asyncID:   c.nextAsync,
 		messageID: messageID,
+		fileId:    fileId,
 		done:      make(chan struct{}),
 	}
-	c.pendingMu.Lock()
 	c.pending[op.asyncID] = op
 	c.pendingByMsg[messageID] = op
 	c.pendingMu.Unlock()
 	return op
+}
+
+func (c *conn) cancelPendingForFile(fileId [16]byte) {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	for _, op := range c.pending {
+		if op.fileId == fileId {
+			op.cancel()
+		}
+	}
 }
 
 func (c *conn) unregister(op *pendingOp) {

@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -29,9 +30,11 @@ import (
 	"github.com/aran-fs/aran-cli/internal/client"
 )
 
+var version = "0.7.2"
+
 var (
-	version          = "0.7.2"
-	cliDebugOverride *bool
+	cliDebugOverride   *bool
+	cliLogFileOverride string
 )
 
 func isHeadlessLinux() bool {
@@ -147,8 +150,12 @@ func extractGlobalDebugArgs(rawArgs []string) (remaining []string, debugOverride
 func main() {
 	cliArgs, debugOverride, logFileOverride, profileHint := extractGlobalDebugArgs(os.Args[1:])
 	cliDebugOverride = debugOverride
+	cliLogFileOverride = logFileOverride
 
-	diagCfg, diagPath, _ := client.LoadDebugConfig(profileHint)
+	diagCfg, diagPath, loadDiagErr := client.LoadDebugConfig(profileHint)
+	if loadDiagErr != nil {
+		fmt.Fprintf(os.Stderr, "读取调试配置警告: %v\n", loadDiagErr)
+	}
 	diagCfg = client.ApplyDebugEnvOverrides(diagCfg)
 	if debugOverride != nil {
 		diagCfg.Enabled = *debugOverride
@@ -378,8 +385,9 @@ func cmdTray(args []string) error {
 	if err != nil {
 		return err
 	}
+	defer mgr.Shutdown()
 
-	uiURL := fmt.Sprintf("http://%s/_ui/", boundAddr)
+	uiURL := buildBrowserUIURL(boundAddr)
 	log.Printf("[aran-cli] 系统托盘常驻已启动 (%s/%s) | Web UI: %s | WebDAV: http://%s/ (查看命令帮助请运行 'aran-cli --help')",
 		runtime.GOOS, runtime.GOARCH, uiURL, boundAddr)
 
@@ -394,8 +402,20 @@ func cmdTray(args []string) error {
 			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_ = httpSrv.Shutdown(shutCtx)
+			mgr.Shutdown()
 		},
 	})
+}
+
+func buildBrowserUIURL(boundAddr string) string {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(boundAddr))
+	if err == nil {
+		h := strings.Trim(strings.TrimSpace(host), "[]")
+		if h == "" || h == "0.0.0.0" || h == "::" {
+			return fmt.Sprintf("http://%s/_ui/", net.JoinHostPort("127.0.0.1", port))
+		}
+	}
+	return fmt.Sprintf("http://%s/_ui/", boundAddr)
 }
 
 func isLoopbackListenAddr(addr string) bool {
@@ -412,11 +432,14 @@ func isLoopbackListenAddr(addr string) bool {
 }
 
 func startManagerHTTP(ctx context.Context, prof *client.Profile, profilePath, listen, vault, mode, cacheDir, cacheMem, cacheDisk, auth string, noAuth bool) (*client.Manager, *http.Server, string, error) {
+	if strings.TrimSpace(auth) == "" {
+		auth = strings.TrimSpace(os.Getenv("ARAN_AUTH"))
+	}
 	var authUser, authPass string
 	if auth != "" {
 		parts := strings.SplitN(auth, ":", 2)
-		if len(parts) != 2 {
-			return nil, nil, "", errors.New("--auth 格式应为 user:pass")
+		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+			return nil, nil, "", errors.New("--auth / ARAN_AUTH 格式应为非空的 user:pass")
 		}
 		authUser, authPass = parts[0], parts[1]
 	}
@@ -428,9 +451,9 @@ func startManagerHTTP(ctx context.Context, prof *client.Profile, profilePath, li
 	if addr == "" {
 		addr = "127.0.0.1:18080"
 	}
-	if !isLoopbackListenAddr(addr) && authUser == "" && authPass == "" {
+	if !isLoopbackListenAddr(addr) && (authUser == "" || authPass == "") {
 		if !noAuth {
-			return nil, nil, "", fmt.Errorf("拒绝无认证监听非回环地址 %q：请传 --auth user:pass、--no-auth（仅限可信局域网），或绑定 127.0.0.1", addr)
+			return nil, nil, "", fmt.Errorf("拒绝无认证监听非回环地址 %q：请传 --auth user:pass（或设 ARAN_AUTH）、--no-auth（仅限可信局域网），或绑定 127.0.0.1", addr)
 		}
 		log.Printf("[aran-client] 警告: 已启用 --no-auth 在 %s 无认证监听，请确保仅在可信局域网内访问", addr)
 	}
@@ -461,7 +484,12 @@ func startManagerHTTP(ctx context.Context, prof *client.Profile, profilePath, li
 	}, boundAddr)
 	mgr.StartSync(ctx)
 
-	httpSrv := &http.Server{Handler: mgr.Handler()}
+	httpSrv := &http.Server{
+		Handler:           mgr.Handler(),
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
 	go func() {
 		if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("[aran-client] HTTP 服务退出: %v", err)
@@ -496,7 +524,7 @@ func cmdUI(args []string) error {
 	}
 	defer mgr.Shutdown()
 
-	uiURL := fmt.Sprintf("http://%s/_ui/", boundAddr)
+	uiURL := buildBrowserUIURL(boundAddr)
 	fmt.Printf("Aran Client Web 控制台已启动 (%s/%s)\n", runtime.GOOS, runtime.GOARCH)
 	fmt.Printf("  Web 控制台:     %s\n", uiURL)
 	fmt.Printf("  本地解密WebDAV: http://%s/\n", boundAddr)
@@ -607,7 +635,7 @@ func cmdLogin(args []string) error {
 			} else {
 				reader := bufio.NewReader(os.Stdin)
 				line, _ := reader.ReadString('\n')
-				pw = strings.TrimSpace(line)
+				pw = strings.TrimRight(line, "\r\n")
 			}
 		}
 		api := client.NewAPIClient(srv, "")
@@ -662,8 +690,50 @@ func cmdLogout(args []string) error {
 	return nil
 }
 
+func newLiveProbeHTTPClient(timeout time.Duration, loopbackTarget bool) *http.Client {
+	tr := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second}).DialContext,
+		ResponseHeaderTimeout: timeout,
+	}
+	if !loopbackTarget {
+		tr.Proxy = http.ProxyFromEnvironment
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func isSafeLiveProbeTarget(listenAddr string, explicit bool) (string, bool, bool) {
+	u, err := buildLiveEndpointURLChecked(listenAddr, "")
+	if err != nil {
+		return "", false, false
+	}
+	parsed, err := url.Parse(u)
+	if err != nil {
+		return "", false, false
+	}
+	host := parsed.Hostname()
+	isLoop := isLoopbackListenAddr(net.JoinHostPort(host, "1"))
+	if !explicit && !isLoop {
+		return "", false, false
+	}
+	return listenAddr, isLoop, true
+}
+
 func probeLiveDaemonStatus(listenAddr, auth string) (status map[string]any, running bool, authRequired bool) {
+	return probeLiveDaemonStatusEx(listenAddr, auth, false)
+}
+
+func probeLiveDaemonStatusEx(listenAddr, auth string, explicit bool) (status map[string]any, running bool, authRequired bool) {
 	if strings.TrimSpace(listenAddr) == "" {
+		return nil, false, false
+	}
+	_, isLoop, okTarget := isSafeLiveProbeTarget(listenAddr, explicit)
+	if !okTarget {
 		return nil, false, false
 	}
 	u := buildLiveEndpointURL(listenAddr, "/_api/status")
@@ -671,8 +741,10 @@ func probeLiveDaemonStatus(listenAddr, auth string) (status map[string]any, runn
 	if err != nil {
 		return nil, false, false
 	}
-	applyLiveBasicAuth(req, auth)
-	hc := &http.Client{Timeout: 800 * time.Millisecond}
+	if isLoop || explicit || strings.HasPrefix(strings.ToLower(u), "https://") {
+		applyLiveBasicAuth(req, auth)
+	}
+	hc := newLiveProbeHTTPClient(800*time.Millisecond, isLoop)
 	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, false, false
@@ -685,7 +757,7 @@ func probeLiveDaemonStatus(listenAddr, auth string) (status map[string]any, runn
 		return nil, false, false
 	}
 	var out map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
 		return nil, false, false
 	}
 	return out, true, false
@@ -714,7 +786,8 @@ func cmdStatus(args []string) error {
 			listenAddr = prof.Bundle.Config.WebDAVListen
 		}
 	}
-	if strings.TrimSpace(*listen) != "" {
+	explicitListen := strings.TrimSpace(*listen) != ""
+	if explicitListen {
 		listenAddr = strings.TrimSpace(*listen)
 	}
 	cacheDir := client.ScopedCacheDirForProfile(cacheBaseDir, prof)
@@ -725,7 +798,7 @@ func cmdStatus(args []string) error {
 	if liveAuth == "" {
 		liveAuth = strings.TrimSpace(os.Getenv("ARAN_AUTH"))
 	}
-	liveStatus, daemonRunning, daemonAuthRequired := probeLiveDaemonStatus(listenAddr, liveAuth)
+	liveStatus, daemonRunning, daemonAuthRequired := probeLiveDaemonStatusEx(listenAddr, liveAuth, explicitListen)
 	uiURL := buildLiveEndpointURL(listenAddr, "/_ui/")
 
 	if *asJSON {
@@ -858,7 +931,7 @@ func cmdConfig(args []string) error {
 			out["vaults"] = vs
 			var ss []string
 			for _, s := range prof.Bundle.BlockSources {
-				ss = append(ss, fmt.Sprintf("%s -> %s", s.Name, s.Endpoint))
+				ss = append(ss, fmt.Sprintf("%s -> %s", s.Name, client.RedactSourceURL(s.Endpoint)))
 			}
 			out["sources"] = ss
 		}
@@ -886,8 +959,16 @@ func cmdConfig(args []string) error {
 		if err := client.SaveProfile(*profilePath, prof); err != nil {
 			return err
 		}
-		fmt.Printf("已从服务端拉取最新配置 v%d（仓库: %d, 直连块源: %d）。\n",
-			bundle.Config.Version, len(bundle.Vaults), len(bundle.BlockSources))
+		cfgVer := int64(0)
+		vaultCnt, srcCnt := 0, 0
+		if bundle != nil {
+			vaultCnt = len(bundle.Vaults)
+			srcCnt = len(bundle.BlockSources)
+			if bundle.Config != nil {
+				cfgVer = bundle.Config.Version
+			}
+		}
+		fmt.Printf("已从服务端拉取最新配置 v%d（仓库: %d, 直连块源: %d）。\n", cfgVer, vaultCnt, srcCnt)
 		return nil
 
 	case "set":
@@ -1081,8 +1162,14 @@ func cmdConfig(args []string) error {
 			return err
 		}
 		prof.Bundle = bundle
-		_ = client.SaveProfile(*profilePath, prof)
-		fmt.Printf("云端配置已更新并同步至本地 (v%d)。\n", bundle.Config.Version)
+		if err := client.SaveProfile(*profilePath, prof); err != nil {
+			return fmt.Errorf("云端配置已更新，但保存到本地失败: %w", err)
+		}
+		cfgVer := int64(0)
+		if bundle != nil && bundle.Config != nil {
+			cfgVer = bundle.Config.Version
+		}
+		fmt.Printf("云端配置已更新并同步至本地 (v%d)。\n", cfgVer)
 		return nil
 
 	default:
@@ -1324,7 +1411,9 @@ func cmdWinFsp(args []string) error {
 			}
 		}
 		fmt.Println("正在下载并安装官方 WinFsp 驱动…")
-		out, err := client.InstallWinFsp(context.Background())
+		installCtx, stopInstall := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stopInstall()
+		out, err := client.InstallWinFsp(installCtx)
 		if err != nil {
 			return err
 		}
@@ -1515,9 +1604,10 @@ func cmdCache(args []string) error {
 		bgOff := cfg
 		bgOff.Enabled = false
 		profCopy.BestEffortCache = &bgOff
-		if profCopy.Autonomy != nil && profCopy.Autonomy.Enabled {
-			ac := *profCopy.Autonomy
+		ac := profCopy.EffectiveAutonomy()
+		if ac.NeedsDomainMesh() {
 			ac.ListenAddr = "127.0.0.1:0"
+			ac.BeaconPort = -1
 			profCopy.Autonomy = &ac
 		}
 
@@ -1616,7 +1706,7 @@ func cmdAutonomy(args []string) error {
 		if liveAuth == "" {
 			liveAuth = strings.TrimSpace(os.Getenv("ARAN_AUTH"))
 		}
-		liveSt, ok, authErr := fetchLiveAutonomyStatus(addr, liveAuth)
+		liveSt, ok, authErr := fetchLiveAutonomyStatus(addr, liveAuth, explicitListen)
 		if authErr != nil {
 			return authErr
 		}
@@ -1881,7 +1971,7 @@ func cmdAutonomy(args []string) error {
 			liveAuth = strings.TrimSpace(os.Getenv("ARAN_AUTH"))
 		}
 		// Verify daemon identity BEFORE issuing a mutating heal request so --profile never heals the wrong cluster.
-		liveSt, liveOK, statusAuthErr := fetchLiveAutonomyStatus(addr, liveAuth)
+		liveSt, liveOK, statusAuthErr := fetchLiveAutonomyStatus(addr, liveAuth, explicitListen)
 		if statusAuthErr != nil {
 			return statusAuthErr
 		}
@@ -1892,7 +1982,7 @@ func cmdAutonomy(args []string) error {
 			liveOK = false
 		}
 		if liveOK {
-			res, ok, authErr := triggerLiveAutonomyHeal(addr, liveAuth)
+			res, ok, authErr := triggerLiveAutonomyHeal(addr, liveAuth, explicitListen)
 			if authErr != nil {
 				return authErr
 			}
@@ -1965,16 +2055,23 @@ func applyLiveBasicAuth(req *http.Request, auth string) {
 	}
 }
 
-func buildLiveEndpointURL(listenAddr, apiPath string) string {
+func buildLiveEndpointURLChecked(listenAddr, apiPath string) (string, error) {
 	base := strings.TrimRight(strings.TrimSpace(listenAddr), "/")
+	if base == "" {
+		return "", errors.New("empty listen address")
+	}
 	scheme := "http://"
 	hostPort := base
-	if strings.HasPrefix(base, "http://") {
+	lower := strings.ToLower(base)
+	if strings.HasPrefix(lower, "http://") {
 		scheme = "http://"
-		hostPort = strings.TrimPrefix(base, "http://")
-	} else if strings.HasPrefix(base, "https://") {
+		hostPort = base[len("http://"):]
+	} else if strings.HasPrefix(lower, "https://") {
 		scheme = "https://"
-		hostPort = strings.TrimPrefix(base, "https://")
+		hostPort = base[len("https://"):]
+	}
+	if strings.ContainsAny(hostPort, "/?#@") {
+		return "", fmt.Errorf("invalid listen address %q", listenAddr)
 	}
 	if host, port, err := net.SplitHostPort(hostPort); err == nil {
 		h := strings.Trim(strings.TrimSpace(host), "[]")
@@ -1982,17 +2079,30 @@ func buildLiveEndpointURL(listenAddr, apiPath string) string {
 			hostPort = net.JoinHostPort("127.0.0.1", port)
 		}
 	}
-	return scheme + hostPort + apiPath
+	return scheme + hostPort + apiPath, nil
 }
 
-func fetchLiveAutonomyStatus(listenAddr, auth string) (client.AutonomyStatus, bool, error) {
+func buildLiveEndpointURL(listenAddr, apiPath string) string {
+	if u, err := buildLiveEndpointURLChecked(listenAddr, apiPath); err == nil {
+		return u
+	}
+	return "http://127.0.0.1:18080" + apiPath
+}
+
+func fetchLiveAutonomyStatus(listenAddr, auth string, explicit bool) (client.AutonomyStatus, bool, error) {
+	_, isLoop, okTarget := isSafeLiveProbeTarget(listenAddr, explicit)
+	if !okTarget {
+		return client.AutonomyStatus{}, false, nil
+	}
 	u := buildLiveEndpointURL(listenAddr, "/_api/autonomy")
 	req, err := http.NewRequest(http.MethodGet, u, nil)
 	if err != nil {
 		return client.AutonomyStatus{}, false, nil
 	}
-	applyLiveBasicAuth(req, auth)
-	hc := &http.Client{Timeout: 1500 * time.Millisecond}
+	if isLoop || explicit || strings.HasPrefix(strings.ToLower(u), "https://") {
+		applyLiveBasicAuth(req, auth)
+	}
+	hc := newLiveProbeHTTPClient(1500*time.Millisecond, isLoop)
 	resp, err := hc.Do(req)
 	if err != nil {
 		return client.AutonomyStatus{}, false, nil
@@ -2005,21 +2115,27 @@ func fetchLiveAutonomyStatus(listenAddr, auth string) (client.AutonomyStatus, bo
 		return client.AutonomyStatus{}, false, nil
 	}
 	var st client.AutonomyStatus
-	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&st); err != nil {
 		return client.AutonomyStatus{}, false, nil
 	}
 	return st, true, nil
 }
 
-func triggerLiveAutonomyHeal(listenAddr, auth string) (map[string]any, bool, error) {
+func triggerLiveAutonomyHeal(listenAddr, auth string, explicit bool) (map[string]any, bool, error) {
+	_, isLoop, okTarget := isSafeLiveProbeTarget(listenAddr, explicit)
+	if !okTarget {
+		return nil, false, nil
+	}
 	u := buildLiveEndpointURL(listenAddr, "/_api/autonomy/heal")
 	req, err := http.NewRequest(http.MethodPost, u, nil)
 	if err != nil {
 		return nil, false, nil
 	}
 	req.Header.Set("Content-Type", "application/json")
-	applyLiveBasicAuth(req, auth)
-	hc := &http.Client{Timeout: 60 * time.Second}
+	if isLoop || explicit || strings.HasPrefix(strings.ToLower(u), "https://") {
+		applyLiveBasicAuth(req, auth)
+	}
+	hc := newLiveProbeHTTPClient(60*time.Second, isLoop)
 	resp, err := hc.Do(req)
 	if err != nil {
 		return nil, false, nil
@@ -2029,11 +2145,12 @@ func triggerLiveAutonomyHeal(listenAddr, auth string) (map[string]any, bool, err
 		return nil, false, fmt.Errorf("常驻服务 (%s) 启用了 Basic Auth，请传 --auth user:pass 或设置 ARAN_AUTH", listenAddr)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, false, nil
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return nil, false, fmt.Errorf("常驻服务执行 heal 失败 (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var out map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
-		return nil, false, nil
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
+		return nil, false, fmt.Errorf("解析常驻服务 heal 响应失败: %w", err)
 	}
 	return out, true, nil
 }
@@ -2094,7 +2211,12 @@ func parseInterspersedFlags(fs *flag.FlagSet, args []string) error {
 		"h":    true,
 		"help": true,
 	}
+	knownFlags := map[string]bool{
+		"h":    true,
+		"help": true,
+	}
 	fs.VisitAll(func(f *flag.Flag) {
+		knownFlags[f.Name] = true
 		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
 			boolFlags[f.Name] = true
 		}
@@ -2112,6 +2234,17 @@ func parseInterspersedFlags(fs *flag.FlagSet, args []string) error {
 				continue
 			}
 			if !boolFlags[name] && i+1 < len(args) {
+				next := args[i+1]
+				// Do not swallow the next token if it is itself a registered flag (missing value error).
+				if len(next) > 1 && next[0] == '-' {
+					nextName := strings.TrimLeft(next, "-")
+					if eq := strings.IndexByte(nextName, '='); eq >= 0 {
+						nextName = nextName[:eq]
+					}
+					if knownFlags[nextName] {
+						continue
+					}
+				}
 				i++
 				flagArgs = append(flagArgs, args[i])
 			}
@@ -2641,10 +2774,18 @@ func writeKeyFile(path string, data []byte, perm os.FileMode, force bool) error 
 			return err
 		}
 		_, writeErr := f.Write(data)
+		var syncErr error
+		if writeErr == nil {
+			syncErr = f.Sync()
+		}
 		closeErr := f.Close()
 		if writeErr != nil {
 			_ = os.Remove(path)
 			return writeErr
+		}
+		if syncErr != nil {
+			_ = os.Remove(path)
+			return syncErr
 		}
 		if closeErr != nil {
 			_ = os.Remove(path)
@@ -2652,46 +2793,7 @@ func writeKeyFile(path string, data []byte, perm os.FileMode, force bool) error 
 		}
 		return nil
 	}
-	tmpDir := dir
-	if tmpDir == "" {
-		tmpDir = "."
-	}
-	tmp, err := os.CreateTemp(tmpDir, ".aran-key-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		if _, statErr := os.Stat(path); statErr == nil {
-			_ = os.Remove(path)
-			if retryErr := os.Rename(tmpPath, path); retryErr == nil {
-				cleanup = false
-				return nil
-			} else {
-				return retryErr
-			}
-		}
-		return err
-	}
-	cleanup = false
-	return nil
+	return client.WriteFileAtomicPerm(path, data, perm)
 }
 
 func cmdKeygen(args []string) error {
@@ -3358,7 +3460,13 @@ func cmdCompact(args []string) error {
 	if *asJSON {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		return enc.Encode(res)
+		if err := enc.Encode(res); err != nil {
+			return err
+		}
+		if res.FilesFailed > 0 {
+			return fmt.Errorf("碎片整理部分失败: %d 个文件出错", res.FilesFailed)
+		}
+		return nil
 	}
 	printCompactSummary(res)
 	if res.FilesFailed > 0 {
@@ -3520,6 +3628,13 @@ func cmdDebug(args []string) error {
 		if cliDebugOverride != nil {
 			eff.Enabled = *cliDebugOverride
 		}
+		if cliLogFileOverride != "" {
+			if cliLogFileOverride == "-" {
+				eff.LogFile = ""
+			} else {
+				eff.LogFile = cliLogFileOverride
+			}
+		}
 		st := client.DiagnosticsStatus{
 			ConfigPath:        cfgPath,
 			DebugEnabled:      eff.Enabled,
@@ -3607,6 +3722,9 @@ func cmdDebug(args []string) error {
 			if err != nil {
 				return err
 			}
+			if err := client.ValidateSentryDSN(resolvedDSN); err != nil {
+				return err
+			}
 			cfg.SentryDSN = resolvedDSN
 			changed = true
 		}
@@ -3670,6 +3788,13 @@ func cmdDebug(args []string) error {
 		eff := client.ApplyDebugEnvOverrides(cfg)
 		if cliDebugOverride != nil {
 			eff.Enabled = *cliDebugOverride
+		}
+		if cliLogFileOverride != "" {
+			if cliLogFileOverride == "-" {
+				eff.LogFile = ""
+			} else {
+				eff.LogFile = cliLogFileOverride
+			}
 		}
 		if err := client.InitDiagnostics(eff, "aran-cli@"+version, cfgPath); err != nil {
 			return err

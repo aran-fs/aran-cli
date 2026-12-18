@@ -23,10 +23,15 @@ import (
 )
 
 const (
-	defaultMaxTransact uint32 = 65536
-	defaultMaxRead     uint32 = 1 << 20
-	defaultMaxWrite    uint32 = 1 << 20
-	defaultMaxCredits  uint32 = 8192
+	defaultMaxTransact  uint32 = 65536
+	defaultMaxRead      uint32 = 1 << 20
+	defaultMaxWrite     uint32 = 1 << 20
+	defaultMaxCredits   uint32 = 8192
+	defaultMaxConns            = 256
+	defaultIdleTimeout         = 10 * time.Minute
+	defaultBodyTimeout         = 30 * time.Second
+	defaultWriteTimeout        = 30 * time.Second
+	maxOutBufRetain            = 2 << 20
 )
 
 type Server struct {
@@ -41,13 +46,15 @@ type Server struct {
 	maxRead      uint32
 	maxWrite     uint32
 	maxCredits   uint32
+	maxConns     int
 	requireEnc   bool
 	log          *slog.Logger
 	guid         [16]byte
 	startTime    time.Time
 
-	mu       sync.Mutex
-	listener net.Listener
+	mu          sync.Mutex
+	listener    net.Listener
+	activeConns map[net.Conn]struct{}
 }
 
 type Option func(*Server)
@@ -89,6 +96,8 @@ func New(opts ...Option) (*Server, error) {
 		maxRead:     defaultMaxRead,
 		maxWrite:    defaultMaxWrite,
 		maxCredits:  defaultMaxCredits,
+		maxConns:    defaultMaxConns,
+		activeConns: make(map[net.Conn]struct{}),
 		log:         slog.Default(),
 		startTime:   time.Now().UTC(),
 	}
@@ -158,7 +167,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 
 	go func() {
 		<-ctx.Done()
-		_ = ln.Close()
+		_ = s.Shutdown()
 	}()
 
 	var wg sync.WaitGroup
@@ -171,17 +180,48 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			}
 			return fmt.Errorf("server: accept: %w", err)
 		}
+		if !s.trackConn(c) {
+			_ = c.Close()
+			continue
+		}
 		wg.Go(func() {
+			defer s.untrackConn(c)
 			s.serveConn(ctx, c)
 		})
 	}
+}
+
+func (s *Server) trackConn(c net.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.activeConns == nil {
+		s.activeConns = make(map[net.Conn]struct{})
+	}
+	if s.maxConns > 0 && len(s.activeConns) >= s.maxConns {
+		return false
+	}
+	s.activeConns[c] = struct{}{}
+	return true
+}
+
+func (s *Server) untrackConn(c net.Conn) {
+	s.mu.Lock()
+	delete(s.activeConns, c)
+	s.mu.Unlock()
 }
 
 func (s *Server) Shutdown() error {
 	s.mu.Lock()
 	ln := s.listener
 	s.listener = nil
+	conns := make([]net.Conn, 0, len(s.activeConns))
+	for c := range s.activeConns {
+		conns = append(conns, c)
+	}
 	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
 	if ln != nil {
 		return ln.Close()
 	}
@@ -243,12 +283,15 @@ type conn struct {
 }
 
 func (s *Server) serveConn(ctx context.Context, c net.Conn) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.log.Error("smb connection panic recovered", "panic", r)
+		}
+	}()
 	defer c.Close()
 	connCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	sha := sha512.New()
-	sha.Write(nil)
 	cn := &conn{
 		srv:           s,
 		fc:            transport.NewFramedConn(c),
@@ -258,21 +301,27 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 		pending:       make(map[uint64]*pendingOp),
 		pendingByMsg:  make(map[uint64]*pendingOp),
 		asyncResp:     make(chan []byte, 64),
-		preauthHash:   sha.Sum(nil),
+		preauthHash:   make([]byte, sha512.Size),
 	}
 	defer cn.cleanup()
 
+	lastActive := time.Now()
 	for {
 		if err := ctx.Err(); err != nil {
 			return
 		}
-		cn.drainAsync()
+		if err := cn.drainAsync(); err != nil {
+			cn.log.Debug("write async error", "err", err)
+			return
+		}
 
-		_ = cn.fc.Underlying().SetReadDeadline(time.Now().Add(200 * time.Millisecond))
-		msg, err := cn.fc.ReadMessage()
+		msg, err := cn.fc.ReadMessageWithTimeouts(200*time.Millisecond, defaultBodyTimeout)
 		if err != nil {
-			var ne net.Error
-			if errors.As(err, &ne) && ne.Timeout() {
+			if errors.Is(err, transport.ErrIdleTimeout) {
+				if time.Since(lastActive) > defaultIdleTimeout {
+					cn.log.Debug("idle connection closed")
+					return
+				}
 				continue
 			}
 			if !errors.Is(err, net.ErrClosed) {
@@ -280,11 +329,13 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 			}
 			return
 		}
+		lastActive = time.Now()
 		_ = cn.fc.Underlying().SetReadDeadline(time.Time{})
 
 		if len(msg) >= 35 && msg[0] == 0xFF && msg[1] == 'S' && msg[2] == 'M' && msg[3] == 'B' && msg[4] == 0x72 {
 			cn.out = cn.out[:0]
 			if cn.handleSMB1Negotiate(msg) {
+				_ = cn.fc.Underlying().SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
 				if err := cn.fc.WriteMessage(cn.out); err != nil {
 					cn.log.Debug("write smb1 negotiate upgrade error", "err", err)
 					return
@@ -294,19 +345,17 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 			return
 		}
 
+		wasEncrypted := false
+		var transformSessID uint64
 		if len(msg) >= 4 && msg[0] == 0xFD {
-			dec, dErr := cn.openTransform(msg)
+			dec, tSessID, dErr := cn.openTransform(msg)
 			if dErr != nil {
 				cn.log.Debug("decrypt error", "err", dErr)
 				return
 			}
 			msg = dec
-		} else if len(msg) >= wire.HeaderSize {
-			sessID := binary.LittleEndian.Uint64(msg[40:48])
-			if sess := cn.getSession(sessID); sess != nil && sess.requireEncrypt {
-				cn.log.Debug("plaintext on encrypted session, dropping")
-				return
-			}
+			wasEncrypted = true
+			transformSessID = tSessID
 		}
 
 		cn.out = cn.out[:0]
@@ -317,15 +366,27 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 		if cmdBefore == wire.CmdNegotiate || cmdBefore == wire.CmdSessionSetup {
 			cn.updatePreauth(msg)
 		}
-		cn.handleMessage(connCtx, msg)
+		if !cn.handleMessageBound(connCtx, msg, wasEncrypted, transformSessID) {
+			return
+		}
 		if len(cn.out) > 0 {
-			if sealed, ok := cn.maybeSealResponse(cn.out); ok {
-				cn.out = sealed
+			sealed, ok, sealErr := cn.maybeSealResponse(cn.out)
+			if sealErr != nil {
+				cn.log.Debug("seal response failed, dropping connection", "err", sealErr)
+				return
 			}
-			if err := cn.fc.WriteMessage(cn.out); err != nil {
+			payload := cn.out
+			if ok {
+				payload = sealed
+			}
+			_ = cn.fc.Underlying().SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
+			if err := cn.fc.WriteMessage(payload); err != nil {
 				cn.log.Debug("write error", "err", err)
 				return
 			}
+		}
+		if cap(cn.out) > maxOutBufRetain {
+			cn.out = nil
 		}
 	}
 }
@@ -402,21 +463,32 @@ func (c *conn) handleSMB1Negotiate(msg []byte) bool {
 	return true
 }
 
-func (c *conn) drainAsync() {
+func (c *conn) drainAsync() error {
 	for {
 		select {
 		case resp := <-c.asyncResp:
+			sealed, ok, sealErr := c.maybeSealResponse(resp)
+			if sealErr != nil {
+				return sealErr
+			}
+			if ok {
+				resp = sealed
+			}
+			_ = c.fc.Underlying().SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
 			if err := c.fc.WriteMessage(resp); err != nil {
-				c.log.Debug("write async error", "err", err)
-				return
+				return err
 			}
 		default:
-			return
+			return nil
 		}
 	}
 }
 
-func (c *conn) handleMessage(ctx context.Context, msg []byte) {
+func (c *conn) handleMessage(ctx context.Context, msg []byte, wasEncrypted bool) bool {
+	return c.handleMessageBound(ctx, msg, wasEncrypted, 0)
+}
+
+func (c *conn) handleMessageBound(ctx context.Context, msg []byte, wasEncrypted bool, transformSessID uint64) bool {
 	type respEntry struct {
 		start   int
 		end     int
@@ -439,14 +511,14 @@ func (c *conn) handleMessage(ctx context.Context, msg []byte) {
 		var hdr wire.Header
 		if err := hdr.Parse(msg[off:]); err != nil {
 			c.log.Debug("bad header in compound", "err", err)
-			return
+			return true
 		}
 		nextCmd := hdr.NextCommand
 		subEnd := len(msg)
 		if nextCmd != 0 {
 			if int(nextCmd) < wire.HeaderSize || off+int(nextCmd) > len(msg) {
 				c.log.Debug("bad NextCommand in compound", "next", nextCmd)
-				return
+				return true
 			}
 			subEnd = off + int(nextCmd)
 		}
@@ -464,6 +536,23 @@ func (c *conn) handleMessage(ctx context.Context, msg []byte) {
 			}
 		}
 
+		// Enforce encryption and transform session binding on every command in a compound message.
+		if hdr.Command != wire.CmdNegotiate && hdr.Command != wire.CmdSessionSetup {
+			if wasEncrypted && transformSessID != 0 && hdr.SessionId != 0 && hdr.SessionId != transformSessID {
+				c.log.Debug("compound command session mismatch with transform header, dropping",
+					"cmd", hdr.Command, "hdrSess", hdr.SessionId, "transformSess", transformSessID)
+				c.out = c.out[:0]
+				return false
+			}
+			if !wasEncrypted {
+				if sess := c.getSession(hdr.SessionId); sess != nil && sess.requireEncrypt {
+					c.log.Debug("plaintext command on encrypted session, dropping", "cmd", hdr.Command)
+					c.out = c.out[:0]
+					return false
+				}
+			}
+		}
+
 		charge := uint32(hdr.CreditCharge)
 		if c.creditBalance >= charge {
 			c.creditBalance -= charge
@@ -478,7 +567,7 @@ func (c *conn) handleMessage(ctx context.Context, msg []byte) {
 					chainFailed = true
 					lastStatus = wire.StatusAccessDenied
 				}
-			} else if sess.requireSign {
+			} else if !wasEncrypted && sess.requireSign {
 				chainFailed = true
 				lastStatus = wire.StatusAccessDenied
 			}
@@ -599,6 +688,7 @@ func (c *conn) handleMessage(ctx context.Context, msg []byte) {
 			}
 		}
 	}
+	return true
 }
 
 func (c *conn) encodeResponseHeader(respStart int, hdr *wire.Header, status uint32, related bool) {

@@ -3,8 +3,10 @@ package client
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -227,7 +229,7 @@ func (c *AutonomyConfig) Normalize() {
 	if strings.TrimSpace(c.ListenAddr) == "" {
 		c.ListenAddr = "0.0.0.0:19451"
 	}
-	if c.BeaconPort == 0 {
+	if c.BeaconPort == 0 || c.BeaconPort < -1 || c.BeaconPort > 65535 {
 		c.BeaconPort = 19450
 	}
 	if c.HealIntervalSecs <= 0 {
@@ -272,7 +274,17 @@ func (p *Profile) EffectiveBestEffortCache() BestEffortCacheConfig {
 func (p *Profile) EffectiveAutonomy() AutonomyConfig {
 	cfg := DefaultAutonomyConfig()
 	if p != nil && p.Autonomy != nil {
-		cfg = *p.Autonomy
+		src := *p.Autonomy
+		if src.DomainAccel != nil {
+			src.DomainAccel = BoolPtr(*src.DomainAccel)
+		}
+		if src.DomainCollab != nil {
+			src.DomainCollab = BoolPtr(*src.DomainCollab)
+		}
+		if len(src.StaticPeers) > 0 {
+			src.StaticPeers = append([]string(nil), src.StaticPeers...)
+		}
+		cfg = src
 	}
 	cfg.Normalize()
 	return cfg
@@ -289,6 +301,9 @@ func DefaultProfilePath() (string, error) {
 func DefaultCacheDir() string {
 	dir, err := os.UserCacheDir()
 	if err != nil {
+		if runtime.GOOS != "windows" {
+			return filepath.Join(os.TempDir(), fmt.Sprintf("aran-client-cache-%d", os.Getuid()))
+		}
 		return filepath.Join(os.TempDir(), "aran-client-cache")
 	}
 	return filepath.Join(dir, "aran-client", "blocks")
@@ -316,6 +331,57 @@ func LoadProfile(path string) (*Profile, error) {
 	return &p, nil
 }
 
+// WriteFileAtomicPerm safely writes data to path via a temp file in the same directory,
+// syncing to disk before atomically renaming without ever unlinking the existing target.
+func WriteFileAtomicPerm(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	dirPerm := os.FileMode(0o755)
+	if perm&0o077 == 0 {
+		dirPerm = 0o700
+	}
+	if err := os.MkdirAll(dir, dirPerm); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Chmod(perm); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	var renameErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if renameErr = os.Rename(tmp, path); renameErr == nil {
+			cleanup = false
+			return nil
+		}
+		if runtime.GOOS != "windows" {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	return renameErr
+}
+
 func SaveProfile(path string, p *Profile) error {
 	if path == "" {
 		var err error
@@ -324,38 +390,20 @@ func SaveProfile(path string, p *Profile) error {
 			return err
 		}
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
+	if p == nil {
+		return errors.New("profile is nil")
 	}
-	p.UpdatedAt = time.Now().UTC()
-	raw, err := json.MarshalIndent(p, "", "  ")
+	// Copy to avoid mutating caller-owned struct concurrently.
+	cp := *p
+	cp.UpdatedAt = time.Now().UTC()
+	raw, err := json.MarshalIndent(&cp, "", "  ")
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
-	if err != nil {
+	if err := WriteFileAtomicPerm(path, raw, 0o600); err != nil {
 		return err
 	}
-	tmp := f.Name()
-	if _, err := f.Write(raw); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Chmod(0o600); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
+	p.UpdatedAt = cp.UpdatedAt
 	return nil
 }
 

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -119,31 +120,50 @@ func NewLocalBackend(root string) (*LocalBackend, error) {
 	return &LocalBackend{Root: abs}, nil
 }
 
-func (b *LocalBackend) fullPath(p string) string {
-	clean := path.Clean("/" + p)
+func (b *LocalBackend) fullPath(p string) (string, error) {
+	normalized := strings.ReplaceAll(p, "\\", "/")
+	clean := path.Clean("/" + normalized)
 	if clean == "/" {
 		clean = ""
 	}
-	return filepath.Join(b.Root, filepath.FromSlash(clean))
+	full := filepath.Join(b.Root, filepath.FromSlash(clean))
+	rel, err := filepath.Rel(b.Root, full)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("vfs: path escapes share root")
+	}
+	return full, nil
 }
 
 func (b *LocalBackend) Remove(_ context.Context, p string) error {
-	return os.RemoveAll(b.fullPath(p))
+	full, err := b.fullPath(p)
+	if err != nil {
+		return err
+	}
+	if full == b.Root {
+		return os.ErrPermission
+	}
+	return os.RemoveAll(full)
 }
 
 func (b *LocalBackend) Mkdir(_ context.Context, p string) error {
-	return os.MkdirAll(b.fullPath(p), 0o755)
+	full, err := b.fullPath(p)
+	if err != nil {
+		return err
+	}
+	return os.MkdirAll(full, 0o755)
 }
 
 func (b *LocalBackend) CopyChunk(_ context.Context, srcPath string, srcOffset, dstOffset, length int64) error {
-	srcFull := b.fullPath(srcPath)
-	dstFull := b.fullPath(srcPath)
+	srcFull, err := b.fullPath(srcPath)
+	if err != nil {
+		return err
+	}
 	src, err := os.Open(srcFull)
 	if err != nil {
 		return err
 	}
 	defer src.Close()
-	dst, err := os.OpenFile(dstFull, os.O_WRONLY, 0)
+	dst, err := os.OpenFile(srcFull, os.O_WRONLY, 0)
 	if err != nil {
 		return err
 	}
@@ -176,7 +196,10 @@ func (b *LocalBackend) CopyChunk(_ context.Context, srcPath string, srcOffset, d
 }
 
 func (b *LocalBackend) Open(_ context.Context, opts OpenOptions) (Handle, error) {
-	full := b.fullPath(opts.Path)
+	full, err := b.fullPath(opts.Path)
+	if err != nil {
+		return nil, err
+	}
 	if full == b.Root {
 		full = filepath.Join(b.Root, ".")
 	}
@@ -196,7 +219,7 @@ func (b *LocalBackend) Open(_ context.Context, opts OpenOptions) (Handle, error)
 	if err != nil {
 		return nil, err
 	}
-	return &localHandle{f: f, path: full, name: filepath.Base(full)}, nil
+	return &localHandle{f: f, root: b.Root, path: full, name: filepath.Base(full)}, nil
 }
 
 func getFlags(disp uint32, appendFile bool) int {
@@ -217,6 +240,7 @@ func getFlags(disp uint32, appendFile bool) int {
 
 type localHandle struct {
 	f    *os.File
+	root string
 	path string
 	name string
 }
@@ -271,13 +295,32 @@ func (h *localHandle) SetInfo(_ context.Context, req *SetInfoRequest) error {
 }
 
 func (h *localHandle) Rename(_ context.Context, newPath string, replaceIfExists bool) error {
-	newFull := filepath.Join(filepath.Dir(h.path), filepath.Base(filepath.FromSlash(newPath)))
+	normalized := strings.ReplaceAll(newPath, "\\", "/")
+	clean := path.Clean("/" + normalized)
+	if clean == "/" {
+		return os.ErrInvalid
+	}
+	var newFull string
+	if h.root != "" {
+		newFull = filepath.Join(h.root, filepath.FromSlash(clean))
+		rel, err := filepath.Rel(h.root, newFull)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return os.ErrPermission
+		}
+	} else {
+		newFull = filepath.Join(filepath.Dir(h.path), filepath.Base(filepath.FromSlash(normalized)))
+	}
 	if !replaceIfExists {
 		if _, err := os.Stat(newFull); err == nil {
 			return os.ErrExist
 		}
 	}
-	return os.Rename(h.path, newFull)
+	if err := os.Rename(h.path, newFull); err != nil {
+		return err
+	}
+	h.path = newFull
+	h.name = filepath.Base(newFull)
+	return nil
 }
 
 func (h *localHandle) Enumerate(_ context.Context, pattern string) iter.Seq2[FileInfo, error] {

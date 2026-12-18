@@ -740,12 +740,11 @@ func warmBlocks(ctx context.Context, p warmRunParams) (*WarmResult, error) {
 			return
 		}
 		emitMu.Lock()
+		defer emitMu.Unlock()
 		if !force && time.Since(lastEmit) < 150*time.Millisecond {
-			emitMu.Unlock()
 			return
 		}
 		lastEmit = time.Now()
-		emitMu.Unlock()
 
 		prog := snapshotProgress(phase)
 		if p.OnProgress != nil {
@@ -787,6 +786,9 @@ func warmBlocks(ctx context.Context, p warmRunParams) (*WarmResult, error) {
 						}
 						data, err := p.Fetcher.FetchBlock(ctx, h)
 						if err != nil {
+							if ctx.Err() != nil {
+								return
+							}
 							blockFailed = true
 							failedCnt.Add(1)
 							recordErr(fmt.Sprintf("block %s: %v", h, err))
@@ -797,8 +799,14 @@ func warmBlocks(ctx context.Context, p warmRunParams) (*WarmResult, error) {
 					}
 
 				maybeHead:
+					if ctx.Err() != nil {
+						return
+					}
 					if p.Mode == WarmModeCDN || p.Mode == WarmModeBoth {
 						if err := p.Fetcher.WarmBlockHead(ctx, h); err != nil {
+							if ctx.Err() != nil {
+								return
+							}
 							if !blockFailed {
 								blockFailed = true
 								failedCnt.Add(1)

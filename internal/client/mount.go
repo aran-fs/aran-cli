@@ -4,8 +4,30 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"time"
 )
+
+func validateUnixMountPoint(mp string) (string, error) {
+	mp = strings.TrimSpace(mp)
+	if mp == "" {
+		return "", fmt.Errorf("mount point is empty")
+	}
+	if strings.ContainsRune(mp, 0) || strings.HasPrefix(mp, "-") {
+		return "", fmt.Errorf("invalid mount point %q", mp)
+	}
+	for _, seg := range strings.Split(strings.ReplaceAll(mp, "\\", "/"), "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("mount point must not contain '..': %q", mp)
+		}
+	}
+	cleaned := filepath.Clean(mp)
+	if strings.HasPrefix(cleaned, "-") {
+		return "", fmt.Errorf("invalid mount point %q", mp)
+	}
+	return cleaned, nil
+}
 
 type MountOptions struct {
 	WebDAVURL   string       // e.g. http://127.0.0.1:18080/
@@ -69,7 +91,7 @@ func mountWithRclone(ctx context.Context, opts MountOptions) (*MountHandle, erro
 		return nil, fmt.Errorf("rclone not found in PATH")
 	}
 	args := []string{
-		"mount", ":webdav:", opts.MountPoint,
+		"mount",
 		"--webdav-url", strings.TrimRight(opts.WebDAVURL, "/") + "/",
 		"--webdav-vendor", "other",
 		"--vfs-cache-mode", "writes",
@@ -78,13 +100,16 @@ func mountWithRclone(ctx context.Context, opts MountOptions) (*MountHandle, erro
 	if opts.ReadOnly {
 		args = append(args, "--read-only")
 	}
+	args = append(args, "--", ":webdav:", opts.MountPoint)
 	cmd := exec.CommandContext(ctx, rclonePath, args...)
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start rclone mount: %w", err)
 	}
 	waitCh := make(chan error, 1)
+	done := make(chan struct{})
 	go func() {
 		waitCh <- cmd.Wait()
+		close(done)
 		close(waitCh)
 	}()
 	return &MountHandle{
@@ -93,10 +118,25 @@ func mountWithRclone(ctx context.Context, opts MountOptions) (*MountHandle, erro
 		WebDAVURL:  opts.WebDAVURL,
 		WaitCh:     waitCh,
 		unmountFn: func() error {
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
+			// Unmount cleanly first so --vfs-cache-mode writes flushes pending writes before stopping rclone.
 			_ = platformUnmount(opts.MountPoint)
+			select {
+			case <-done:
+				return nil
+			case <-time.After(3 * time.Second):
+			}
+			select {
+			case <-done:
+				return nil
+			default:
+				if cmd.Process != nil {
+					_ = cmd.Process.Kill()
+				}
+			}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+			}
 			return nil
 		},
 	}, nil

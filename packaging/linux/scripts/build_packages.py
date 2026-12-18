@@ -150,7 +150,9 @@ def build_deb(target: LinuxTarget, version: str, binary_path: Path, out_dir: Pat
         os.chmod(readme_dst, 0o644)
 
         changelog_gz = doc_dir / "changelog.Debian.gz"
-        with gzip.GzipFile(filename="", mode="wb", fileobj=changelog_gz.open("wb"), mtime=0) as gz:
+        with changelog_gz.open("wb") as raw_fh, gzip.GzipFile(
+            filename="", mode="wb", fileobj=raw_fh, mtime=0
+        ) as gz:
             gz.write(render_debian_changelog(version))
         os.chmod(changelog_gz, 0o644)
 

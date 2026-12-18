@@ -401,7 +401,7 @@ func TestManagerSecurityHeadersAndCSRFGuards(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /_ui/ = %d", rec.Code)
 	}
-	if rec.Header().Get("Content-Security-Policy") != "frame-ancestors 'none'" {
+	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
 		t.Fatalf("missing frame-ancestors CSP: %q", rec.Header().Get("Content-Security-Policy"))
 	}
 

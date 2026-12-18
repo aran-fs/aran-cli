@@ -1,24 +1,28 @@
 package wire
 
 import (
-	"strings"
+	"encoding/binary"
+	"unicode/utf16"
 )
 
 func UTF16FromBytes(b []byte) string {
-	var sb strings.Builder
-	sb.Grow(len(b) / 2)
-	for i := 0; i+1 < len(b); i += 2 {
-		r := rune(uint16(b[i]) | uint16(b[i+1])<<8)
-		sb.WriteRune(r)
+	n := len(b) / 2
+	if n == 0 {
+		return ""
 	}
-	return sb.String()
+	u := make([]uint16, n)
+	for i := range n {
+		u[i] = binary.LittleEndian.Uint16(b[i*2 : i*2+2])
+	}
+	return string(utf16.Decode(u))
 }
 
 func UTF16ToBytes(s string) []byte {
-	out := make([]byte, 0, len(s)*2)
-	for _, r := range s {
-		v := uint16(r)
-		out = append(out, byte(v), byte(v>>8))
+	u := utf16.Encode([]rune(s))
+	out := make([]byte, len(u)*2)
+	for i, v := range u {
+		out[i*2] = byte(v)
+		out[i*2+1] = byte(v >> 8)
 	}
 	return out
 }

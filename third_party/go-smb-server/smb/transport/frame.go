@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"time"
 )
 
 const (
@@ -40,7 +41,39 @@ func NewFramedConn(c net.Conn) *FramedConn {
 }
 
 func (f *FramedConn) ReadMessage() ([]byte, error) {
-	if _, err := io.ReadFull(f.r, f.hdrBuf[:]); err != nil {
+	return f.ReadMessageWithTimeouts(0, 0)
+}
+
+// ErrIdleTimeout is returned by ReadMessageWithTimeouts only when firstByteTimeout
+// expires before any byte of the next NetBIOS frame has been consumed (so the
+// framing boundary remains synchronized and the caller may safely poll again).
+var ErrIdleTimeout = errors.New("transport: idle timeout waiting for frame")
+
+// ReadMessageWithTimeouts waits up to firstByteTimeout for the first byte of the
+// next NetBIOS frame (returning ErrIdleTimeout cleanly without desynchronizing
+// the stream if no byte arrived), then switches to bodyTimeout to finish reading
+// the remaining header and frame payload.
+func (f *FramedConn) ReadMessageWithTimeouts(firstByteTimeout, bodyTimeout time.Duration) ([]byte, error) {
+	if firstByteTimeout > 0 && f.rawConn != nil {
+		_ = f.rawConn.SetReadDeadline(time.Now().Add(firstByteTimeout))
+	}
+	for {
+		n0, err := f.r.Read(f.hdrBuf[:1])
+		if n0 == 1 {
+			break
+		}
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				return nil, fmt.Errorf("%w: %v", ErrIdleTimeout, err)
+			}
+			return nil, fmt.Errorf("transport: read frame header: %w", err)
+		}
+	}
+	if bodyTimeout > 0 && f.rawConn != nil {
+		_ = f.rawConn.SetReadDeadline(time.Now().Add(bodyTimeout))
+	}
+	if _, err := io.ReadFull(f.r, f.hdrBuf[1:]); err != nil {
 		return nil, fmt.Errorf("transport: read frame header: %w", err)
 	}
 	if f.hdrBuf[0] != 0x00 {

@@ -21,20 +21,43 @@ import (
 
 const maxManifestBytes = aran.MaxManifestBytes
 
+// RedactSourceURL strips userinfo, sensitive query params, and fragments from HTTP/aran URLs.
+func RedactSourceURL(raw string) string {
+	return redactSourceURL(raw)
+}
+
 func redactSourceURL(raw string) string {
-	if IsAranURL(raw) {
-		if info, err := ParseAranURL(raw); err == nil {
+	trimmed := strings.TrimSpace(raw)
+	if IsAranURL(trimmed) {
+		if info, err := ParseAranURL(trimmed); err == nil {
 			return info.ManifestURL
 		}
+		// Malformed aran:// URL (e.g. contains userinfo or missing host): still strip credentials/query/fragment.
+		norm := normalizeAranURLInput(trimmed)
+		if idx := strings.IndexAny(norm, "?#"); idx >= 0 {
+			norm = norm[:idx]
+		}
+		if schemeEnd := strings.Index(norm, "://"); schemeEnd >= 0 {
+			rest := norm[schemeEnd+3:]
+			if at := strings.IndexByte(rest, '@'); at >= 0 {
+				slash := strings.IndexByte(rest, '/')
+				if slash < 0 || at < slash {
+					norm = norm[:schemeEnd+3] + "***@" + rest[at+1:]
+				}
+			}
+		}
+		return norm
 	}
-	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
-		if u, err := url.Parse(raw); err == nil {
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		if u, err := url.Parse(trimmed); err == nil {
 			u.User = nil
+			u.Fragment = ""
 			q := u.Query()
 			changed := false
 			for k := range q {
 				switch strings.ToLower(k) {
-				case "key", "pass", "password", "token", "api_key", "kem_private_key":
+				case "key", "pass", "password", "token", "api_key", "apikey", "secret", "kem_private_key", "auth":
 					q.Del(k)
 					changed = true
 				}
@@ -57,6 +80,18 @@ func readBoundedManifest(r io.Reader) ([]byte, error) {
 		return nil, fmt.Errorf("manifest exceeds maximum size of %d bytes", maxManifestBytes)
 	}
 	return raw, nil
+}
+
+func readBoundedManifestFile(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if fi, err := f.Stat(); err == nil && fi.Size() > int64(maxManifestBytes) {
+		return nil, fmt.Errorf("manifest %s exceeds maximum size of %d bytes", path, maxManifestBytes)
+	}
+	return readBoundedManifest(f)
 }
 
 // LocalEncryptOptions configures offline .Aran encryption into a local block pool + manifest.
@@ -164,6 +199,10 @@ func (u *localPoolUploader) UploadBlock(_ context.Context, ciphertext []byte) (s
 		n, err := w.Write(ciphertext)
 		return int64(n), err
 	}); err != nil {
+		// Another concurrent writer may have committed the exact same content-addressed block.
+		if u.hasValidBlock(h) {
+			return h, nil
+		}
 		return "", err
 	}
 	return h, nil
@@ -226,9 +265,11 @@ func EncryptLocalFile(ctx context.Context, opts LocalEncryptOptions) (*LocalEncr
 	var keyBytes, passBytes, kemPub []byte
 	if opts.Key != "" {
 		keyBytes = []byte(opts.Key)
+		defer clear(keyBytes)
 	}
 	if opts.Password != "" {
 		passBytes = []byte(opts.Password)
+		defer clear(passBytes)
 	}
 	if strings.TrimSpace(opts.KEMPublicKey) != "" {
 		kemPub = []byte(strings.TrimSpace(opts.KEMPublicKey))
@@ -298,7 +339,7 @@ func inspectManifestWithClient(ctx context.Context, source string, httpClient *h
 			return nil, fmt.Errorf("fetch manifest %s: %w", redactSourceURL(fetchTarget), err)
 		}
 	} else {
-		raw, err = os.ReadFile(fetchTarget)
+		raw, err = readBoundedManifestFile(fetchTarget)
 		if err != nil {
 			return nil, fmt.Errorf("read manifest %s: %w", fetchTarget, err)
 		}
@@ -363,7 +404,7 @@ func VerifyLocalManifest(manifestPath, poolDir string) (*VerifyResult, error) {
 	if mp == "" {
 		return nil, fmt.Errorf("manifest path is required")
 	}
-	raw, err := os.ReadFile(mp)
+	raw, err := readBoundedManifestFile(mp)
 	if err != nil {
 		return nil, fmt.Errorf("read manifest %s: %w", mp, err)
 	}
@@ -399,15 +440,30 @@ func VerifyLocalManifest(manifestPath, poolDir string) (*VerifyResult, error) {
 				defer wg.Done()
 				for h := range hashCh {
 					norm := strings.ToUpper(strings.TrimSpace(h))
+					if !blockHex40Re.MatchString(norm) {
+						mu.Lock()
+						res.CorruptBlocks = append(res.CorruptBlocks, norm)
+						mu.Unlock()
+						continue
+					}
 					blkPath := filepath.Join(pool, norm)
-					data, rErr := os.ReadFile(blkPath)
-					if errors.Is(rErr, os.ErrNotExist) {
+					f, openErr := os.Open(blkPath)
+					if errors.Is(openErr, os.ErrNotExist) {
 						mu.Lock()
 						res.MissingBlocks = append(res.MissingBlocks, norm)
 						mu.Unlock()
 						continue
 					}
-					if rErr != nil || !strings.EqualFold(aran.BlockHash(data), norm) {
+					if openErr != nil {
+						mu.Lock()
+						res.CorruptBlocks = append(res.CorruptBlocks, norm)
+						mu.Unlock()
+						continue
+					}
+					hasher := sha1.New()
+					_, copyErr := io.Copy(hasher, io.LimitReader(f, maxBlockTransferBytes+1))
+					_ = f.Close()
+					if copyErr != nil || !strings.EqualFold(hex.EncodeToString(hasher.Sum(nil)), norm) {
 						mu.Lock()
 						res.CorruptBlocks = append(res.CorruptBlocks, norm)
 						mu.Unlock()

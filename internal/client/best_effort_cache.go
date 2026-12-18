@@ -22,6 +22,7 @@ import (
 const (
 	defaultBestEffortMaxFiles = 20_000
 	usageFlushMinInterval     = 15 * time.Second
+	maxUsageEntries           = 50_000
 )
 
 // FileUsageRecord tracks read frequency and recency for usage-prioritized best-effort caching.
@@ -34,11 +35,15 @@ type FileUsageRecord struct {
 
 // UsageTracker records file read accesses and persists them alongside the local cache directory.
 type UsageTracker struct {
-	mu        sync.RWMutex
-	filePath  string
-	entries   map[string]FileUsageRecord
-	dirty     bool
-	lastFlush time.Time
+	mu           sync.RWMutex
+	flushMu      sync.Mutex
+	flushPending atomic.Bool
+	closed       atomic.Bool
+	flushWG      sync.WaitGroup
+	filePath     string
+	entries      map[string]FileUsageRecord
+	dirty        bool
+	lastFlush    time.Time
 }
 
 func NewUsageTracker(cacheDir string) *UsageTracker {
@@ -73,6 +78,17 @@ func (t *UsageTracker) load() {
 	t.mu.Unlock()
 }
 
+func scoreUsageRecord(rec FileUsageRecord, now time.Time) float64 {
+	if rec.AccessCount <= 0 {
+		return 0
+	}
+	hours := now.Sub(rec.LastAccessed).Hours()
+	if hours < 0 {
+		hours = 0
+	}
+	return float64(rec.AccessCount) * (1.0 + 1.0/(1.0+hours/24.0))
+}
+
 func (t *UsageTracker) RecordAccess(vault, filePath string) {
 	if t == nil || filePath == "" || filePath == "/" {
 		return
@@ -87,14 +103,57 @@ func (t *UsageTracker) RecordAccess(vault, filePath string) {
 	rec.AccessCount++
 	rec.LastAccessed = now
 	t.entries[key] = rec
+	// Bound in-memory entries by evicting the coldest 10% batch when cap is exceeded
+	// (amortized O(1) instead of scanning the entire map on every read).
+	if len(t.entries) > maxUsageEntries {
+		evictTarget := maxUsageEntries / 10
+		if evictTarget < 1 {
+			evictTarget = 1
+		}
+		type kv struct {
+			k string
+			t time.Time
+		}
+		all := make([]kv, 0, len(t.entries))
+		for k, v := range t.entries {
+			if k == key {
+				continue
+			}
+			all = append(all, kv{k: k, t: v.LastAccessed})
+		}
+		sort.Slice(all, func(i, j int) bool {
+			return all[i].t.Before(all[j].t)
+		})
+		if evictTarget > len(all) {
+			evictTarget = len(all)
+		}
+		for i := 0; i < evictTarget; i++ {
+			delete(t.entries, all[i].k)
+		}
+	}
 	t.dirty = true
-	if t.filePath != "" && time.Since(t.lastFlush) >= usageFlushMinInterval {
+	if !t.closed.Load() && t.filePath != "" && time.Since(t.lastFlush) >= usageFlushMinInterval {
 		shouldFlush = true
 	}
 	t.mu.Unlock()
-	if shouldFlush {
-		t.Flush()
+	if shouldFlush && !t.closed.Load() && t.flushPending.CompareAndSwap(false, true) {
+		t.flushWG.Add(1)
+		go func() {
+			defer t.flushWG.Done()
+			defer t.flushPending.Store(false)
+			t.Flush()
+		}()
 	}
+}
+
+// Close stops new background flushes, waits for any in-flight flush, and persists remaining updates.
+func (t *UsageTracker) Close() {
+	if t == nil {
+		return
+	}
+	t.closed.Store(true)
+	t.flushWG.Wait()
+	t.Flush()
 }
 
 func (t *UsageTracker) Score(vault, filePath string, now time.Time) float64 {
@@ -104,15 +163,10 @@ func (t *UsageTracker) Score(vault, filePath string, now time.Time) float64 {
 	t.mu.RLock()
 	rec, ok := t.entries[vault+":"+filePath]
 	t.mu.RUnlock()
-	if !ok || rec.AccessCount <= 0 {
+	if !ok {
 		return 0
 	}
-	hours := now.Sub(rec.LastAccessed).Hours()
-	if hours < 0 {
-		hours = 0
-	}
-	// Combine total access count with recency weight (half-life ~24h boost).
-	return float64(rec.AccessCount) * (1.0 + 1.0/(1.0+hours/24.0))
+	return scoreUsageRecord(rec, now)
 }
 
 func (t *UsageTracker) Snapshot(vault string) []FileUsageRecord {
@@ -128,14 +182,24 @@ func (t *UsageTracker) Snapshot(vault string) []FileUsageRecord {
 	}
 	t.mu.RUnlock()
 	now := time.Now().UTC()
-	sort.Slice(out, func(i, j int) bool {
-		si := t.Score(out[i].Vault, out[i].Path, now)
-		sj := t.Score(out[j].Vault, out[j].Path, now)
-		if si != sj {
-			return si > sj
+	// Precompute scores once so the comparator is strictly consistent under concurrent RecordAccess.
+	type scoredRec struct {
+		rec   FileUsageRecord
+		score float64
+	}
+	scored := make([]scoredRec, len(out))
+	for i, r := range out {
+		scored[i] = scoredRec{rec: r, score: scoreUsageRecord(r, now)}
+	}
+	sort.Slice(scored, func(i, j int) bool {
+		if scored[i].score != scored[j].score {
+			return scored[i].score > scored[j].score
 		}
-		return out[i].LastAccessed.After(out[j].LastAccessed)
+		return scored[i].rec.LastAccessed.After(scored[j].rec.LastAccessed)
 	})
+	for i := range scored {
+		out[i] = scored[i].rec
+	}
 	return out
 }
 
@@ -143,6 +207,9 @@ func (t *UsageTracker) Flush() {
 	if t == nil || t.filePath == "" {
 		return
 	}
+	t.flushMu.Lock()
+	defer t.flushMu.Unlock()
+
 	t.mu.Lock()
 	if !t.dirty {
 		t.mu.Unlock()
@@ -156,16 +223,17 @@ func (t *UsageTracker) Flush() {
 	t.lastFlush = time.Now()
 	t.mu.Unlock()
 
-	if err := os.MkdirAll(filepath.Dir(t.filePath), 0o700); err != nil {
-		return
-	}
 	raw, err := json.Marshal(list)
 	if err != nil {
+		t.mu.Lock()
+		t.dirty = true
+		t.mu.Unlock()
 		return
 	}
-	tmp := t.filePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err == nil {
-		_ = os.Rename(tmp, t.filePath)
+	if err := WriteFileAtomicPerm(t.filePath, raw, 0o600); err != nil {
+		t.mu.Lock()
+		t.dirty = true
+		t.mu.Unlock()
 	}
 }
 
@@ -196,12 +264,13 @@ func ComputeBestEffortTargetBytes(st arancache.CacheStats, targetPercent float64
 		budgetBytes = st.DiskMaxBytes
 	} else if st.DiskMaxPercent > 0 && st.DiskVolumeTotalBytes > 0 {
 		// Available volume budget up to DiskMaxPercent of total volume capacity, plus bytes already occupied by our cache.
+		// Allow negative headroom so volume-over-watermark conditions accurately report reduced/zero budget.
 		maxVolumeUsed := int64(float64(st.DiskVolumeTotalBytes) * (st.DiskMaxPercent / 100.0))
 		headroom := maxVolumeUsed - st.DiskVolumeUsedBytes
-		if headroom < 0 {
-			headroom = 0
-		}
 		budgetBytes = st.DiskBytes + headroom
+		if budgetBytes < 0 {
+			budgetBytes = 0
+		}
 	}
 	if budgetBytes <= 0 {
 		return 0, 0
@@ -239,6 +308,7 @@ type BestEffortCacheManager struct {
 	srv *LocalServer
 
 	mu         sync.Mutex
+	wg         sync.WaitGroup
 	cfg        BestEffortCacheConfig
 	closed     bool
 	running    bool
@@ -282,6 +352,7 @@ func (m *BestEffortCacheManager) Reconcile(cfg BestEffortCacheConfig) {
 	var loopCtx context.Context
 	if cfg.Enabled && m.loopCancel == nil {
 		loopCtx, m.loopCancel = context.WithCancel(context.Background())
+		m.wg.Add(1)
 	}
 	m.mu.Unlock()
 
@@ -289,7 +360,10 @@ func (m *BestEffortCacheManager) Reconcile(cfg BestEffortCacheConfig) {
 		oldLoopCancel()
 	}
 	if loopCtx != nil {
-		go m.backgroundLoop(loopCtx, time.Duration(cfg.IntervalMinutes)*time.Minute)
+		go func() {
+			defer m.wg.Done()
+			m.backgroundLoop(loopCtx, time.Duration(cfg.IntervalMinutes)*time.Minute)
+		}()
 	}
 }
 
@@ -308,6 +382,7 @@ func (m *BestEffortCacheManager) Close() {
 	if runCancel != nil {
 		runCancel()
 	}
+	m.wg.Wait()
 }
 
 func (m *BestEffortCacheManager) backgroundLoop(ctx context.Context, interval time.Duration) {
@@ -338,9 +413,9 @@ func (m *BestEffortCacheManager) TriggerAsync(override *BestEffortCacheConfig) (
 		return BestEffortCacheStatus{}, errors.New("best-effort cache manager is closed")
 	}
 	if m.running {
-		st := m.statusLocked()
+		st, targetPct := m.snapshotStatusLocked()
 		m.mu.Unlock()
-		return st, errors.New("已有正在进行的尽力缓存任务，请先等待完成或取消")
+		return m.enrichStatus(st, targetPct), errors.New("已有正在进行的尽力缓存任务，请先等待完成或取消")
 	}
 	cfg := m.cfg
 	if override != nil {
@@ -357,14 +432,16 @@ func (m *BestEffortCacheManager) TriggerAsync(override *BestEffortCacheConfig) (
 		Phase:     "scanning",
 		StartedAt: &now,
 	}
-	st := m.statusLocked()
+	st, targetPct := m.snapshotStatusLocked()
+	m.wg.Add(1)
 	m.mu.Unlock()
 
 	go func() {
+		defer m.wg.Done()
 		defer cancel()
 		_, _ = m.executeRun(ctx, cfg)
 	}()
-	return st, nil
+	return m.enrichStatus(st, targetPct), nil
 }
 
 func (m *BestEffortCacheManager) Cancel() bool {
@@ -381,11 +458,12 @@ func (m *BestEffortCacheManager) Cancel() bool {
 
 func (m *BestEffortCacheManager) Status() BestEffortCacheStatus {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.statusLocked()
+	st, targetPct := m.snapshotStatusLocked()
+	m.mu.Unlock()
+	return m.enrichStatus(st, targetPct)
 }
 
-func (m *BestEffortCacheManager) statusLocked() BestEffortCacheStatus {
+func (m *BestEffortCacheManager) snapshotStatusLocked() (BestEffortCacheStatus, float64) {
 	st := m.status
 	targetPct := m.cfg.TargetPercent
 	if m.running && st.Config.TargetPercent > 0 {
@@ -394,6 +472,11 @@ func (m *BestEffortCacheManager) statusLocked() BestEffortCacheStatus {
 		st.Config = m.cfg
 	}
 	st.Running = m.running
+	return st, targetPct
+}
+
+// enrichStatus performs disk directory scanning outside m.mu so Status() never stalls workers or Close().
+func (m *BestEffortCacheManager) enrichStatus(st BestEffortCacheStatus, targetPct float64) BestEffortCacheStatus {
 	if m.srv != nil && m.srv.cache != nil {
 		cs := m.srv.cache.Stats()
 		budget, target := ComputeBestEffortTargetBytes(cs, targetPct)
@@ -418,9 +501,9 @@ func (m *BestEffortCacheManager) RunOnce(ctx context.Context, override *BestEffo
 		return BestEffortCacheStatus{}, errors.New("best-effort cache manager is closed")
 	}
 	if m.running {
-		st := m.statusLocked()
+		st, targetPct := m.snapshotStatusLocked()
 		m.mu.Unlock()
-		return st, errors.New("已有正在进行的尽力缓存任务")
+		return m.enrichStatus(st, targetPct), errors.New("已有正在进行的尽力缓存任务")
 	}
 	cfg := m.cfg
 	if override != nil {
@@ -446,6 +529,11 @@ func (m *BestEffortCacheManager) RunOnce(ctx context.Context, override *BestEffo
 func (m *BestEffortCacheManager) executeRun(ctx context.Context, cfg BestEffortCacheConfig) (BestEffortCacheStatus, error) {
 	finish := func(phase string, err error) (BestEffortCacheStatus, error) {
 		fin := time.Now().UTC()
+		var cs arancache.CacheStats
+		hasCache := m.srv != nil && m.srv.cache != nil
+		if hasCache {
+			cs = m.srv.cache.Stats()
+		}
 		m.mu.Lock()
 		m.running = false
 		m.runCancel = nil
@@ -457,8 +545,7 @@ func (m *BestEffortCacheManager) executeRun(ctx context.Context, cfg BestEffortC
 		}
 		st := m.status
 		st.Config = cfg
-		if m.srv != nil && m.srv.cache != nil {
-			cs := m.srv.cache.Stats()
+		if hasCache {
 			budget, target := ComputeBestEffortTargetBytes(cs, cfg.TargetPercent)
 			st.BudgetBytes = budget
 			st.TargetBytes = target
@@ -524,9 +611,13 @@ func (m *BestEffortCacheManager) executeRun(ctx context.Context, cfg BestEffortC
 		})
 	case BestEffortStrategyUsage:
 		now := time.Now().UTC()
+		scores := make(map[string]float64, len(files))
+		for _, f := range files {
+			scores[f.Path] = m.srv.usageTracker.Score(vault, f.Path, now)
+		}
 		sort.SliceStable(files, func(i, j int) bool {
-			si := m.srv.usageTracker.Score(vault, files[i].Path, now)
-			sj := m.srv.usageTracker.Score(vault, files[j].Path, now)
+			si := scores[files[i].Path]
+			sj := scores[files[j].Path]
 			if si != sj {
 				return si > sj
 			}
@@ -550,6 +641,7 @@ func (m *BestEffortCacheManager) executeRun(ctx context.Context, cfg BestEffortC
 		hash     string
 		filePath string
 		estBytes int64
+		priority bool // Pass 1 head/hot block (touched on disk to avoid LRU priority inversion)
 	}
 	extractManifestBlocks := func(mf *aran.Manifest) []blockTask {
 		if mf == nil {
@@ -562,6 +654,10 @@ func (m *BestEffortCacheManager) executeRun(ctx context.Context, cfg BestEffortC
 				continue
 			}
 			sz := int64(ent.DataSize)
+			// Packed blocks (Offset > 0) hold multiple small files up to mf.BlockSize; estimate conservatively.
+			if ent.Offset > 0 && int64(mf.BlockSize) > sz {
+				sz = int64(mf.BlockSize)
+			}
 			if sz <= 0 {
 				sz = int64(mf.BlockSize)
 			}
@@ -628,12 +724,18 @@ func (m *BestEffortCacheManager) executeRun(ctx context.Context, cfg BestEffortC
 				}
 				seen[bt.hash] = struct{}{}
 				bt.filePath = fm.path
+				bt.priority = true
 				queue = append(queue, bt)
 			}
 		}
-		// Pass 2: Remaining blocks to continue approaching TargetPercent
+		// Pass 2: Remaining blocks to continue approaching TargetPercent (capped to avoid unbounded queue)
+		pass2Cap := (target - cs.DiskBytes) * 2
+		if pass2Cap < 64<<20 {
+			pass2Cap = 64 << 20
+		}
+		var pass2Queued int64
 		for _, fm := range loaded {
-			if len(fm.blocks) <= cfg.HeadBlocks {
+			if len(fm.blocks) <= cfg.HeadBlocks || pass2Queued >= pass2Cap {
 				continue
 			}
 			for _, bt := range fm.blocks[cfg.HeadBlocks:] {
@@ -643,13 +745,27 @@ func (m *BestEffortCacheManager) executeRun(ctx context.Context, cfg BestEffortC
 				seen[bt.hash] = struct{}{}
 				bt.filePath = fm.path
 				queue = append(queue, bt)
+				pass2Queued += bt.estBytes
+				if pass2Queued >= pass2Cap {
+					break
+				}
 			}
 		}
 	} else {
-		// Usage-first or Random: walk ordered files and enqueue all their blocks.
+		// Usage-first or Random: walk ordered files and enqueue blocks up to a generous budget cap
+		// so we do not load 20,000 manifests when only a small headroom remains.
+		queueCap := (target - cs.DiskBytes) * 2
+		if queueCap < 64<<20 {
+			queueCap = 64 << 20
+		}
+		var queuedNewBytes int64
+		diskDirScan := cs.DiskDir
 		for i := range files {
 			if ctx.Err() != nil {
 				return finish("cancelled", ctx.Err())
+			}
+			if queuedNewBytes >= queueCap {
+				break
 			}
 			raw, err := m.srv.loadManifestForVault(ctx, vault, &files[i])
 			if err != nil {
@@ -666,6 +782,11 @@ func (m *BestEffortCacheManager) executeRun(ctx context.Context, cfg BestEffortC
 				seen[bt.hash] = struct{}{}
 				bt.filePath = files[i].Path
 				queue = append(queue, bt)
+				if diskDirScan == "" {
+					queuedNewBytes += bt.estBytes
+				} else if fi, sErr := os.Stat(filepath.Join(diskDirScan, bt.hash)); sErr != nil || fi.IsDir() {
+					queuedNewBytes += bt.estBytes
+				}
 			}
 		}
 	}
@@ -698,9 +819,13 @@ func (m *BestEffortCacheManager) executeRun(ctx context.Context, cfg BestEffortC
 	}
 
 	var budgetMu sync.Mutex
+	curBudget := budget
+	curTarget := target
 	estDiskBytes := cs.DiskBytes
 	inflightBytes := int64(0)
+	committingBytes := int64(0)
 	writesSinceSync := 0
+	bytesSinceSync := int64(0)
 
 	type reserveResult int
 	const (
@@ -715,43 +840,61 @@ func (m *BestEffortCacheManager) executeRun(ctx context.Context, cfg BestEffortC
 		}
 		budgetMu.Lock()
 		defer budgetMu.Unlock()
-		if estDiskBytes >= target {
+		if curBudget <= 0 || curTarget <= 0 || estDiskBytes >= curTarget {
 			return reserveTargetReached
 		}
-		if estDiskBytes+inflightBytes >= target {
+		if estDiskBytes+inflightBytes+committingBytes >= curTarget {
 			return reserveInflightFull
 		}
-		if estDiskBytes+inflightBytes+est > budget {
+		if estDiskBytes+inflightBytes+committingBytes+est > curBudget {
 			return reserveSkipTooLarge
 		}
 		inflightBytes += est
 		return reserveOK
 	}
 
-	commitBlock := func(reserved int64, actual int64) (admitted bool, reached bool, needResync bool) {
+	// admitWrite atomically converts a fetch reservation into a committing write
+	// reservation so concurrent workers cannot overshoot curBudget during cache.Put.
+	admitWrite := func(reserved int64, actual int64) (admitted bool, reached bool) {
 		budgetMu.Lock()
 		defer budgetMu.Unlock()
 		inflightBytes -= reserved
 		if inflightBytes < 0 {
 			inflightBytes = 0
 		}
-		if estDiskBytes+actual > budget {
-			return false, estDiskBytes >= target, false
+		if curBudget <= 0 || curTarget <= 0 || estDiskBytes+committingBytes+actual > curBudget {
+			return false, estDiskBytes+committingBytes >= curTarget || curTarget <= 0
+		}
+		committingBytes += actual
+		return true, false
+	}
+
+	commitBlock := func(actual int64) (reached bool, needResync bool) {
+		budgetMu.Lock()
+		defer budgetMu.Unlock()
+		committingBytes -= actual
+		if committingBytes < 0 {
+			committingBytes = 0
 		}
 		estDiskBytes += actual
 		writesSinceSync++
-		needResync = writesSinceSync >= 64
+		bytesSinceSync += actual
+		needResync = writesSinceSync >= 16 || bytesSinceSync >= (16<<20)
 		if needResync {
 			writesSinceSync = 0
+			bytesSinceSync = 0
 		}
-		return true, estDiskBytes >= target, needResync
+		return estDiskBytes+committingBytes >= curTarget, needResync
 	}
 
 	resyncDiskBytes := func() (reached bool) {
-		cur := m.srv.cache.Stats().DiskBytes
+		curStats := m.srv.cache.Stats()
+		newBudget, newTarget := ComputeBestEffortTargetBytes(curStats, cfg.TargetPercent)
 		budgetMu.Lock()
-		estDiskBytes = cur
-		reached = estDiskBytes >= target
+		estDiskBytes = curStats.DiskBytes
+		curBudget = newBudget
+		curTarget = newTarget
+		reached = curBudget <= 0 || curTarget <= 0 || estDiskBytes >= curTarget
 		budgetMu.Unlock()
 		return reached
 	}
@@ -807,6 +950,10 @@ func (m *BestEffortCacheManager) executeRun(ctx context.Context, cfg BestEffortC
 					return
 				}
 				if isOnDisk(task.hash) {
+					if task.priority && diskDir != "" {
+						now := time.Now()
+						_ = os.Chtimes(filepath.Join(diskDir, task.hash), now, now)
+					}
 					alreadyCached.Add(1)
 					continue
 				}
@@ -823,8 +970,8 @@ func (m *BestEffortCacheManager) executeRun(ctx context.Context, cfg BestEffortC
 					if !admit {
 						continue
 					}
-					okCommit, doneNow, resync := commitBlock(reserved, int64(len(memData)))
-					if !okCommit {
+					okAdmit, doneNow := admitWrite(reserved, int64(len(memData)))
+					if !okAdmit {
 						if doneNow {
 							reachedTarget.Store(true)
 							fillCancel()
@@ -833,6 +980,7 @@ func (m *BestEffortCacheManager) executeRun(ctx context.Context, cfg BestEffortC
 						continue
 					}
 					m.srv.cache.Put(task.hash, memData)
+					doneNow, resync := commitBlock(int64(len(memData)))
 					fetched.Add(1)
 					bytesFetched.Add(int64(len(memData)))
 					if resync && resyncDiskBytes() {
@@ -880,8 +1028,8 @@ func (m *BestEffortCacheManager) executeRun(ctx context.Context, cfg BestEffortC
 					continue
 				}
 
-				okCommit, doneNow, resync := commitBlock(reserved, int64(len(data)))
-				if !okCommit {
+				okAdmit, doneNow := admitWrite(reserved, int64(len(data)))
+				if !okAdmit {
 					if doneNow {
 						reachedTarget.Store(true)
 						fillCancel()
@@ -890,6 +1038,7 @@ func (m *BestEffortCacheManager) executeRun(ctx context.Context, cfg BestEffortC
 					continue
 				}
 				m.srv.cache.Put(task.hash, data)
+				doneNow, resync := commitBlock(int64(len(data)))
 				fetched.Add(1)
 				bytesFetched.Add(int64(len(data)))
 				if resync && resyncDiskBytes() {

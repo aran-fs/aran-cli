@@ -196,3 +196,35 @@ func TestRawNTLMSSPHandshakeMatchesLibSMB2(t *testing.T) {
 		t.Fatalf("ntlm authenticate: err=%v id=%+v tokenLen=%d", err, s2.Identity, len(s2.OutputToken))
 	}
 }
+
+func TestSPNEGOOversizedDERLengthNoPanic(t *testing.T) {
+	payloads := [][]byte{
+		// 8-byte length whose high bit makes signed int negative on 64-bit platforms.
+		{0x60, 0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+		// Context tag 2 directly with 8-byte negative length (exercises findContextTag2).
+		{0xa2, 0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+		// 4-byte length exceeding uint31/max slice size.
+		{0xa2, 0x84, 0xff, 0xff, 0xff, 0xff, 0x00},
+		// Zero length-of-length (indefinite DER encoding).
+		{0xa2, 0x80, 0x00, 0x00},
+		// Truncated length bytes.
+		{0xa2, 0x83, 0x01},
+		// NegTokenResp with oversized length.
+		{0xa1, 0x88, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01},
+	}
+
+	lookup := &staticLookup{keys: map[string][]byte{"D\\u": NTOWFv2("pw", "u", "D")}}
+	for i, raw := range payloads {
+		if _, err := UnwrapSPNEGOToken(raw); err == nil {
+			t.Fatalf("case %d: expected error for malformed SPNEGO DER length", i)
+		}
+		// Authenticated server must reject malformed tokens without panicking.
+		authSrv := NewServer(lookup, "ARAN")()
+		if _, err := authSrv.Accept(context.Background(), raw); err == nil {
+			t.Fatalf("case %d: expected authenticated Accept to reject malformed SPNEGO token", i)
+		}
+		// Guest server must also never panic on malformed SPNEGO DER lengths.
+		guest := NewGuestServer("ARAN")()
+		_, _ = guest.Accept(context.Background(), raw)
+	}
+}

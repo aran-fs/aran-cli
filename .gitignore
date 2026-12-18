@@ -13,6 +13,7 @@ coverage.html
 /npm/aran-cli/dist/*.js
 /npm/aran-cli-slim/bin/
 /npm/aran-cli-slim/dist/*.js
+/npm/aran-cli-slim/dist/checksums.json
 *.tgz
 node_modules/
 

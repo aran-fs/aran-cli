@@ -54,7 +54,7 @@ export async function runAranClient(
 
     for (const sig of signals) {
       const handler = (): void => {
-        if (isWindows && sig === "SIGINT") {
+        if (sig === "SIGINT" && (isWindows || process.stdin.isTTY)) {
           return;
         }
         try {

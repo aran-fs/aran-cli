@@ -77,8 +77,14 @@ export function getBinaryPath(
 ): string {
   const override = process.env.ARAN_CLIENT_BINARY?.trim();
   if (override) {
-    if (!fs.existsSync(override)) {
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(override);
+    } catch {
       throw new Error(`ARAN_CLIENT_BINARY points to a missing file: ${override}`);
+    }
+    if (!stat.isFile()) {
+      throw new Error(`ARAN_CLIENT_BINARY does not point to a regular file: ${override}`);
     }
     ensureExecutable(override, platform);
     return override;

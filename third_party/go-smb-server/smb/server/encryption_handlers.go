@@ -8,52 +8,78 @@ import (
 	"github.com/aran-fs/aran-cli/third_party/go-smb-server/smb/wire"
 )
 
-func (c *conn) openTransform(transform []byte) ([]byte, error) {
+func (c *conn) openTransform(transform []byte) ([]byte, uint64, error) {
 	if len(transform) < encryption.TransformHeaderSize {
-		return nil, errors.New("server: transform shorter than header")
+		return nil, 0, errors.New("server: transform shorter than header")
 	}
 	sessID := binary.LittleEndian.Uint64(transform[44:52])
 	sess := c.getSession(sessID)
 	if sess == nil || sess.decryptionKey == nil {
-		return nil, errors.New("server: no decryption key for session")
+		return nil, 0, errors.New("server: no decryption key for session")
 	}
 	if sess.decCCM == nil {
 		ccm, err := encryption.NewAESCCM(sess.decryptionKey)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		sess.decCCM = ccm
 	}
-	return sess.decCCM.Open(transform)
+	plain, err := sess.decCCM.Open(transform)
+	if err != nil {
+		return nil, 0, err
+	}
+	return plain, sessID, nil
 }
 
-func (c *conn) maybeSealResponse(out []byte) ([]byte, bool) {
+func (c *conn) maybeSealResponse(out []byte) ([]byte, bool, error) {
 	if len(out) < wire.HeaderSize {
-		return nil, false
+		return nil, false, nil
 	}
-	cmd := binary.LittleEndian.Uint16(out[12:14])
-	if cmd == wire.CmdNegotiate || cmd == wire.CmdSessionSetup {
-		return nil, false
+	var targetSessID uint64
+	var targetSess *session
+	off := 0
+	for off+wire.HeaderSize <= len(out) {
+		sub := out[off:]
+		cmd := binary.LittleEndian.Uint16(sub[12:14])
+		nextCmd := binary.LittleEndian.Uint32(sub[20:24])
+		if cmd != wire.CmdNegotiate && cmd != wire.CmdSessionSetup {
+			sessID := binary.LittleEndian.Uint64(sub[40:48])
+			if sess := c.getSession(sessID); sess != nil && sess.requireEncrypt {
+				if targetSess != nil && targetSessID != sessID {
+					return nil, false, errors.New("server: refusing to mix multiple encrypted sessions in one compound response")
+				}
+				targetSessID = sessID
+				targetSess = sess
+			}
+		}
+		if nextCmd == 0 {
+			break
+		}
+		if int(nextCmd) < wire.HeaderSize || off+int(nextCmd) > len(out) {
+			break
+		}
+		off += int(nextCmd)
 	}
-	sessID := binary.LittleEndian.Uint64(out[40:48])
-	sess := c.getSession(sessID)
-	if sess == nil || sess.encryptionKey == nil || !sess.requireEncrypt {
-		return nil, false
+	if targetSess == nil {
+		return nil, false, nil
 	}
-	if sess.encCCM == nil {
-		ccm, err := encryption.NewAESCCM(sess.encryptionKey)
+	if targetSess.encryptionKey == nil {
+		return nil, false, errors.New("server: missing encryption key for encrypted session")
+	}
+	if targetSess.encCCM == nil {
+		ccm, err := encryption.NewAESCCM(targetSess.encryptionKey)
 		if err != nil {
 			c.log.Debug("seal: new ccm", "err", err)
-			return nil, false
+			return nil, false, err
 		}
-		sess.encCCM = ccm
+		targetSess.encCCM = ccm
 	}
-	sealed, err := sess.encCCM.Seal(out, sessID)
+	sealed, err := targetSess.encCCM.Seal(out, targetSessID)
 	if err != nil {
 		c.log.Debug("seal response", "err", err)
-		return nil, false
+		return nil, false, err
 	}
-	return sealed, true
+	return sealed, true, nil
 }
 
 func (c *conn) negotiateCapabilities() uint32 {

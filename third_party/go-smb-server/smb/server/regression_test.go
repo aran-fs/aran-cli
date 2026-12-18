@@ -165,7 +165,7 @@ func TestSignedCompoundPostPassSignaturesValid(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	c.handleMessage(context.Background(), append(cmd1, cmd2...))
+	c.handleMessage(context.Background(), append(cmd1, cmd2...), false)
 	out := c.out
 
 	var h1 wire.Header
@@ -274,7 +274,7 @@ func TestChangeNotifyNilTreeDoesNotPanic(t *testing.T) {
 	}
 	var fid [16]byte
 	req := buildChangeNotify(1, 999, fid, FileNotifyChangeFileName)
-	c.handleMessage(context.Background(), req)
+	c.handleMessage(context.Background(), req, false)
 	var rh wire.Header
 	if err := rh.Parse(c.out); err != nil {
 		t.Fatal(err)
@@ -412,3 +412,82 @@ func TestChangeNotify_ZeroOutputBufferLengthReturnsEmptyBody(t *testing.T) {
 }
 
 func cancelServe(fn context.CancelFunc) { fn() }
+
+func TestReadOversizedLengthCappedNoOOM(t *testing.T) {
+	backend := newMemBackend()
+	if h, err := backend.Open(context.Background(), vfs.OpenOptions{Path: "small.txt", Disposition: vfs.DispositionCreate}); err != nil {
+		t.Fatal(err)
+	} else {
+		_, _ = h.Write(context.Background(), 0, []byte("hello"))
+		_ = h.Close(context.Background())
+	}
+
+	client, srvConn := newPipeConns()
+	defer client.Close()
+	defer cancelServe(serveOn(newTestServer(backend), srvConn))
+
+	fc := transport.NewFramedConn(client)
+	negotiate(t, fc)
+	sessID := sessionSetup(t, fc)
+	treeID := treeConnect(t, fc, sessID)
+
+	mustWrite(t, fc, buildCreate(sessID, treeID, "small.txt", wire.FileOpen))
+	rh, resp := readReply(t, fc.Underlying())
+	if rh.Status != wire.StatusSuccess {
+		t.Fatalf("open: %#x", rh.Status)
+	}
+	var fid [16]byte
+	copy(fid[:], resp[64+64:64+80])
+
+	// Request 0xFFFFFFFF bytes (~4 GiB) on a 5-byte file; server must reject oversized read cleanly without OOM.
+	rhdr := wire.NewHeader(wire.CmdRead)
+	rhdr.SessionId = sessID
+	rhdr.TreeId = treeID
+	rhdr.MessageId = 10
+	rhdr.Credit = 1
+	var rbody [49]byte
+	binary.LittleEndian.PutUint16(rbody[0:2], 49)
+	binary.LittleEndian.PutUint32(rbody[4:8], 0xFFFFFFFF)
+	copy(rbody[16:32], fid[:])
+	mustWrite(t, fc, append(rhdr.Append(nil), rbody[:]...))
+
+	rh, _ = readReply(t, fc.Underlying())
+	if rh.Status != wire.StatusInvalidParameter {
+		t.Fatalf("oversized read status = %#x, want StatusInvalidParameter (%#x)", rh.Status, wire.StatusInvalidParameter)
+	}
+}
+
+func TestSetInfoRenameOverflowReturnsInvalidParameter(t *testing.T) {
+	backend := newMemBackend()
+	if h, err := backend.Open(context.Background(), vfs.OpenOptions{Path: "a.txt", Disposition: vfs.DispositionCreate}); err != nil {
+		t.Fatal(err)
+	} else {
+		_ = h.Close(context.Background())
+	}
+
+	client, srvConn := newPipeConns()
+	defer client.Close()
+	defer cancelServe(serveOn(newTestServer(backend), srvConn))
+
+	fc := transport.NewFramedConn(client)
+	negotiate(t, fc)
+	sessID := sessionSetup(t, fc)
+	treeID := treeConnect(t, fc, sessID)
+
+	mustWrite(t, fc, buildCreate(sessID, treeID, "a.txt", wire.FileOpen))
+	rh, resp := readReply(t, fc.Underlying())
+	if rh.Status != wire.StatusSuccess {
+		t.Fatalf("open: %#x", rh.Status)
+	}
+	var fid [16]byte
+	copy(fid[:], resp[64+64:64+80])
+
+	// FileRenameInformation with fnLen=0xFFFFFFF0 (uint32 20+fnLen would wrap around to 4).
+	renameBuf := make([]byte, 24)
+	binary.LittleEndian.PutUint32(renameBuf[16:20], 0xFFFFFFF0)
+	mustWrite(t, fc, buildSetInfo(sessID, treeID, fid, wire.FileRenameInformation, renameBuf))
+	rh, _ = readReply(t, fc.Underlying())
+	if rh.Status != wire.StatusInvalidParameter {
+		t.Fatalf("rename overflow status = %#x, want StatusInvalidParameter (%#x)", rh.Status, wire.StatusInvalidParameter)
+	}
+}

@@ -2,6 +2,8 @@ package client
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +11,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -106,8 +109,42 @@ func isRetryableHTTPStatus(code int) bool {
 	}
 }
 
+type redactedError struct {
+	msg   string
+	cause error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.cause }
+
+// redactURLError scrubs credentials/query tokens from any *url.Error in err
+// while preserving the error unwrap chain for errors.Is / errors.As.
+func redactURLError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if direct, ok := err.(*url.Error); ok {
+		if direct.URL == "" {
+			return err
+		}
+		cp := *direct
+		cp.URL = redactSourceURL(direct.URL)
+		return &cp
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) && ue != nil && ue.URL != "" {
+		cp := *ue
+		cp.URL = redactSourceURL(ue.URL)
+		return &redactedError{
+			msg:   strings.ReplaceAll(err.Error(), ue.URL, cp.URL),
+			cause: &cp,
+		}
+	}
+	return err
+}
+
 // isRetryableErr classifies whether a failed HTTP/block transfer attempt should be retried.
-// Parent context cancellation/expiration is never retried.
+// Parent context cancellation/expiration and permanent TLS/URL errors are never retried.
 func isRetryableErr(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
@@ -128,26 +165,42 @@ func isRetryableErr(ctx context.Context, err error) bool {
 	if errors.Is(err, context.Canceled) {
 		return false
 	}
+	// Unwrap *url.Error first: *url.Error implements net.Error, so checking net.Error
+	// directly would mistakenly match permanent TLS/scheme/redirect errors.
+	checkErr := err
+	var ue *url.Error
+	if errors.As(err, &ue) && ue != nil && ue.Err != nil {
+		checkErr = ue.Err
+	}
+	// Never retry TLS certificate/protocol validation failures.
+	var unknownAuth x509.UnknownAuthorityError
+	var hostErr x509.HostnameError
+	var certInvalid x509.CertificateInvalidError
+	var recHdrErr tls.RecordHeaderError
+	if errors.As(checkErr, &unknownAuth) || errors.As(checkErr, &hostErr) ||
+		errors.As(checkErr, &certInvalid) || errors.As(checkErr, &recHdrErr) {
+		return false
+	}
 	// If the per-request client timeout fired while the parent ctx is still alive, retry.
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(checkErr, context.DeadlineExceeded) {
 		return true
 	}
-	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+	if errors.Is(checkErr, io.EOF) || errors.Is(checkErr, io.ErrUnexpectedEOF) {
 		return true
 	}
 	var ne net.Error
-	if errors.As(err, &ne) {
+	if errors.As(checkErr, &ne) && ne.Timeout() {
 		return true
 	}
 	var opErr *net.OpError
-	if errors.As(err, &opErr) {
+	if errors.As(checkErr, &opErr) {
 		return true
 	}
 	var dnsErr *net.DNSError
-	if errors.As(err, &dnsErr) {
+	if errors.As(checkErr, &dnsErr) {
 		return true
 	}
-	msg := strings.ToLower(err.Error())
+	msg := strings.ToLower(checkErr.Error())
 	for _, pat := range []string{
 		"connection reset",
 		"broken pipe",
@@ -196,15 +249,15 @@ func retryBackoff(failedAttempt int, base time.Duration, err error) time.Duratio
 		failedAttempt = 1
 	}
 	d := base
+	if d > maxHTTPRetryWait {
+		d = maxHTTPRetryWait
+	}
 	for i := 1; i < failedAttempt; i++ {
-		d *= 3
-		if d > maxHTTPRetryWait {
+		if d >= maxHTTPRetryWait/3 {
 			d = maxHTTPRetryWait
 			break
 		}
-	}
-	if d > maxHTTPRetryWait {
-		d = maxHTTPRetryWait
+		d *= 3
 	}
 	// Apply +/-20% jitter so concurrent workers do not synchronize retries.
 	if d >= 5*time.Millisecond {
@@ -224,6 +277,9 @@ func retryBackoff(failedAttempt int, base time.Duration, err error) time.Duratio
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if d <= 0 {
 		return ctx.Err()
 	}
@@ -263,6 +319,13 @@ func doHTTPGetWithRetry(
 	baseDelay time.Duration,
 	label string,
 ) ([]byte, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 60 * time.Second, Transport: newResilientHTTPTransport()}
+		defer httpClient.CloseIdleConnections()
+	}
 	if maxAttempts <= 0 {
 		maxAttempts = defaultHTTPMaxAttempts
 	}
@@ -283,11 +346,11 @@ func doHTTPGetWithRetry(
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
 		if err != nil {
-			return nil, err
+			return nil, redactURLError(err)
 		}
 		resp, err := httpClient.Do(req)
 		if err != nil {
-			lastErr = err
+			lastErr = redactURLError(err)
 		} else {
 			if resp.StatusCode != http.StatusOK {
 				snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -316,5 +379,5 @@ func doHTTPGetWithRetry(
 		log.Printf("[aran-client] %s %s failed (attempt %d/%d): %v; retrying", label, redacted, attempt, maxAttempts, lastErr)
 		Debugf("http", "%s %s failed (attempt %d/%d): %v; retrying", label, redacted, attempt, maxAttempts, lastErr)
 	}
-	return nil, lastErr
+	return nil, redactURLError(lastErr)
 }

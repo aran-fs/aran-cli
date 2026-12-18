@@ -262,6 +262,9 @@ func (c *conn) handleSetInfo(ctx context.Context, msg []byte, tr *tree) uint32 {
 				return c.errBody(wire.StatusInvalidParameter)
 			}
 			newSize := readLE64(req.Buffer[0:8])
+			if newSize < 0 {
+				return c.errBody(wire.StatusInvalidParameter)
+			}
 			if si, ok := oh.h.(vfs.SetInfoer); ok {
 				if err := si.SetInfo(ctx, &vfs.SetInfoRequest{EndOfFile: &newSize}); err != nil {
 					return c.errBody(osErrToStatus(err))
@@ -274,15 +277,25 @@ func (c *conn) handleSetInfo(ctx context.Context, msg []byte, tr *tree) uint32 {
 			}
 			replaceIfExist := req.Buffer[0] != 0
 			fnLen := le32(req.Buffer[16:20])
-			if int(20+fnLen) > len(req.Buffer) {
+			if uint64(fnLen) > uint64(len(req.Buffer)-20) {
 				return c.errBody(wire.StatusInvalidParameter)
 			}
-			newName := wire.UTF16FromBytes(req.Buffer[20 : 20+fnLen])
+			newName := wire.UTF16FromBytes(req.Buffer[20 : 20+int(fnLen)])
 			if rn, ok := oh.h.(vfs.Renamer); ok {
 				if err := rn.Rename(ctx, newName, replaceIfExist); err != nil {
 					return c.errBody(osErrToStatus(err))
 				}
-				oh.path = newName
+				oldKey := oh.path
+				newKey := normalizeSMBKey(newName)
+				if oldKey != newKey {
+					if tr.locks != nil {
+						tr.locks.releaseFile(oldKey, req.FileId)
+					}
+					if tr.oplocks != nil {
+						tr.oplocks.release(oldKey)
+					}
+					oh.path = newKey
+				}
 			} else {
 				return c.errBody(wire.StatusNotSupported)
 			}

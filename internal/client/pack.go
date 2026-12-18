@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -583,17 +584,18 @@ func executePackBatch(
 // --- Compaction (offline pool & MetaServer vault) ---
 
 type scannedManifestItem struct {
-	id         string // filesystem path OR vault normalized path
-	node       *TreeNode
-	manifest   *aran.Manifest
-	raw        []byte
-	effKey     []byte
-	domainKey  string
-	prefixLen  int
-	tailStart  int64
-	tailLen    int
-	eligible   bool
-	oldTailSet []string // unique hashes in tail (or sentinel hash for 0-byte)
+	id          string // filesystem path OR vault normalized path
+	node        *TreeNode
+	manifest    *aran.Manifest
+	origSize    int64
+	origModTime time.Time
+	effKey      []byte
+	domainKey   string
+	prefixLen   int
+	tailStart   int64
+	tailLen     int
+	eligible    bool
+	oldTailSet  []string // unique hashes in tail (or sentinel hash for 0-byte)
 }
 
 type byteInterval struct {
@@ -688,10 +690,11 @@ func evaluateCompactionEligibility(items []*scannedManifestItem, threshold float
 		}
 
 		tailStart := int64(prefixLen) * int64(m.BlockSize)
-		tailLen := int(m.Size - tailStart)
-		if tailLen <= 0 || tailLen >= m.BlockSize {
+		tailLen64 := m.Size - tailStart
+		if tailLen64 <= 0 || tailLen64 >= int64(m.BlockSize) {
 			continue
 		}
+		tailLen := int(tailLen64)
 
 		cutoff := int64(float64(m.BlockSize) * threshold)
 		tailSeen := make(map[string]struct{})
@@ -749,6 +752,11 @@ func CompactLocalDir(ctx context.Context, opts CompactOptions) (*CompactResult, 
 	if poolDir == "" {
 		poolDir = filepath.Join(target, "meta")
 	}
+	if opts.PruneUnreferenced && !opts.DryRun {
+		if !isPoolStrictlyInsideDir(target, poolDir) {
+			return nil, fmt.Errorf("refusing --prune-unreferenced: pool directory %q is outside target %q and may be shared by other manifests", poolDir, target)
+		}
+	}
 
 	var manifestPaths []string
 	walkErr := filepath.WalkDir(target, func(p string, d fs.DirEntry, wErr error) error {
@@ -783,7 +791,7 @@ func CompactLocalDir(ctx context.Context, opts CompactOptions) (*CompactResult, 
 	var filesFailed, filesSkipped int
 
 	for _, mp := range manifestPaths {
-		raw, rErr := os.ReadFile(mp)
+		raw, rErr := readBoundedManifestFile(mp)
 		if rErr != nil {
 			filesFailed++
 			appendBoundedErr(&errs, fmt.Sprintf("%s: %v", mp, rErr))
@@ -795,7 +803,12 @@ func CompactLocalDir(ctx context.Context, opts CompactOptions) (*CompactResult, 
 			appendBoundedErr(&errs, fmt.Sprintf("%s: %v", mp, pErr))
 			continue
 		}
-		it := &scannedManifestItem{id: mp, manifest: m, raw: raw}
+		origFI, _ := os.Stat(mp)
+		it := &scannedManifestItem{id: mp, manifest: m}
+		if origFI != nil {
+			it.origSize = origFI.Size()
+			it.origModTime = origFI.ModTime()
+		}
 		var passSecret string
 		if m.KeyWrap != nil && m.KeyWrap.KEM != "" {
 			if strings.TrimSpace(opts.KEMPrivateKey) != "" {
@@ -810,7 +823,7 @@ func CompactLocalDir(ctx context.Context, opts CompactOptions) (*CompactResult, 
 		if kErr != nil {
 			filesSkipped++
 		} else {
-			it.effKey = effKey
+			it.effKey = append([]byte(nil), effKey...)
 		}
 		items = append(items, it)
 	}
@@ -834,6 +847,14 @@ func CompactLocalDir(ctx context.Context, opts CompactOptions) (*CompactResult, 
 		Fetcher:       fetcher,
 		Uploader:      localPool,
 		SaveManifest: func(it *scannedManifestItem, rawNew []byte) error {
+			// Guard against concurrent modification of local manifest during compaction (Lost Update).
+			if !it.origModTime.IsZero() {
+				if curFI, sErr := os.Stat(it.id); sErr == nil {
+					if curFI.Size() != it.origSize || !curFI.ModTime().Equal(it.origModTime) {
+						return fmt.Errorf("manifest %s was modified concurrently; skipping overwrite", it.id)
+					}
+				}
+			}
 			return writeFileAtomic(it.id, func(w io.Writer) (int64, error) {
 				n, wErr := w.Write(rawNew)
 				return int64(n), wErr
@@ -847,7 +868,17 @@ func CompactLocalDir(ctx context.Context, opts CompactOptions) (*CompactResult, 
 
 	// Optional pruning only when zero files failed/skipped across the scanned target and scoped strictly
 	// to hashes actually replaced during this compaction run that are no longer referenced anywhere under target.
+	// Safety: refuse to prune an external/shared pool outside target, and hold an exclusive lock file during prune.
 	if opts.PruneUnreferenced && !opts.DryRun && res.FilesFailed == 0 && res.FilesSkipped == 0 && len(replacedHashes) > 0 {
+		if !isPoolStrictlyInsideDir(target, poolDir) {
+			return res, fmt.Errorf("refusing --prune-unreferenced on external/shared pool %s outside target %s", poolDir, target)
+		}
+		unlockPool, lockErr := acquireDirLock(poolDir, ".compact.lock")
+		if lockErr != nil {
+			return res, fmt.Errorf("acquire pool lock for prune: %w", lockErr)
+		}
+		defer unlockPool()
+
 		stillReferenced := make(map[string]struct{})
 		cleanPool := filepath.Clean(poolDir)
 		pruneWalkErr := filepath.WalkDir(target, func(p string, d fs.DirEntry, wErr error) error {
@@ -863,7 +894,7 @@ func CompactLocalDir(ctx context.Context, opts CompactOptions) (*CompactResult, 
 			if !d.Type().IsRegular() || !protocol.HasAranSuffix(d.Name()) {
 				return nil
 			}
-			raw, rErr := os.ReadFile(p)
+			raw, rErr := readBoundedManifestFile(p)
 			if rErr != nil {
 				return fmt.Errorf("prune scan read %s: %w", p, rErr)
 			}
@@ -1082,34 +1113,8 @@ func compactVaultCore(
 				continue
 			}
 
-			var explicitKey, explicitPass []byte
-			if opts.Key != "" {
-				explicitKey = []byte(opts.Key)
-			} else if vi != nil && vi.DefaultKey != "" {
-				explicitKey = []byte(vi.DefaultKey)
-			}
-			if m.KeyWrap != nil && m.KeyWrap.KEM != "" {
-				switch {
-				case strings.TrimSpace(opts.KEMPrivateKey) != "":
-					explicitPass = []byte(strings.TrimSpace(opts.KEMPrivateKey))
-				case vi != nil && strings.TrimSpace(vi.DefaultKEMPrivateKey) != "":
-					explicitPass = []byte(strings.TrimSpace(vi.DefaultKEMPrivateKey))
-				case opts.Password != "":
-					explicitPass = []byte(opts.Password)
-				case vi != nil && vi.DefaultPassword != "":
-					explicitPass = []byte(vi.DefaultPassword)
-				}
-			} else {
-				switch {
-				case opts.Password != "":
-					explicitPass = []byte(opts.Password)
-				case vi != nil && vi.DefaultPassword != "":
-					explicitPass = []byte(vi.DefaultPassword)
-				}
-			}
-
-			it := &scannedManifestItem{id: e.Path, node: e, manifest: m, raw: raw}
-			effKey, kErr := aran.ResolveKey(explicitKey, m, explicitPass)
+			it := &scannedManifestItem{id: e.Path, node: e, manifest: m}
+			effKey, kErr := resolveVaultDecryptionKey(m, vi, opts.Key, opts.Password, opts.KEMPrivateKey)
 			if kErr != nil {
 				filesSkipped++
 			} else {
@@ -1138,7 +1143,11 @@ func compactVaultCore(
 		Fetcher:       fetcher,
 		Uploader:      fetcher,
 		SaveManifest: func(it *scannedManifestItem, rawNew []byte) error {
-			_, putErr := api.PutManifest(ctx, vault, it.id, rawNew)
+			etag := ""
+			if it.node != nil {
+				etag = it.node.ETag
+			}
+			_, putErr := api.PutManifestIfMatch(ctx, vault, it.id, rawNew, etag)
 			if putErr != nil {
 				return putErr
 			}
@@ -1304,7 +1313,8 @@ func runCompactionPipeline(ctx context.Context, p compactionParams) (*CompactRes
 							return
 						}
 						it := nonZeroItems[idx]
-						r := aran.NewReader(ctx, it.manifest, it.effKey, p.Fetcher, DefaultDownloadConcurrency)
+						// prefetchAhead=0: we only read a single <BlockSize tail, so do not spawn detached prefetch goroutines.
+						r := aran.NewReader(ctx, it.manifest, it.effKey, p.Fetcher, 0)
 						tailBuf := make([]byte, it.tailLen)
 						_, rErr := io.ReadFull(io.NewSectionReader(r, it.tailStart, int64(it.tailLen)), tailBuf)
 						_ = r.Close()
@@ -1354,6 +1364,39 @@ func runCompactionPipeline(ctx context.Context, p compactionParams) (*CompactRes
 			Concurrency: conc,
 		}
 
+		// Re-check whether the readable subset still achieves real block savings.
+		readableOldSet := make(map[string]struct{})
+		for _, it := range readableNonZero {
+			for _, h := range it.oldTailSet {
+				readableOldSet[h] = struct{}{}
+			}
+		}
+		for _, it := range zeroItems {
+			for _, h := range it.oldTailSet {
+				readableOldSet[h] = struct{}{}
+			}
+		}
+		if len(readableNonZero) == 0 && len(zeroItems) < 2 {
+			for _, it := range grp {
+				clear(it.effKey)
+			}
+			emit("compacting")
+			continue
+		}
+		if len(frags) > 0 {
+			readableSizes := make([]aran.PackFragmentSize, len(frags))
+			for i, fg := range frags {
+				readableSizes[i] = aran.PackFragmentSize{ID: fg.ID, Size: len(fg.Data)}
+			}
+			if plan, pErr := aran.PlanFragmentPacking(readableSizes, sample.BlockSize, p.Strategy); pErr == nil && len(plan.Bins) >= len(readableOldSet) {
+				for _, it := range grp {
+					clear(it.effKey)
+				}
+				emit("compacting")
+				continue
+			}
+		}
+
 		var packRes *aran.PackBlocksResult
 		var reusableZeroHash string
 		actualNew := 0
@@ -1363,6 +1406,9 @@ func runCompactionPipeline(ctx context.Context, p compactionParams) (*CompactRes
 			if pkErr != nil {
 				filesFailed += len(readableNonZero)
 				appendBoundedErr(&errs, fmt.Sprintf("pack group: %v", pkErr))
+				for _, it := range grp {
+					clear(it.effKey)
+				}
 				continue
 			}
 			actualNew = packRes.PackBlocks
@@ -1374,12 +1420,16 @@ func runCompactionPipeline(ctx context.Context, p compactionParams) (*CompactRes
 			if zErr != nil {
 				filesFailed += len(zeroItems)
 				appendBoundedErr(&errs, fmt.Sprintf("zero sentinel: %v", zErr))
+				for _, it := range grp {
+					clear(it.effKey)
+				}
 				continue
 			}
 			reusableZeroHash = firstZero.Hash
 			actualNew = 1
 		}
 
+		groupReplaced := make(map[string]struct{})
 		for _, it := range readableNonZero {
 			var entries []aran.BlockEntry
 			if it.prefixLen > 0 {
@@ -1399,12 +1449,19 @@ func runCompactionPipeline(ctx context.Context, p compactionParams) (*CompactRes
 			}
 			filesCompacted++
 			for _, h := range it.oldTailSet {
-				replacedHashes[strings.ToUpper(h)] = struct{}{}
+				uh := strings.ToUpper(h)
+				replacedHashes[uh] = struct{}{}
+				groupReplaced[uh] = struct{}{}
 			}
 		}
 		if reusableZeroHash != "" {
 			for _, it := range zeroItems {
-				ze, _ := aran.EncryptZeroSentinel(ctx, encOpts, reusableZeroHash, p.Uploader)
+				ze, zErr := aran.EncryptZeroSentinel(ctx, encOpts, reusableZeroHash, p.Uploader)
+				if zErr != nil {
+					filesFailed++
+					appendBoundedErr(&errs, fmt.Sprintf("zero sentinel %s: %v", it.id, zErr))
+					continue
+				}
 				_, rawNew, bErr := aran.BuildManifest([]aran.BlockEntry{ze}, it.manifest.BlockSize, it.manifest.Method, 0, it.manifest.Key, it.manifest.KeyWrap)
 				if bErr != nil {
 					filesFailed++
@@ -1418,15 +1475,23 @@ func runCompactionPipeline(ctx context.Context, p compactionParams) (*CompactRes
 				}
 				filesCompacted++
 				for _, h := range it.oldTailSet {
-					replacedHashes[strings.ToUpper(h)] = struct{}{}
+					uh := strings.ToUpper(h)
+					replacedHashes[uh] = struct{}{}
+					groupReplaced[uh] = struct{}{}
 				}
 			}
 		}
 
-		oldBlocksTotal += oldUnique
-		newBlocksTotal += actualNew
-		if oldUnique > actualNew {
-			bytesSavedEst += int64(oldUnique-actualNew) * int64(sample.BlockSize)
+		for _, it := range grp {
+			clear(it.effKey)
+		}
+		actualOld := len(groupReplaced)
+		if actualOld > 0 {
+			oldBlocksTotal += actualOld
+			newBlocksTotal += actualNew
+			if actualOld > actualNew {
+				bytesSavedEst += int64(actualOld-actualNew) * int64(sample.BlockSize)
+			}
 		}
 		emit("compacting")
 	}
@@ -1475,7 +1540,12 @@ func (f *localDirBlockFetcher) FetchBlock(_ context.Context, hash string) ([]byt
 	if err := aran.ValidateHash(norm); err != nil {
 		return nil, err
 	}
-	return os.ReadFile(filepath.Join(f.poolDir, norm))
+	fp, err := os.Open(filepath.Join(f.poolDir, norm))
+	if err != nil {
+		return nil, err
+	}
+	defer fp.Close()
+	return readBoundedBody(fp, -1, maxBlockTransferBytes)
 }
 
 // UnpackManifest detaches a packed or shared .Aran file into dedicated unshared blocks
@@ -1544,27 +1614,11 @@ func UnpackManifest(ctx context.Context, prof *Profile, opts UnpackOptions) (*Un
 		if err != nil {
 			return nil, err
 		}
-		var explicitKey, explicitPass []byte
-		if opts.Key != "" {
-			explicitKey = []byte(opts.Key)
-		} else if vi != nil && vi.DefaultKey != "" {
-			explicitKey = []byte(vi.DefaultKey)
-		}
-		if opts.KEMPrivateKey != "" {
-			explicitPass = []byte(opts.KEMPrivateKey)
-		} else if opts.Password != "" {
-			explicitPass = []byte(opts.Password)
-		} else if vi != nil {
-			if srcManifest.KeyWrap != nil && srcManifest.KeyWrap.KEM != "" && vi.DefaultKEMPrivateKey != "" {
-				explicitPass = []byte(vi.DefaultKEMPrivateKey)
-			} else if vi.DefaultPassword != "" {
-				explicitPass = []byte(vi.DefaultPassword)
-			}
-		}
-		effSrcKey, err = aran.ResolveKey(explicitKey, srcManifest, explicitPass)
+		effSrcKey, err = resolveVaultDecryptionKey(srcManifest, vi, opts.Key, opts.Password, opts.KEMPrivateKey)
 		if err != nil {
 			return nil, fmt.Errorf("resolve decryption key: %w", err)
 		}
+		defer clear(effSrcKey)
 		fetcher := buildProfileFetcher(api, prof, bundle, vault)
 		cleanup = fetcher.Close
 		readerFetcher = fetcher
@@ -1585,7 +1639,7 @@ func UnpackManifest(ctx context.Context, prof *Profile, opts UnpackOptions) (*Un
 			return pErr
 		}
 	} else {
-		rawM, err := os.ReadFile(src)
+		rawM, err := readBoundedManifestFile(src)
 		if err != nil {
 			return nil, fmt.Errorf("read manifest %s: %w", src, err)
 		}
@@ -1653,14 +1707,17 @@ func UnpackManifest(ctx context.Context, prof *Profile, opts UnpackOptions) (*Un
 	}
 	if opts.NewKey != "" {
 		encOpts.Key = []byte(opts.NewKey)
+	} else if opts.NewEmbedKey && opts.NewPassword == "" && strings.TrimSpace(opts.NewKEMPublicKey) == "" {
+		// Never fall back to the public hardcoded aran.DefaultKey when embedding a key.
+		var rawKey [32]byte
+		if _, rErr := rand.Read(rawKey[:]); rErr != nil {
+			return nil, fmt.Errorf("generate embedded key: %w", rErr)
+		}
+		encOpts.Key = []byte(hex.EncodeToString(rawKey[:]))
+		clear(rawKey[:])
 	} else if !opts.NewEmbedKey && opts.NewPassword == "" && strings.TrimSpace(opts.NewKEMPublicKey) == "" {
-		// Preserve existing key if no new protection was requested, EXCEPT when the old key was a shared key
-		// or empty default? Keep explicit caller Key or existing effKey when no re-key requested;
-		// wait: if NewPassword or NewKEMPublicKey is given without NewKey, EncryptStream automatically
-		// generates a fresh random 32B key so the unpacked copy doesn't even share the old batch key!
 		encOpts.Key = effSrcKey
 		if srcManifest.KeyWrap != nil && opts.NewMethod == "" && opts.NewBlockSize == 0 {
-			// Preserve existing key_wrap only if not replacing protection; otherwise fresh key/wrap applies.
 			encOpts.WrapKEMPublicKey = nil
 		}
 	}
@@ -1673,35 +1730,39 @@ func UnpackManifest(ctx context.Context, prof *Profile, opts UnpackOptions) (*Un
 	}
 
 	encOpts.Concurrency = DefaultDownloadConcurrency
-	r := aran.NewReader(ctx, srcManifest, effSrcKey, readerFetcher, DefaultDownloadConcurrency)
-	defer r.Close()
+	readCtx, cancelRead := context.WithCancel(ctx)
+	r := aran.NewReader(readCtx, srcManifest, effSrcKey, readerFetcher, DefaultDownloadConcurrency)
+	defer func() {
+		cancelRead()
+		_ = r.Close()
+	}()
 
-	// Preserve existing Key/KeyWrap only if caller did not ask to change key/protection;
-	// if caller did not change anything but just unpacked shared blocks, keep srcManifest.KeyWrap / srcManifest.Key.
+	// Preserve existing Key/KeyWrap only if caller did not ask to change key/protection
+	// AND did not override decryption with an external --key that differs from manifest's Key/KeyWrap.
 	var newM *aran.Manifest
 	var rawNew []byte
-	preserveOldWrap := opts.NewKey == "" && opts.NewPassword == "" && strings.TrimSpace(opts.NewKEMPublicKey) == "" && !opts.NewEmbedKey
+	preserveOldWrap := opts.Key == "" && opts.NewKey == "" && opts.NewPassword == "" && strings.TrimSpace(opts.NewKEMPublicKey) == "" && !opts.NewEmbedKey
 	if preserveOldWrap && (srcManifest.Key != "" || srcManifest.KeyWrap != nil) {
 		noWrapOpts := encOpts
 		noWrapOpts.EmbedPlainKey = false
 		noWrapOpts.WrapPassword = nil
 		noWrapOpts.WrapKEMPublicKey = nil
 		// Stream into fresh blocks (preserving original size semantics cleanly)
-		full, tail, totalSz, fErr := aran.EncryptFullBlocks(ctx, r, noWrapOpts, uploader)
+		full, tail, totalSz, fErr := aran.EncryptFullBlocks(readCtx, r, noWrapOpts, uploader)
 		if fErr != nil {
 			return nil, fErr
 		}
 		var entries []aran.BlockEntry
 		entries = append(entries, full...)
 		if totalSz == 0 {
-			ze, zErr := aran.EncryptZeroSentinel(ctx, noWrapOpts, "", uploader)
+			ze, zErr := aran.EncryptZeroSentinel(readCtx, noWrapOpts, "", uploader)
 			if zErr != nil {
 				return nil, zErr
 			}
 			entries = append(entries, ze)
 		} else if len(tail) > 0 {
 			// Pack single tail into its own dedicated block (zero sharing!)
-			pk, pkErr := aran.PackFragments(ctx, []aran.PackFragment{{ID: "tail", Data: tail}}, noWrapOpts, aran.PackStrategyFFD, uploader)
+			pk, pkErr := aran.PackFragments(readCtx, []aran.PackFragment{{ID: "tail", Data: tail}}, noWrapOpts, aran.PackStrategyFFD, uploader)
 			if pkErr != nil {
 				return nil, pkErr
 			}
@@ -1709,7 +1770,7 @@ func UnpackManifest(ctx context.Context, prof *Profile, opts UnpackOptions) (*Un
 		}
 		newM, rawNew, err = aran.BuildManifest(entries, newBS, newMethod, totalSz, srcManifest.Key, srcManifest.KeyWrap)
 	} else {
-		newM, rawNew, err = aran.EncryptStream(ctx, r, encOpts, uploader)
+		newM, rawNew, err = aran.EncryptStream(readCtx, r, encOpts, uploader)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("re-encrypt standalone manifest: %w", err)
@@ -1737,3 +1798,59 @@ func UnpackManifest(ctx context.Context, prof *Profile, opts UnpackOptions) (*Un
 
 // Silence unused import warning if bytes is needed for future helpers
 var _ = bytes.Compare
+
+// isPoolStrictlyInsideDir verifies that poolDir resides inside targetDir (after resolving symlinks),
+// preventing --prune-unreferenced from deleting blocks in an external/shared pool.
+func isPoolStrictlyInsideDir(targetDir, poolDir string) bool {
+	absTarget, err := filepath.Abs(targetDir)
+	if err != nil {
+		return false
+	}
+	absPool, err := filepath.Abs(poolDir)
+	if err != nil {
+		return false
+	}
+	if evalTarget, eErr := filepath.EvalSymlinks(absTarget); eErr == nil {
+		absTarget = evalTarget
+	}
+	if evalPool, eErr := filepath.EvalSymlinks(absPool); eErr == nil {
+		absPool = evalPool
+	} else {
+		// Pool directory may not exist yet (e.g. macOS /var -> /private/var):
+		// resolve symlinks on the nearest existing ancestor and re-join suffix.
+		cur := absPool
+		var tail []string
+		for {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			tail = append([]string{filepath.Base(cur)}, tail...)
+			cur = parent
+			if evalAnc, aErr := filepath.EvalSymlinks(cur); aErr == nil {
+				absPool = filepath.Join(append([]string{evalAnc}, tail...)...)
+				break
+			}
+		}
+	}
+	rel, err := filepath.Rel(absTarget, absPool)
+	if err != nil {
+		return false
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
+
+// acquireDirLock creates an exclusive lockfile inside dir to serialize destructive pool operations.
+func acquireDirLock(dir, name string) (func(), error) {
+	lockPath := filepath.Join(dir, name)
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("pool is busy (lock %s exists): %w", lockPath, err)
+	}
+	_, _ = fmt.Fprintf(f, "pid=%d time=%s\n", os.Getpid(), time.Now().UTC().Format(time.RFC3339))
+	_ = f.Close()
+	return func() { _ = os.Remove(lockPath) }, nil
+}

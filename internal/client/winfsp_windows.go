@@ -13,6 +13,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/winfsp/go-winfsp"
 	"github.com/winfsp/go-winfsp/gofs"
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 
 	"github.com/aran-fs/aran-core/aran"
@@ -93,6 +95,41 @@ func platformDetectWinFsp() WinFspStatus {
 	}
 }
 
+func isAllowedWinFspDownloadURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "github.com" || host == "objects.githubusercontent.com" || host == "release-assets.githubusercontent.com"
+}
+
+func newWinFspHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: newResilientHTTPTransport(),
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			if !isAllowedWinFspDownloadURL(req.URL.String()) {
+				return fmt.Errorf("refused redirect to untrusted host %q", req.URL.Host)
+			}
+			return nil
+		},
+	}
+}
+
+func systemPowerShellPath() string {
+	if root := strings.TrimSpace(os.Getenv("SystemRoot")); root != "" {
+		p := filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
+	}
+	return `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
+}
+
 func resolveLatestWinFspMSIURL(ctx context.Context) string {
 	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
@@ -102,7 +139,17 @@ func resolveLatestWinFspMSIURL(ctx context.Context) string {
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "aran-client")
-	resp, err := http.DefaultClient.Do(req)
+	hc := &http.Client{
+		Timeout:   8 * time.Second,
+		Transport: newResilientHTTPTransport(),
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if !strings.EqualFold(req.URL.Scheme, "https") {
+				return errors.New("refused non-HTTPS redirect")
+			}
+			return nil
+		},
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		return DefaultWinFspInstallerURL
 	}
@@ -116,9 +163,9 @@ func resolveLatestWinFspMSIURL(ctx context.Context) string {
 			URL  string `json:"browser_download_url"`
 		} `json:"assets"`
 	}
-	if json.NewDecoder(resp.Body).Decode(&rel) == nil {
+	if json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&rel) == nil {
 		for _, a := range rel.Assets {
-			if strings.HasSuffix(strings.ToLower(a.Name), ".msi") && a.URL != "" {
+			if strings.HasSuffix(strings.ToLower(a.Name), ".msi") && isAllowedWinFspDownloadURL(a.URL) {
 				return a.URL
 			}
 		}
@@ -159,7 +206,7 @@ func platformInstallWinFsp(ctx context.Context) (WinFspStatus, error) {
 		return platformDetectWinFsp(), err
 	}
 	req.Header.Set("User-Agent", "aran-client")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := newWinFspHTTPClient(5 * time.Minute).Do(req)
 	if err != nil {
 		winfspInstallMu.Lock()
 		winfspLastErr = "下载 WinFsp 安装包失败: " + err.Error()
@@ -183,15 +230,26 @@ func platformInstallWinFsp(ctx context.Context) (WinFspStatus, error) {
 		return platformDetectWinFsp(), err
 	}
 	msiPath := f.Name()
-	n, cpErr := io.Copy(f, resp.Body)
+	const maxWinFspMSIBytes = 64 << 20
+	n, cpErr := io.Copy(f, io.LimitReader(resp.Body, maxWinFspMSIBytes+1))
 	_ = f.Close()
 	defer os.Remove(msiPath)
-	if cpErr != nil || n < 100*1024 {
-		err = fmt.Errorf("WinFsp 安装包下载不完整 (%d bytes): %v", n, cpErr)
+	if cpErr != nil || n < 100*1024 || n > maxWinFspMSIBytes {
+		err = fmt.Errorf("WinFsp 安装包下载不完整或超出大小限制 (%d bytes): %v", n, cpErr)
 		winfspInstallMu.Lock()
 		winfspLastErr = err.Error()
 		winfspInstallMu.Unlock()
 		return platformDetectWinFsp(), err
+	}
+
+	// Hold a read-only shared handle (FILE_SHARE_READ only, denying FILE_SHARE_WRITE/DELETE)
+	// across Authenticode verification and elevated msiexec execution to prevent %TEMP% TOCTOU replacement.
+	var lockHandle windows.Handle
+	if p16, uErr := windows.UTF16PtrFromString(msiPath); uErr == nil {
+		if h, cErr := windows.CreateFile(p16, windows.GENERIC_READ, windows.FILE_SHARE_READ, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0); cErr == nil {
+			lockHandle = h
+			defer windows.CloseHandle(lockHandle)
+		}
 	}
 
 	if vErr := verifyWinFspMSI(ctx, msiPath); vErr != nil {
@@ -203,12 +261,13 @@ func platformInstallWinFsp(ctx context.Context) (WinFspStatus, error) {
 	}
 
 	log.Printf("[aran-client] downloaded WinFsp MSI (%d bytes, signature verified), launching elevated msiexec...", n)
-	// Launch msiexec with UAC elevation (-Verb RunAs) and passive progress bar (/passive /norestart)
+	// Launch msiexec with UAC elevation (-Verb RunAs) and explicitly quoted msiPath to prevent space/argument splitting.
+	escapedMSI := strings.ReplaceAll(strings.ReplaceAll(msiPath, `"`, `\"`), "'", "''")
 	psScript := fmt.Sprintf(
-		`$p = Start-Process -FilePath msiexec.exe -ArgumentList '/i','%s','/passive','/norestart' -Verb RunAs -Wait -PassThru; exit $p.ExitCode`,
-		strings.ReplaceAll(msiPath, "'", "''"),
+		`$p = Start-Process -FilePath msiexec.exe -ArgumentList '/i','"%s"','/passive','/norestart' -Verb RunAs -Wait -PassThru; exit $p.ExitCode`,
+		escapedMSI,
 	)
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", psScript)
+	cmd := exec.CommandContext(ctx, systemPowerShellPath(), "-NoProfile", "-WindowStyle", "Hidden", "-Command", psScript)
 	out, runErr := cmd.CombinedOutput()
 	if runErr != nil {
 		msg := strings.TrimSpace(string(out))
@@ -259,7 +318,7 @@ func verifyWinFspMSI(ctx context.Context, msiPath string) error {
 	vCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	var stderrBuf bytes.Buffer
-	cmd := exec.CommandContext(vCtx, "powershell.exe", "-NoProfile", "-WindowStyle", "Hidden", "-Command", psVerify)
+	cmd := exec.CommandContext(vCtx, systemPowerShellPath(), "-NoProfile", "-WindowStyle", "Hidden", "-Command", psVerify)
 	cmd.Stderr = &stderrBuf
 	out, err := cmd.Output()
 	if err != nil {
@@ -296,7 +355,10 @@ func mountWithWinFsp(opts MountOptions) (*MountHandle, error) {
 		return nil, errors.New("winfsp 直连挂载需要 LocalServer 实例")
 	}
 
-	mp := normalizeWindowsDrive(opts.MountPoint)
+	mp, err := normalizeWindowsDrive(opts.MountPoint)
+	if err != nil {
+		return nil, err
+	}
 	fsAdapter := &winfspAranFS{
 		dav:      &localWebDAVFS{srv: opts.LocalServer, rawMode: opts.RawMode},
 		srv:      opts.LocalServer,
@@ -442,7 +504,7 @@ func (w *winfspAranFS) OpenFile(name string, flag int, perm os.FileMode) (gofs.F
 
 	isWrite := flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC|os.O_APPEND) != 0
 	if isWrite {
-		if w.readOnly || !w.srv.allowWrite {
+		if w.readOnly || !w.srv.AllowWrite() {
 			return nil, os.ErrPermission
 		}
 		logical, _, err := w.dav.toLogical(p)
@@ -453,19 +515,26 @@ func (w *winfspAranFS) OpenFile(name string, flag int, perm os.FileMode) (gofs.F
 		if err != nil {
 			return nil, err
 		}
-		// If opening an existing file without O_TRUNC, seed temp file with existing content.
-		// Never silently proceed on seed failure, otherwise a subsequent write would truncate/corrupt the file.
-		if flag&os.O_TRUNC == 0 {
-			existing, lookupErr := w.lookupCaseAware(ctx, p)
-			if lookupErr != nil {
-				if !errors.Is(lookupErr, os.ErrNotExist) && !errors.Is(lookupErr, ErrNotFound) {
-					tmpName := tmp.Name()
-					_ = tmp.Close()
-					_ = os.Remove(tmpName)
-					log.Printf("[winfsp] open-write lookup failed for %s: %v", p, lookupErr)
-					return nil, lookupErr
-				}
-			} else if !existing.IsDir {
+		existedBefore := false
+		// Check existing node even when O_TRUNC is set so we refuse to overwrite a directory.
+		existing, lookupErr := w.lookupCaseAware(ctx, p)
+		if lookupErr != nil {
+			if !errors.Is(lookupErr, os.ErrNotExist) && !errors.Is(lookupErr, ErrNotFound) {
+				tmpName := tmp.Name()
+				_ = tmp.Close()
+				_ = os.Remove(tmpName)
+				log.Printf("[winfsp] open-write lookup failed for %s: %v", p, lookupErr)
+				return nil, lookupErr
+			}
+		} else if existing != nil {
+			if existing.IsDir {
+				tmpName := tmp.Name()
+				_ = tmp.Close()
+				_ = os.Remove(tmpName)
+				return nil, os.ErrInvalid
+			}
+			existedBefore = true
+			if flag&os.O_TRUNC == 0 {
 				rf, openErr := w.openReadFile(existing)
 				if openErr != nil {
 					tmpName := tmp.Name()
@@ -493,15 +562,15 @@ func (w *winfspAranFS) OpenFile(name string, flag int, perm os.FileMode) (gofs.F
 				}
 			}
 		}
-		w.srv.mu.RLock()
-		capturedVault := w.srv.vaultSlug
-		w.srv.mu.RUnlock()
+		capturedVault := w.srv.VaultSlug()
+		// Only mark dirty initially when creating a brand-new file or explicitly truncating.
+		initialDirty := (!existedBefore && flag&os.O_CREATE != 0) || (flag&os.O_TRUNC != 0)
 		return &winfspWriteFile{
 			dav:     w.dav,
 			vault:   capturedVault,
 			logical: logical,
 			tmp:     tmp,
-			dirty:   flag&(os.O_CREATE|os.O_TRUNC) != 0,
+			dirty:   initialDirty,
 		}, nil
 	}
 
@@ -689,16 +758,25 @@ type winfspWriteFile struct {
 func (f *winfspWriteFile) Read(p []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed || f.tmp == nil {
+		return 0, os.ErrClosed
+	}
 	return f.tmp.Read(p)
 }
 func (f *winfspWriteFile) ReadAt(p []byte, off int64) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed || f.tmp == nil {
+		return 0, os.ErrClosed
+	}
 	return f.tmp.ReadAt(p, off)
 }
 func (f *winfspWriteFile) Write(p []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed || f.tmp == nil {
+		return 0, os.ErrClosed
+	}
 	n, err := f.tmp.Write(p)
 	if n > 0 {
 		f.dirty = true
@@ -708,6 +786,9 @@ func (f *winfspWriteFile) Write(p []byte) (int, error) {
 func (f *winfspWriteFile) WriteAt(p []byte, off int64) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed || f.tmp == nil {
+		return 0, os.ErrClosed
+	}
 	n, err := f.tmp.WriteAt(p, off)
 	if n > 0 {
 		f.dirty = true
@@ -717,18 +798,25 @@ func (f *winfspWriteFile) WriteAt(p []byte, off int64) (int, error) {
 func (f *winfspWriteFile) Seek(off int64, whence int) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed || f.tmp == nil {
+		return 0, os.ErrClosed
+	}
 	return f.tmp.Seek(off, whence)
 }
 func (f *winfspWriteFile) Readdir(int) ([]os.FileInfo, error) { return nil, os.ErrInvalid }
 func (f *winfspWriteFile) Sync() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed || f.tmp == nil {
+		return os.ErrClosed
+	}
 	if err := f.tmp.Sync(); err != nil {
 		return err
 	}
-	if !f.dirty || f.closed {
+	if !f.dirty {
 		return nil
 	}
+	origOff, seekErr := f.tmp.Seek(0, io.SeekCurrent)
 	lw := &localWriteFile{
 		fs:          f.dav,
 		ctx:         context.Background(),
@@ -737,8 +825,12 @@ func (f *winfspWriteFile) Sync() error {
 		tmp:         f.tmp,
 		expectedLen: -1,
 	}
-	if err := lw.commit(); err != nil {
-		return err
+	commitErr := lw.commit()
+	if seekErr == nil {
+		_, _ = f.tmp.Seek(origOff, io.SeekStart)
+	}
+	if commitErr != nil {
+		return commitErr
 	}
 	f.dirty = false
 	return nil
@@ -746,6 +838,9 @@ func (f *winfspWriteFile) Sync() error {
 func (f *winfspWriteFile) Truncate(size int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed || f.tmp == nil {
+		return os.ErrClosed
+	}
 	if err := f.tmp.Truncate(size); err != nil {
 		return err
 	}
@@ -755,6 +850,9 @@ func (f *winfspWriteFile) Truncate(size int64) error {
 func (f *winfspWriteFile) Stat() (os.FileInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.closed || f.tmp == nil {
+		return nil, os.ErrClosed
+	}
 	st, err := f.tmp.Stat()
 	if err != nil {
 		return nil, err
@@ -775,11 +873,16 @@ func (f *winfspWriteFile) Close() error {
 	f.closed = true
 	dirty := f.dirty
 	f.dirty = false
+	tmp := f.tmp
+	f.tmp = nil
 	f.mu.Unlock()
 
+	if tmp == nil {
+		return nil
+	}
 	if !dirty {
-		tmpPath := f.tmp.Name()
-		err := f.tmp.Close()
+		tmpPath := tmp.Name()
+		err := tmp.Close()
 		_ = os.Remove(tmpPath)
 		return err
 	}
@@ -788,7 +891,7 @@ func (f *winfspWriteFile) Close() error {
 		ctx:         context.Background(),
 		vault:       f.vault,
 		logical:     f.logical,
-		tmp:         f.tmp,
+		tmp:         tmp,
 		expectedLen: -1,
 	}
 	err := lw.Close()

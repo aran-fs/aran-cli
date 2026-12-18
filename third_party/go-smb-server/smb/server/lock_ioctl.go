@@ -11,6 +11,7 @@ import (
 type lockRange struct {
 	start, end uint64
 	exclusive  bool
+	fileId     [16]byte
 }
 
 type lockManager struct {
@@ -48,8 +49,11 @@ func (m *lockManager) conflicts(start, end uint64, exclusive bool) (int, bool) {
 	return -1, false
 }
 
-func (m *lockManager) tryLock(start, length uint64, exclusive, failImmediately bool) bool {
+func (m *lockManager) tryLock(fileId [16]byte, start, length uint64, exclusive, failImmediately bool) bool {
 	end := start + length
+	if end < start {
+		return false
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, conflict := m.conflicts(start, end, exclusive); conflict {
@@ -58,19 +62,56 @@ func (m *lockManager) tryLock(start, length uint64, exclusive, failImmediately b
 		}
 		return false
 	}
-	m.ranges = append(m.ranges, lockRange{start: start, end: end, exclusive: exclusive})
+	m.ranges = append(m.ranges, lockRange{start: start, end: end, exclusive: exclusive, fileId: fileId})
 	return true
 }
 
-func (m *lockManager) unlock(start, length uint64) {
+func (m *lockManager) unlock(fileId [16]byte, start, length uint64) {
 	end := start + length
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for i, r := range m.ranges {
-		if r.start == start && r.end == end {
+		if r.fileId == fileId && r.start == start && r.end == end {
 			m.ranges = append(m.ranges[:i], m.ranges[i+1:]...)
 			return
 		}
+	}
+}
+
+func (m *lockManager) releaseAll(fileId [16]byte) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	kept := m.ranges[:0]
+	for _, r := range m.ranges {
+		if r.fileId != fileId {
+			kept = append(kept, r)
+		}
+	}
+	m.ranges = kept
+	return len(m.ranges) == 0
+}
+
+func (s *lockMgrSet) releaseFile(path string, fileId [16]byte) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	m, ok := s.mgrs[path]
+	s.mu.Unlock()
+	if !ok {
+		return
+	}
+	if m.releaseAll(fileId) {
+		s.mu.Lock()
+		if cur, ok := s.mgrs[path]; ok && cur == m {
+			m.mu.Lock()
+			empty := len(m.ranges) == 0
+			m.mu.Unlock()
+			if empty {
+				delete(s.mgrs, path)
+			}
+		}
+		s.mu.Unlock()
 	}
 }
 
@@ -87,13 +128,13 @@ func (c *conn) handleLock(_ context.Context, msg []byte, tr *tree) uint32 {
 	for _, l := range req.Locks {
 		switch {
 		case l.Flags&wire.LockFlagUnlock != 0:
-			lm.unlock(l.Offset, l.Length)
+			lm.unlock(req.FileId, l.Offset, l.Length)
 		case l.Flags&wire.LockFlagExclusiveLock != 0:
-			if !lm.tryLock(l.Offset, l.Length, true, l.Flags&wire.LockFlagFailImmediately != 0) {
+			if !lm.tryLock(req.FileId, l.Offset, l.Length, true, l.Flags&wire.LockFlagFailImmediately != 0) {
 				return c.errBody(wire.StatusLockConflict)
 			}
 		case l.Flags&wire.LockFlagSharedLock != 0:
-			if !lm.tryLock(l.Offset, l.Length, false, l.Flags&wire.LockFlagFailImmediately != 0) {
+			if !lm.tryLock(req.FileId, l.Offset, l.Length, false, l.Flags&wire.LockFlagFailImmediately != 0) {
 				return c.errBody(wire.StatusLockConflict)
 			}
 		default:

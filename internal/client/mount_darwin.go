@@ -31,6 +31,11 @@ func platformMount(ctx context.Context, opts MountOptions) (*MountHandle, error)
 	if mp == "" {
 		mp = platformDefaultMountPoint()
 	}
+	var err error
+	mp, err = validateUnixMountPoint(mp)
+	if err != nil {
+		return nil, err
+	}
 	opts.MountPoint = mp
 	if err := os.MkdirAll(mp, 0o755); err != nil {
 		return nil, fmt.Errorf("mkdir %s: %w", mp, err)
@@ -76,7 +81,12 @@ func platformUnmount(mountPoint string) error {
 	if mp == "" {
 		mp = platformDefaultMountPoint()
 	}
-	if err := exec.Command("umount", mp).Run(); err == nil {
+	var err error
+	mp, err = validateUnixMountPoint(mp)
+	if err != nil {
+		return err
+	}
+	if err := exec.Command("umount", "--", mp).Run(); err == nil {
 		return nil
 	}
 	out, err := exec.Command("diskutil", "unmount", mp).CombinedOutput()

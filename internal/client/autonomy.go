@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/hmac"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -20,6 +21,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -44,7 +46,45 @@ const (
 	autonomyHeaderPeerID      = "X-Aran-Autonomy-Peer"
 	autonomyHeaderBlockSource = "X-Aran-Block-Source"
 	defaultMaxStagingBytes    = 1 << 30 // 1 GiB cap for un-uploaded collaborative staging store
+	autonomyKDFIterations     = 200_000
+	maxAutonomyPeers          = 256
+	maxAutonomyCheckBatch     = 2000
+	maxAutonomyPutConcurrency = 8
+	autonomyClientCheckBatch  = 500
 )
+
+var (
+	autonomyKDFMu    sync.RWMutex
+	autonomyKDFCache = make(map[[32]byte]string)
+)
+
+const maxAutonomyKDFCacheEntries = 64
+
+func deriveAutonomyAuthSecret(domain, group, material string) string {
+	cacheKey := sha256.Sum256([]byte(domain + "|" + group + "|" + material))
+	autonomyKDFMu.RLock()
+	cached, ok := autonomyKDFCache[cacheKey]
+	autonomyKDFMu.RUnlock()
+	if ok {
+		return cached
+	}
+	salt := []byte("aran-autonomy-v3|kdf|" + domain + "|" + group)
+	dk, err := pbkdf2.Key(sha256.New, material, salt, autonomyKDFIterations, 32)
+	if err != nil {
+		// Fallback should never happen with sha256 and 32-byte key length.
+		h := sha256.Sum256(append(salt, []byte(material)...))
+		dk = h[:]
+	}
+	out := hex.EncodeToString(dk)
+	clear(dk)
+	autonomyKDFMu.Lock()
+	if len(autonomyKDFCache) >= maxAutonomyKDFCacheEntries {
+		clear(autonomyKDFCache)
+	}
+	autonomyKDFCache[cacheKey] = out
+	autonomyKDFMu.Unlock()
+	return out
+}
 
 // GenerateRandomRegionID creates a collision-resistant random regional autonomy ID (e.g. "reg-a1b2c3d4e5f67890").
 func GenerateRandomRegionID() string {
@@ -73,11 +113,9 @@ func ResolveAutonomyIdentity(prof *Profile, cfg AutonomyConfig) (group string, a
 		grpHash := sha256.Sum256([]byte("aran-autonomy-v2|group|region|" + rid))
 		group = "aran-reg-" + hex.EncodeToString(grpHash[:8])
 		if explicitSecret != "" {
-			mac := sha256.Sum256([]byte("aran-autonomy-v2|psk|explicit|" + group + "|" + explicitSecret))
-			return group, hex.EncodeToString(mac[:]), nil
+			return group, deriveAutonomyAuthSecret("explicit", group, explicitSecret), nil
 		}
-		mac := sha256.Sum256([]byte("aran-autonomy-v2|psk|region|" + rid))
-		return group, hex.EncodeToString(mac[:]), nil
+		return group, deriveAutonomyAuthSecret("region", group, rid), nil
 	}
 
 	// Account mode: derive group deterministically from the logged-in account (server_url + tenant).
@@ -102,8 +140,7 @@ func ResolveAutonomyIdentity(prof *Profile, cfg AutonomyConfig) (group string, a
 	group = "aran-acct-" + hex.EncodeToString(acctHash[:8])
 
 	if explicitSecret != "" {
-		mac := sha256.Sum256([]byte("aran-autonomy-v2|psk|explicit|" + group + "|" + explicitSecret))
-		return group, hex.EncodeToString(mac[:]), nil
+		return group, deriveAutonomyAuthSecret("explicit", group, explicitSecret), nil
 	}
 
 	// Prefer provisioned shared vault secret material (synced across all clients of the account)
@@ -124,8 +161,7 @@ func ResolveAutonomyIdentity(prof *Profile, cfg AutonomyConfig) (group string, a
 		credMaterial = strings.Join(parts, "|")
 	}
 	if credMaterial != "" {
-		authHash := sha256.Sum256([]byte("aran-autonomy-v2|psk|acct-cred|" + group + "|" + credMaterial))
-		return group, hex.EncodeToString(authHash[:]), nil
+		return group, deriveAutonomyAuthSecret("acct-cred", group, credMaterial), nil
 	}
 	return "", "", errors.New("account-mode autonomy peer authentication requires a vault default key/password or explicit cluster secret (set --secret or use --mode region_id)")
 }
@@ -584,14 +620,20 @@ func (s *AutonomyStagingStore) scanExisting() {
 		}
 	}
 	s.mu.Lock()
-	// Preserve in-memory "uploading" state for actively uploading entries.
+	// Merge with in-memory entries: preserve actively uploading entries and any concurrent Stage() writes
+	// that happened after the directory read started.
 	for h, prev := range s.entries {
-		if cur, ok := m[h]; ok && prev.state == "uploading" {
-			cur.state = "uploading"
+		if cur, ok := m[h]; ok {
+			if prev.state == "uploading" {
+				cur.state = "uploading"
+			}
 			if cur.vault == "" {
 				cur.vault = prev.vault
 			}
 			m[h] = cur
+		} else if _, statErr := os.Stat(s.blockPath(h)); statErr == nil {
+			m[h] = prev
+			total += prev.size
 		}
 	}
 	s.entries = m
@@ -700,6 +742,9 @@ func (s *AutonomyStagingStore) MarkUploaded(hash string) {
 		return
 	}
 	h := strings.ToUpper(strings.TrimSpace(hash))
+	if aran.ValidateHash(h) != nil {
+		return
+	}
 	s.mu.Lock()
 	if prev, ok := s.entries[h]; ok {
 		delete(s.entries, h)
@@ -708,9 +753,9 @@ func (s *AutonomyStagingStore) MarkUploaded(hash string) {
 			s.totalBytes = 0
 		}
 	}
-	s.mu.Unlock()
 	_ = os.Remove(s.blockPath(h))
 	_ = os.Remove(s.vaultMetaPath(h))
+	s.mu.Unlock()
 }
 
 // MarkPendingRetry keeps a staged block on disk (usable by peers) and marks it pending retry.
@@ -827,14 +872,15 @@ func (c *compositeBlockStore) Get(hash string) ([]byte, bool) {
 
 // AutonomyPeerInfo describes a discovered peer in the regional autonomy cluster.
 type AutonomyPeerInfo struct {
-	PeerID     string    `json:"peer_id"`
-	Endpoint   string    `json:"endpoint"` // ip:port for peer block exchange
-	P2PUDPAddr string    `json:"p2p_udp_addr,omitempty"`
-	Blocks     int64     `json:"blocks"`
-	Bytes      int64     `json:"bytes"`
-	FreeBytes  int64     `json:"free_bytes"`
-	Source     string    `json:"source"` // lan | static
-	LastSeen   time.Time `json:"last_seen"`
+	PeerID          string    `json:"peer_id"`
+	Endpoint        string    `json:"endpoint"` // ip:port for peer block exchange
+	P2PUDPAddr      string    `json:"p2p_udp_addr,omitempty"`
+	AcceptsReplicas bool      `json:"accepts_replicas,omitempty"`
+	Blocks          int64     `json:"blocks"`
+	Bytes           int64     `json:"bytes"`
+	FreeBytes       int64     `json:"free_bytes"`
+	Source          string    `json:"source"` // lan | static
+	LastSeen        time.Time `json:"last_seen"`
 }
 
 // AutonomyStatus reports live regional autonomy cluster telemetry.
@@ -877,15 +923,17 @@ type AutonomyStatus struct {
 }
 
 type autonomyBeaconMsg struct {
-	PeerID     string `json:"peer_id"`
-	Group      string `json:"group"`
-	Port       int    `json:"port"`
-	P2PUDPAddr string `json:"p2p_udp_addr,omitempty"`
-	Blocks     int64  `json:"blocks"`
-	Bytes      int64  `json:"bytes"`
-	FreeBytes  int64  `json:"free_bytes"`
-	Timestamp  int64  `json:"ts"`
-	MAC        string `json:"mac"`
+	PeerID          string `json:"peer_id"`
+	Group           string `json:"group"`
+	Port            int    `json:"port"`
+	P2PUDPAddr      string `json:"p2p_udp_addr,omitempty"`
+	AcceptsReplicas bool   `json:"accepts_replicas,omitempty"`
+	Blocks          int64  `json:"blocks"`
+	Bytes           int64  `json:"bytes"`
+	FreeBytes       int64  `json:"free_bytes"`
+	Timestamp       int64  `json:"ts"`
+	Nonce           string `json:"nonce,omitempty"`
+	MAC             string `json:"mac"`
 }
 
 // AutonomyPeerNode manages local persistent block storage, LAN/static peer discovery,
@@ -901,17 +949,23 @@ type AutonomyPeerNode struct {
 	serverTLS  *tls.Config
 	httpClient *http.Client
 
-	ln          net.Listener
-	httpSrv     *http.Server
-	listenAddr  string
-	listenPort  int
-	p2pUDPAddr  func() string
-	beaconConns []*net.UDPConn
-	beaconDst   *net.UDPAddr
-	lastReplyAt atomic.Int64
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
-	closeOnce   sync.Once
+	ln           net.Listener
+	httpSrv      *http.Server
+	listenAddr   string
+	listenPort   int
+	p2pUDPAddr   func() string
+	beaconConns  []*net.UDPConn
+	beaconDst    *net.UDPAddr
+	beaconWakeCh chan struct{}
+	putSem       chan struct{}
+	lastReplyAt  atomic.Int64
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
+	closeOnce    sync.Once
+	healMu       sync.Mutex
+
+	replayMu   sync.Mutex
+	seenNonces map[string]int64 // key: peerID|nonce -> unix timestamp
 
 	mu              sync.RWMutex
 	running         bool
@@ -1002,7 +1056,13 @@ func NewAutonomyPeerNode(
 				MaxIdleConnsPerHost: 16,
 				IdleConnTimeout:     60 * time.Second,
 			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
+		beaconWakeCh:    make(chan struct{}, 1),
+		putSem:          make(chan struct{}, maxAutonomyPutConcurrency),
+		seenNonces:      make(map[string]int64),
 		peers:           make(map[string]AutonomyPeerInfo),
 		underReplicated: make(map[string]struct{}),
 	}, nil
@@ -1111,6 +1171,9 @@ func (n *AutonomyPeerNode) Start() error {
 		Handler:           mux,
 		TLSConfig:         n.serverTLS,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1162,8 +1225,13 @@ func (n *AutonomyPeerNode) Close() {
 		}
 		if n.httpSrv != nil {
 			shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = n.httpSrv.Shutdown(shutCtx)
+			if err := n.httpSrv.Shutdown(shutCtx); err != nil {
+				_ = n.httpSrv.Close()
+			}
 			cancel()
+		}
+		if n.httpClient != nil {
+			n.httpClient.CloseIdleConnections()
 		}
 		if n.ln != nil {
 			_ = n.ln.Close()
@@ -1302,13 +1370,14 @@ func (n *AutonomyPeerNode) handlePing(w http.ResponseWriter, r *http.Request) {
 	blocks, totalBytes := n.store.Stats()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"peer_id":      n.peerID,
-		"group":        n.group,
-		"listen_addr":  n.listenAddr,
-		"p2p_udp_addr": n.currentP2PUDPAddr(),
-		"blocks":       blocks,
-		"bytes":        totalBytes,
-		"free_bytes":   n.localFreeBytes(),
+		"peer_id":          n.peerID,
+		"group":            n.group,
+		"listen_addr":      n.listenAddr,
+		"p2p_udp_addr":     n.currentP2PUDPAddr(),
+		"accepts_replicas": n.cfg.Enabled,
+		"blocks":           blocks,
+		"bytes":            totalBytes,
+		"free_bytes":       n.localFreeBytes(),
 	})
 }
 
@@ -1329,24 +1398,41 @@ func (n *AutonomyPeerNode) handleCheckBlocks(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "bad json", http.StatusBadRequest)
 		return
 	}
+	if len(req.Hashes) > maxAutonomyCheckBatch {
+		http.Error(w, "too many hashes in single check request", http.StatusBadRequest)
+		return
+	}
 	scope := strings.ToLower(strings.TrimSpace(req.Scope))
 	if scope == "" {
 		scope = "autonomy"
 	}
+	var cacheDiskDir string
+	if scope == "all" && (n.cfg.IsDomainAccelEnabled() || n.cfg.Enabled) && n.cache != nil {
+		cacheDiskDir = n.cache.Stats().DiskDir
+	}
+	seenHash := make(map[string]struct{}, len(req.Hashes))
 	owned := make([]string, 0, len(req.Hashes))
 	for _, h := range req.Hashes {
 		hu := strings.ToUpper(strings.TrimSpace(h))
 		if aran.ValidateHash(hu) != nil {
 			continue
 		}
+		if _, dup := seenHash[hu]; dup {
+			continue
+		}
+		seenHash[hu] = struct{}{}
 		var has bool
 		switch scope {
 		case "staging":
 			has = n.cfg.IsDomainCollabEnabled() && n.staging.Has(hu)
 		case "all":
 			has = n.store.Has(hu) ||
-				(n.cfg.IsDomainCollabEnabled() && n.staging.Has(hu)) ||
-				((n.cfg.IsDomainAccelEnabled() || n.cfg.Enabled) && n.cache != nil && func() bool { _, ok := n.cache.Get(hu); return ok }())
+				(n.cfg.IsDomainCollabEnabled() && n.staging.Has(hu))
+			if !has && cacheDiskDir != "" {
+				if fi, err := os.Stat(filepath.Join(cacheDiskDir, hu)); err == nil && !fi.IsDir() {
+					has = true
+				}
+			}
 		default:
 			has = n.store.Has(hu)
 		}
@@ -1414,6 +1500,16 @@ func (n *AutonomyPeerNode) handleBlock(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "peer is not accepting autonomy replicas", http.StatusForbidden)
 			return
 		}
+		select {
+		case n.putSem <- struct{}{}:
+			defer func() { <-n.putSem }()
+		case <-r.Context().Done():
+			http.Error(w, "request cancelled", http.StatusRequestTimeout)
+			return
+		default:
+			http.Error(w, "peer busy", http.StatusTooManyRequests)
+			return
+		}
 		body, err := io.ReadAll(io.LimitReader(r.Body, maxAutonomyBlockBytes+1))
 		if err != nil {
 			http.Error(w, "read failed", http.StatusBadRequest)
@@ -1445,8 +1541,38 @@ func (n *AutonomyPeerNode) handleBlock(w http.ResponseWriter, r *http.Request) {
 
 func (n *AutonomyPeerNode) beaconMAC(msg autonomyBeaconMsg) string {
 	mac := hmac.New(sha256.New, []byte(n.authSecret))
-	fmt.Fprintf(mac, "%s|%s|%d|%d", msg.PeerID, msg.Group, msg.Port, msg.Timestamp)
+	fmt.Fprintf(mac, "v2|%s|%s|%d|%d|%s|%s|%t|%d|%d|%d",
+		msg.PeerID, msg.Group, msg.Port, msg.Timestamp, msg.Nonce,
+		msg.P2PUDPAddr, msg.AcceptsReplicas, msg.Blocks, msg.Bytes, msg.FreeBytes)
 	return hex.EncodeToString(mac.Sum(nil)[:16])
+}
+
+func (n *AutonomyPeerNode) recordBeaconNonce(peerID, nonce string, ts int64) bool {
+	if nonce == "" {
+		return false
+	}
+	now := time.Now().Unix()
+	key := peerID + "|" + nonce
+	n.replayMu.Lock()
+	defer n.replayMu.Unlock()
+	if n.seenNonces == nil {
+		n.seenNonces = make(map[string]int64)
+	}
+	if _, dup := n.seenNonces[key]; dup {
+		return false
+	}
+	if len(n.seenNonces) > 4096 {
+		for k, v := range n.seenNonces {
+			if now-v > 120 {
+				delete(n.seenNonces, k)
+			}
+		}
+		if len(n.seenNonces) > 4096 {
+			clear(n.seenNonces)
+		}
+	}
+	n.seenNonces[key] = ts
+	return true
 }
 
 func (n *AutonomyPeerNode) startBeacon(ctx context.Context) {
@@ -1486,6 +1612,8 @@ func (n *AutonomyPeerNode) startBeacon(ctx context.Context) {
 			select {
 			case <-ctx.Done():
 				return
+			case <-n.beaconWakeCh:
+				n.broadcastBeacon(mcastAddr)
 			case <-ticker.C:
 				n.broadcastBeacon(mcastAddr)
 			}
@@ -1497,16 +1625,20 @@ func (n *AutonomyPeerNode) broadcastBeacon(dst *net.UDPAddr) {
 	if n.listenPort <= 0 {
 		return
 	}
+	var nonceBytes [8]byte
+	_, _ = rand.Read(nonceBytes[:])
 	blocks, totalBytes := n.store.Stats()
 	msg := autonomyBeaconMsg{
-		PeerID:     n.peerID,
-		Group:      n.group,
-		Port:       n.listenPort,
-		P2PUDPAddr: n.currentP2PUDPAddr(),
-		Blocks:     blocks,
-		Bytes:      totalBytes,
-		FreeBytes:  n.localFreeBytes(),
-		Timestamp:  time.Now().Unix(),
+		PeerID:          n.peerID,
+		Group:           n.group,
+		Port:            n.listenPort,
+		P2PUDPAddr:      n.currentP2PUDPAddr(),
+		AcceptsReplicas: n.cfg.Enabled,
+		Blocks:          blocks,
+		Bytes:           totalBytes,
+		FreeBytes:       n.localFreeBytes(),
+		Timestamp:       time.Now().Unix(),
+		Nonce:           hex.EncodeToString(nonceBytes[:]),
 	}
 	msg.MAC = n.beaconMAC(msg)
 	raw, err := json.Marshal(msg)
@@ -1551,34 +1683,98 @@ func (n *AutonomyPeerNode) readBeaconLoop(ctx context.Context, c *net.UDPConn) {
 		if src == nil || src.IP == nil {
 			continue
 		}
-		endpoint := net.JoinHostPort(src.IP.String(), strconv.Itoa(msg.Port))
-		isNew := n.upsertPeer(AutonomyPeerInfo{
-			PeerID:     msg.PeerID,
-			Endpoint:   endpoint,
-			P2PUDPAddr: msg.P2PUDPAddr,
-			Blocks:     msg.Blocks,
-			Bytes:      msg.Bytes,
-			FreeBytes:  msg.FreeBytes,
-			Source:     "lan",
-			LastSeen:   time.Now().UTC(),
-		})
-		// Reply promptly when a newly joined peer announces itself so one-shot clients discover us quickly.
-		if isNew && n.beaconDst != nil {
-			nowMs := time.Now().UnixMilli()
-			prev := n.lastReplyAt.Load()
-			if nowMs-prev >= 500 && n.lastReplyAt.CompareAndSwap(prev, nowMs) {
-				go n.broadcastBeacon(n.beaconDst)
-			}
+		if src.IP.IsUnspecified() || src.IP.IsMulticast() || src.IP.IsLinkLocalUnicast() || src.IP.IsLinkLocalMulticast() || src.IP.IsLoopback() {
+			continue
 		}
+		if !n.recordBeaconNonce(msg.PeerID, msg.Nonce, msg.Timestamp) {
+			continue
+		}
+		endpoint := net.JoinHostPort(src.IP.String(), strconv.Itoa(msg.Port))
+		// If peer is new or its endpoint changed, verify over mTLS before trusting the unauthenticated UDP source IP.
+		n.mu.RLock()
+		prev, existed := n.peers[msg.PeerID]
+		n.mu.RUnlock()
+		if !existed || normalizePeerEndpoint(prev.Endpoint) != normalizePeerEndpoint(endpoint) {
+			pCtx, pCancel := context.WithTimeout(ctx, 3*time.Second)
+			verified, pErr := n.pingPeer(pCtx, endpoint)
+			pCancel()
+			if pErr != nil || verified.PeerID != msg.PeerID {
+				continue
+			}
+			verified.Endpoint = endpoint
+			verified.Source = "lan"
+			verified.LastSeen = time.Now().UTC()
+			isNew := n.upsertPeer(verified)
+			if isNew && n.beaconDst != nil {
+				nowMs := time.Now().UnixMilli()
+				prevReply := n.lastReplyAt.Load()
+				if nowMs-prevReply >= 500 && n.lastReplyAt.CompareAndSwap(prevReply, nowMs) {
+					select {
+					case n.beaconWakeCh <- struct{}{}:
+					default:
+					}
+				}
+			}
+			continue
+		}
+		n.upsertPeer(AutonomyPeerInfo{
+			PeerID:          msg.PeerID,
+			Endpoint:        endpoint,
+			P2PUDPAddr:      msg.P2PUDPAddr,
+			AcceptsReplicas: msg.AcceptsReplicas,
+			Blocks:          msg.Blocks,
+			Bytes:           msg.Bytes,
+			FreeBytes:       msg.FreeBytes,
+			Source:          "lan",
+			LastSeen:        time.Now().UTC(),
+		})
 	}
 }
 
-func normalizePeerEndpoint(ep string) string {
-	ep = strings.TrimSpace(ep)
-	if host, port, err := net.SplitHostPort(ep); err == nil {
-		return net.JoinHostPort(strings.ToLower(strings.TrimSpace(host)), port)
+func parsePeerEndpoint(raw string, defaultPort string) (string, error) {
+	ep := strings.TrimSpace(raw)
+	if ep == "" || strings.ContainsAny(ep, "/?#@ \t\r\n") {
+		return "", fmt.Errorf("invalid peer endpoint %q", raw)
 	}
-	return strings.ToLower(ep)
+	if host, port, err := net.SplitHostPort(ep); err == nil {
+		if strings.TrimSpace(host) == "" || strings.TrimSpace(port) == "" {
+			return "", fmt.Errorf("invalid peer endpoint %q", raw)
+		}
+		p, pErr := strconv.Atoi(port)
+		if pErr != nil || p <= 0 || p > 65535 {
+			return "", fmt.Errorf("invalid peer port in %q", raw)
+		}
+		return net.JoinHostPort(strings.ToLower(strings.Trim(host, "[]")), strconv.Itoa(p)), nil
+	}
+	// Bare IPv4 / IPv6 / hostname without port
+	trimmed := strings.Trim(ep, "[]")
+	if ip := net.ParseIP(trimmed); ip != nil {
+		return net.JoinHostPort(ip.String(), defaultPort), nil
+	}
+	if strings.Contains(trimmed, ":") {
+		return "", fmt.Errorf("invalid peer endpoint %q", raw)
+	}
+	return net.JoinHostPort(strings.ToLower(trimmed), defaultPort), nil
+}
+
+func peerHTTPSURL(endpoint, apiPath string) (string, error) {
+	norm, err := parsePeerEndpoint(endpoint, "19451")
+	if err != nil {
+		return "", err
+	}
+	u := &url.URL{
+		Scheme: "https",
+		Host:   norm,
+		Path:   apiPath,
+	}
+	return u.String(), nil
+}
+
+func normalizePeerEndpoint(ep string) string {
+	if norm, err := parsePeerEndpoint(ep, "19451"); err == nil {
+		return norm
+	}
+	return strings.ToLower(strings.TrimSpace(ep))
 }
 
 // upsertPeer inserts or refreshes a peer and evicts any stale peer ID sharing the same endpoint
@@ -1590,6 +1786,10 @@ func (n *AutonomyPeerNode) upsertPeer(info AutonomyPeerInfo) (isNew bool) {
 	normEp := normalizePeerEndpoint(info.Endpoint)
 	n.mu.Lock()
 	_, existed := n.peers[info.PeerID]
+	if !existed && len(n.peers) >= maxAutonomyPeers {
+		n.mu.Unlock()
+		return false
+	}
 	for id, existing := range n.peers {
 		if id != info.PeerID && normalizePeerEndpoint(existing.Endpoint) == normEp {
 			delete(n.peers, id)
@@ -1633,12 +1833,9 @@ func (n *AutonomyPeerNode) probeStaticPeers(ctx context.Context) {
 	n.mu.RUnlock()
 
 	for _, ep := range staticPeers {
-		endpoint := strings.TrimSpace(ep)
-		if endpoint == "" {
+		endpoint, err := parsePeerEndpoint(ep, "19451")
+		if err != nil {
 			continue
-		}
-		if !strings.Contains(endpoint, ":") {
-			endpoint = net.JoinHostPort(endpoint, "19451")
 		}
 		pCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		info, err := n.pingPeer(pCtx, endpoint)
@@ -1657,7 +1854,11 @@ func (n *AutonomyPeerNode) probeStaticPeers(ctx context.Context) {
 }
 
 func (n *AutonomyPeerNode) pingPeer(ctx context.Context, endpoint string) (AutonomyPeerInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+endpoint+"/autonomy/v1/ping", nil)
+	u, err := peerHTTPSURL(endpoint, "/autonomy/v1/ping")
+	if err != nil {
+		return AutonomyPeerInfo{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return AutonomyPeerInfo{}, err
 	}
@@ -1671,26 +1872,32 @@ func (n *AutonomyPeerNode) pingPeer(ctx context.Context, endpoint string) (Auton
 		return AutonomyPeerInfo{}, fmt.Errorf("peer ping HTTP %d", resp.StatusCode)
 	}
 	var out struct {
-		PeerID     string `json:"peer_id"`
-		Group      string `json:"group"`
-		P2PUDPAddr string `json:"p2p_udp_addr"`
-		Blocks     int64  `json:"blocks"`
-		Bytes      int64  `json:"bytes"`
-		FreeBytes  int64  `json:"free_bytes"`
+		PeerID          string `json:"peer_id"`
+		Group           string `json:"group"`
+		P2PUDPAddr      string `json:"p2p_udp_addr"`
+		AcceptsReplicas *bool  `json:"accepts_replicas"`
+		Blocks          int64  `json:"blocks"`
+		Bytes           int64  `json:"bytes"`
+		FreeBytes       int64  `json:"free_bytes"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out); err != nil {
 		return AutonomyPeerInfo{}, err
 	}
 	if out.Group != n.group {
 		return AutonomyPeerInfo{}, fmt.Errorf("peer group mismatch: %s", out.Group)
 	}
+	accepts := true
+	if out.AcceptsReplicas != nil {
+		accepts = *out.AcceptsReplicas
+	}
 	return AutonomyPeerInfo{
-		PeerID:     out.PeerID,
-		Endpoint:   endpoint,
-		P2PUDPAddr: out.P2PUDPAddr,
-		Blocks:     out.Blocks,
-		Bytes:      out.Bytes,
-		FreeBytes:  out.FreeBytes,
+		PeerID:          out.PeerID,
+		Endpoint:        endpoint,
+		P2PUDPAddr:      out.P2PUDPAddr,
+		AcceptsReplicas: accepts,
+		Blocks:          out.Blocks,
+		Bytes:           out.Bytes,
+		FreeBytes:       out.FreeBytes,
 	}, nil
 }
 
@@ -1713,6 +1920,17 @@ func (n *AutonomyPeerNode) onlinePeers() []AutonomyPeerInfo {
 
 // --- Peer-to-Peer Block Operations (Check, Store+Replicate, Fetch, Heal) ---
 
+func (n *AutonomyPeerNode) replicaPeers() []AutonomyPeerInfo {
+	all := n.onlinePeers()
+	out := make([]AutonomyPeerInfo, 0, len(all))
+	for _, p := range all {
+		if p.AcceptsReplicas {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // CheckBlocks reports which hashes already satisfy the configured target replica count across local + online peers.
 func (n *AutonomyPeerNode) CheckBlocks(ctx context.Context, hashes []string) map[string]bool {
 	res := make(map[string]bool, len(hashes))
@@ -1720,12 +1938,17 @@ func (n *AutonomyPeerNode) CheckBlocks(ctx context.Context, hashes []string) map
 		return res
 	}
 	counts := make(map[string]int, len(hashes))
+	requested := make(map[string]struct{}, len(hashes))
 	clean := make([]string, 0, len(hashes))
 	for _, h := range hashes {
 		hu := strings.ToUpper(strings.TrimSpace(h))
 		if aran.ValidateHash(hu) != nil {
 			continue
 		}
+		if _, dup := requested[hu]; dup {
+			continue
+		}
+		requested[hu] = struct{}{}
 		clean = append(clean, hu)
 		if n.store.Has(hu) {
 			counts[hu]++
@@ -1733,20 +1956,36 @@ func (n *AutonomyPeerNode) CheckBlocks(ctx context.Context, hashes []string) map
 	}
 
 	if n.cfg.Replicas > 1 && len(clean) > 0 {
-		peers := n.onlinePeers()
+		peers := n.replicaPeers()
+		sem := make(chan struct{}, 8)
 		var mu sync.Mutex
 		var wg sync.WaitGroup
 		for _, peer := range peers {
 			wg.Add(1)
 			go func(p AutonomyPeerInfo) {
 				defer wg.Done()
-				owned, err := n.checkPeerBlocks(ctx, p.Endpoint, clean)
-				if err != nil {
-					return
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				peerSeen := make(map[string]struct{})
+				for start := 0; start < len(clean); start += autonomyClientCheckBatch {
+					end := start + autonomyClientCheckBatch
+					if end > len(clean) {
+						end = len(clean)
+					}
+					owned, err := n.checkPeerBlocks(ctx, p.Endpoint, clean[start:end])
+					if err != nil {
+						return
+					}
+					for _, h := range owned {
+						hu := strings.ToUpper(strings.TrimSpace(h))
+						if _, ok := requested[hu]; ok {
+							peerSeen[hu] = struct{}{}
+						}
+					}
 				}
 				mu.Lock()
-				for _, h := range owned {
-					counts[strings.ToUpper(h)]++
+				for hu := range peerSeen {
+					counts[hu]++
 				}
 				mu.Unlock()
 			}(peer)
@@ -1826,10 +2065,10 @@ func (n *AutonomyPeerNode) StoreAndReplicate(ctx context.Context, ciphertext []b
 	copies := 1
 
 	if n.cfg.Replicas > 1 {
-		peers := n.rankPeersForHash(hash, n.onlinePeers())
+		peers := n.rankPeersForHash(hash, n.replicaPeers())
 		if len(peers) == 0 && n.hasStaticPeers() {
 			n.probeStaticPeers(ctx)
-			peers = n.rankPeersForHash(hash, n.onlinePeers())
+			peers = n.rankPeersForHash(hash, n.replicaPeers())
 		}
 
 		need := n.cfg.Replicas - copies
@@ -1897,42 +2136,55 @@ func (n *AutonomyPeerNode) FetchBlockWithSource(ctx context.Context, hash string
 		source string
 		err    error
 	}
-	ch := make(chan peerResp, len(peers))
-	for _, peer := range peers {
-		go func(p AutonomyPeerInfo) {
-			d, src, err := n.getBlockFromPeer(fetchCtx, p.Endpoint, h)
-			ch <- peerResp{data: d, source: src, err: err}
-		}(peer)
-	}
-
+	const maxFetchFanout = 4
 	var lastErr error
-	for range peers {
-		r := <-ch
-		if r.err == nil && len(r.data) > 0 {
-			// Respect caller's DomainAccel / DomainCollab toggles when not in pure regional autonomy mode.
-			if !n.cfg.Enabled {
-				if r.source == "cache" && !n.cfg.IsDomainAccelEnabled() {
-					continue
-				}
-				if r.source == "staging" && !n.cfg.IsDomainCollabEnabled() {
-					continue
-				}
-			}
-			cancel()
-			n.fetchedFromPeers.Add(1)
-			switch r.source {
-			case "staging":
-				n.collabHitsFromPeers.Add(1)
-				n.collabBytesFromPeers.Add(int64(len(r.data)))
-			case "cache":
-				n.accelHitsFromPeers.Add(1)
-				n.accelBytesFromPeers.Add(int64(len(r.data)))
-			}
-			return r.data, r.source, nil
+	for start := 0; start < len(peers); start += maxFetchFanout {
+		if fetchCtx.Err() != nil {
+			break
 		}
-		if r.err != nil {
-			lastErr = r.err
+		end := start + maxFetchFanout
+		if end > len(peers) {
+			end = len(peers)
 		}
+		wave := peers[start:end]
+		waveCtx, waveCancel := context.WithCancel(fetchCtx)
+		ch := make(chan peerResp, len(wave))
+		for _, peer := range wave {
+			go func(p AutonomyPeerInfo) {
+				d, src, err := n.getBlockFromPeer(waveCtx, p.Endpoint, h)
+				ch <- peerResp{data: d, source: src, err: err}
+			}(peer)
+		}
+		for range wave {
+			r := <-ch
+			if r.err == nil && r.data != nil {
+				// Respect caller's DomainAccel / DomainCollab toggles when not in pure regional autonomy mode.
+				if !n.cfg.Enabled {
+					if r.source == "cache" && !n.cfg.IsDomainAccelEnabled() {
+						continue
+					}
+					if r.source == "staging" && !n.cfg.IsDomainCollabEnabled() {
+						continue
+					}
+				}
+				waveCancel()
+				cancel()
+				n.fetchedFromPeers.Add(1)
+				switch r.source {
+				case "staging":
+					n.collabHitsFromPeers.Add(1)
+					n.collabBytesFromPeers.Add(int64(len(r.data)))
+				case "cache":
+					n.accelHitsFromPeers.Add(1)
+					n.accelBytesFromPeers.Add(int64(len(r.data)))
+				}
+				return r.data, r.source, nil
+			}
+			if r.err != nil {
+				lastErr = r.err
+			}
+		}
+		waveCancel()
 	}
 	if lastErr != nil {
 		return nil, "", fmt.Errorf("autonomy fetch %s failed: %w", h[:12], lastErr)
@@ -1942,6 +2194,9 @@ func (n *AutonomyPeerNode) FetchBlockWithSource(ctx context.Context, hash string
 
 // HealNow checks local blocks against online peers and pushes missing replicas to restore target redundancy.
 func (n *AutonomyPeerNode) HealNow(ctx context.Context) (repaired int, remaining int, err error) {
+	n.healMu.Lock()
+	defer n.healMu.Unlock()
+
 	if n.cfg.Replicas <= 1 {
 		n.mu.Lock()
 		n.underReplicated = make(map[string]struct{})
@@ -1958,11 +2213,13 @@ func (n *AutonomyPeerNode) HealNow(ctx context.Context) (repaired int, remaining
 	}
 	// Refresh on-disk inventory so blocks written by other processes (e.g. one-shot CLI uploads) are healed too.
 	n.store.Refresh()
-	peers := n.onlinePeers()
+	peers := n.replicaPeers()
 	hashes := n.store.ListHashes()
 	if len(hashes) == 0 || len(peers) == 0 {
 		n.mu.Lock()
-		if len(hashes) > 0 && len(peers) == 0 {
+		if len(hashes) == 0 {
+			n.underReplicated = make(map[string]struct{})
+		} else if len(peers) == 0 {
 			for _, h := range hashes {
 				n.underReplicated[h] = struct{}{}
 			}
@@ -1976,6 +2233,7 @@ func (n *AutonomyPeerNode) HealNow(ctx context.Context) (repaired int, remaining
 
 	// Query peer ownership in batches of 200 hashes.
 	const batchSize = 200
+	checkedHashes := make(map[string]struct{}, len(hashes))
 	stillUnder := make(map[string]struct{})
 
 	for start := 0; start < len(hashes); start += batchSize {
@@ -1987,14 +2245,20 @@ func (n *AutonomyPeerNode) HealNow(ctx context.Context) (repaired int, remaining
 			end = len(hashes)
 		}
 		batch := hashes[start:end]
+		for _, h := range batch {
+			checkedHashes[h] = struct{}{}
+		}
 
 		peerOwned := make(map[string]map[string]bool, len(peers))
+		sem := make(chan struct{}, 8)
 		var mu sync.Mutex
 		var wg sync.WaitGroup
 		for _, peer := range peers {
 			wg.Add(1)
 			go func(p AutonomyPeerInfo) {
 				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
 				owned, err := n.checkPeerBlocks(ctx, p.Endpoint, batch)
 				if err != nil {
 					return
@@ -2020,13 +2284,22 @@ func (n *AutonomyPeerNode) HealNow(ctx context.Context) (repaired int, remaining
 			copies := 1 // local copy
 			var missingPeers []AutonomyPeerInfo
 			for _, p := range n.rankPeersForHash(h, peers) {
-				if ownedMap, ok := peerOwned[p.PeerID]; ok && ownedMap[h] {
+				ownedMap, checkedOK := peerOwned[p.PeerID]
+				if !checkedOK {
+					// Skip unreachable/transiently failing peers rather than blindly pushing or over-replicating.
+					continue
+				}
+				if ownedMap[h] {
 					copies++
 				} else {
 					missingPeers = append(missingPeers, p)
 				}
 			}
 			if copies >= n.cfg.Replicas {
+				continue
+			}
+			if len(missingPeers) == 0 {
+				stillUnder[h] = struct{}{}
 				continue
 			}
 			jobs = append(jobs, healJob{
@@ -2089,10 +2362,17 @@ func (n *AutonomyPeerNode) HealNow(ctx context.Context) (repaired int, remaining
 
 	now := time.Now().UTC()
 	n.mu.Lock()
-	n.underReplicated = stillUnder
+	for h := range checkedHashes {
+		if _, under := stillUnder[h]; under {
+			n.underReplicated[h] = struct{}{}
+		} else {
+			delete(n.underReplicated, h)
+		}
+	}
+	remaining = len(n.underReplicated)
 	n.lastHealAt = &now
 	n.mu.Unlock()
-	return repaired, len(stillUnder), nil
+	return repaired, remaining, nil
 }
 
 func (n *AutonomyPeerNode) healLoop(ctx context.Context) {
@@ -2136,8 +2416,12 @@ func (n *AutonomyPeerNode) rankPeersForHash(hash string, peers []AutonomyPeerInf
 }
 
 func (n *AutonomyPeerNode) checkPeerBlocks(ctx context.Context, endpoint string, hashes []string) ([]string, error) {
+	u, err := peerHTTPSURL(endpoint, "/autonomy/v1/blocks/check")
+	if err != nil {
+		return nil, err
+	}
 	payload, _ := json.Marshal(map[string]any{"hashes": hashes})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://"+endpoint+"/autonomy/v1/blocks/check", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
@@ -2154,14 +2438,18 @@ func (n *AutonomyPeerNode) checkPeerBlocks(ctx context.Context, endpoint string,
 	var out struct {
 		Owned []string `json:"owned"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out); err != nil {
 		return nil, err
 	}
 	return out.Owned, nil
 }
 
 func (n *AutonomyPeerNode) pushBlockToPeer(ctx context.Context, endpoint, hash string, ciphertext []byte) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, "https://"+endpoint+"/autonomy/v1/blocks/"+hash, bytes.NewReader(ciphertext))
+	u, err := peerHTTPSURL(endpoint, "/autonomy/v1/blocks/"+hash)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes.NewReader(ciphertext))
 	if err != nil {
 		return err
 	}
@@ -2179,7 +2467,11 @@ func (n *AutonomyPeerNode) pushBlockToPeer(ctx context.Context, endpoint, hash s
 }
 
 func (n *AutonomyPeerNode) getBlockFromPeer(ctx context.Context, endpoint, hash string) ([]byte, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+endpoint+"/autonomy/v1/blocks/"+hash, nil)
+	u, err := peerHTTPSURL(endpoint, "/autonomy/v1/blocks/"+hash)
+	if err != nil {
+		return nil, "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, "", err
 	}

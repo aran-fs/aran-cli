@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -64,6 +65,9 @@ type LocalServer struct {
 	nfsErr      string
 
 	profileMu sync.Mutex
+
+	handlerOnce sync.Once
+	httpHandler http.Handler
 
 	// In-memory directory & ETag-keyed manifest cache for snappy OS Explorer / Finder browsing
 	dirCacheMu    sync.RWMutex
@@ -402,7 +406,7 @@ func (s *LocalServer) Close() {
 		s.bestEffort.Close()
 	}
 	if s.usageTracker != nil {
-		s.usageTracker.Flush()
+		s.usageTracker.Close()
 	}
 	if s.fetcher != nil {
 		s.fetcher.Close()
@@ -635,7 +639,7 @@ func (s *LocalServer) ApplyBundle(b *ConfigBundle) {
 	if b.Config != nil && b.Config.Version != prevVer {
 		s.InvalidateTreeCache()
 		log.Printf("[aran-client] synced remote config v%d (vault=%s sources=%d direct=%v p2p=%v smb=%v nfs=%v)",
-			b.Config.Version, s.vaultSlug, len(b.BlockSources), b.Config.DirectBlockFetch, b.Config.P2PEnabled, b.Config.SMBEnabled, b.Config.NFSEnabled)
+			b.Config.Version, s.VaultSlug(), len(b.BlockSources), b.Config.DirectBlockFetch, b.Config.P2PEnabled, b.Config.SMBEnabled, b.Config.NFSEnabled)
 	}
 }
 
@@ -683,6 +687,12 @@ func (s *LocalServer) AllowWrite() bool {
 	return s.allowWrite
 }
 
+func (s *LocalServer) VaultSlug() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.vaultSlug
+}
+
 func (s *LocalServer) vaultInfoBySlug(vault string) *VaultInfo {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -707,6 +717,16 @@ func (s *LocalServer) currentVaultInfo() *VaultInfo {
 
 type ctxKeyExpectedLen struct{}
 
+func constantTimeBasicAuth(gotUser, gotPass, wantUser, wantPass string) bool {
+	uHashGot := sha256.Sum256([]byte(gotUser))
+	uHashWant := sha256.Sum256([]byte(wantUser))
+	pHashGot := sha256.Sum256([]byte(gotPass))
+	pHashWant := sha256.Sum256([]byte(wantPass))
+	uOK := subtle.ConstantTimeCompare(uHashGot[:], uHashWant[:]) == 1
+	pOK := subtle.ConstantTimeCompare(pHashGot[:], pHashWant[:]) == 1
+	return uOK && pOK
+}
+
 func isActiveBrowserContent(filePath, contentType string) bool {
 	ct := strings.ToLower(strings.TrimSpace(contentType))
 	if idx := strings.IndexByte(ct, ';'); idx >= 0 {
@@ -718,18 +738,21 @@ func isActiveBrowserContent(filePath, contentType string) bool {
 		strings.Contains(ct, "xml"),
 		strings.Contains(ct, "javascript"),
 		strings.Contains(ct, "ecmascript"),
-		ct == "application/x-shockwave-flash":
+		ct == "application/x-shockwave-flash",
+		ct == "application/pdf",
+		ct == "multipart/related",
+		ct == "message/rfc822":
 		return true
 	}
 	switch strings.ToLower(path.Ext(filePath)) {
-	case ".html", ".htm", ".xhtml", ".shtml", ".svg", ".svgz", ".xml", ".xsl", ".xslt", ".js", ".mjs", ".cjs", ".swf":
+	case ".html", ".htm", ".xhtml", ".shtml", ".svg", ".svgz", ".xml", ".xsl", ".xslt", ".js", ".mjs", ".cjs", ".swf", ".mht", ".mhtml", ".pdf":
 		return true
 	}
 	return false
 }
 
 // safeContentResponseWriter hardens GET/HEAD responses served on the same origin as /_api/*
-// against stored XSS from untrusted HTML/SVG/XML files.
+// against stored XSS and cross-site resource leaks.
 type safeContentResponseWriter struct {
 	http.ResponseWriter
 	reqPath     string
@@ -739,8 +762,9 @@ type safeContentResponseWriter struct {
 func (w *safeContentResponseWriter) applySafetyHeaders() {
 	h := w.Header()
 	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cross-Origin-Resource-Policy", "same-origin")
+	h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	if isActiveBrowserContent(w.reqPath, h.Get("Content-Type")) {
-		h.Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		if h.Get("Content-Disposition") == "" {
 			name := path.Base(w.reqPath)
 			if name == "" || name == "/" || name == "." {
@@ -768,11 +792,18 @@ func (w *safeContentResponseWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
-// Handler returns the local HTTP/WebDAV handler:
+// Handler returns the cached local HTTP/WebDAV handler:
 //   - /_status   -> local cache & sync JSON telemetry
 //   - /raw/...   -> raw .Aran manifest WebDAV (when mode is "both" or "raw")
 //   - /...       -> decrypted WebDAV (or raw when mode == "raw")
 func (s *LocalServer) Handler() http.Handler {
+	s.handlerOnce.Do(func() {
+		s.httpHandler = s.buildHandler()
+	})
+	return s.httpHandler
+}
+
+func (s *LocalServer) buildHandler() http.Handler {
 	davLogger := func(r *http.Request, err error) {
 		if err == nil || errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrNotFound) || errors.Is(err, context.Canceled) {
 			return
@@ -803,11 +834,15 @@ func (s *LocalServer) Handler() http.Handler {
 		// Optional Basic Auth if user explicitly enabled it (e.g. binding to 0.0.0.0)
 		if s.authUser != "" || s.authPass != "" {
 			u, p, ok := r.BasicAuth()
-			if !ok || u != s.authUser || p != s.authPass {
+			if !ok || !constantTimeBasicAuth(u, p, s.authUser, s.authPass) {
 				w.Header().Set("WWW-Authenticate", `Basic realm="Aran Local WebDAV"`)
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
+		}
+		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs == "cross-site" {
+			http.Error(w, "cross-site request blocked", http.StatusForbidden)
+			return
 		}
 
 		if r.URL.Path == "/_status" && r.Method == http.MethodGet {
@@ -900,7 +935,7 @@ func (f *localWebDAVFS) listDirCached(ctx context.Context, dirPath string) ([]Tr
 	f.srv.dirCacheMu.RUnlock()
 
 	// Lightweight listing without manifest bodies (manifests are fetched lazily and cached by ETag)
-	entries, err := f.srv.api.ListTree(ctx, f.srv.vaultSlug, dirPath, false)
+	entries, err := f.srv.api.ListTree(ctx, f.srv.VaultSlug(), dirPath, false)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return nil, os.ErrNotExist
@@ -979,14 +1014,14 @@ func (f *localWebDAVFS) lookupNode(ctx context.Context, name string) (*TreeNode,
 }
 
 func (f *localWebDAVFS) Mkdir(ctx context.Context, name string, _ os.FileMode) error {
-	if !f.srv.allowWrite {
+	if !f.srv.AllowWrite() {
 		return os.ErrPermission
 	}
 	norm, err := protocol.NormalizePath(name)
 	if err != nil || norm == "/" {
 		return os.ErrInvalid
 	}
-	if err := f.srv.api.Mkdir(ctx, f.srv.vaultSlug, norm); err != nil {
+	if err := f.srv.api.Mkdir(ctx, f.srv.VaultSlug(), norm); err != nil {
 		return err
 	}
 	f.srv.InvalidateTreeCache()
@@ -994,14 +1029,14 @@ func (f *localWebDAVFS) Mkdir(ctx context.Context, name string, _ os.FileMode) e
 }
 
 func (f *localWebDAVFS) RemoveAll(ctx context.Context, name string) error {
-	if !f.srv.allowWrite {
+	if !f.srv.AllowWrite() {
 		return os.ErrPermission
 	}
 	logical, _, err := f.toLogical(name)
 	if err != nil || logical == "/" {
 		return os.ErrPermission
 	}
-	if err := f.srv.api.DeleteNode(ctx, f.srv.vaultSlug, logical, true); err != nil {
+	if err := f.srv.api.DeleteNode(ctx, f.srv.VaultSlug(), logical, true); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return os.ErrNotExist
 		}
@@ -1012,7 +1047,7 @@ func (f *localWebDAVFS) RemoveAll(ctx context.Context, name string) error {
 }
 
 func (f *localWebDAVFS) Rename(ctx context.Context, oldName, newName string) error {
-	if !f.srv.allowWrite {
+	if !f.srv.AllowWrite() {
 		return os.ErrPermission
 	}
 	oldL, _, err := f.toLogical(oldName)
@@ -1023,7 +1058,7 @@ func (f *localWebDAVFS) Rename(ctx context.Context, oldName, newName string) err
 	if err != nil || newL == "/" {
 		return os.ErrInvalid
 	}
-	if err := f.srv.api.MoveNode(ctx, f.srv.vaultSlug, oldL, newL, true); err != nil {
+	if err := f.srv.api.MoveNode(ctx, f.srv.VaultSlug(), oldL, newL, true); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return os.ErrNotExist
 		}
@@ -1044,7 +1079,7 @@ func (f *localWebDAVFS) Stat(ctx context.Context, name string) (os.FileInfo, err
 func (f *localWebDAVFS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode) (webdav.File, error) {
 	isWrite := flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC) != 0
 	if isWrite {
-		if !f.srv.allowWrite {
+		if !f.srv.AllowWrite() {
 			return nil, os.ErrPermission
 		}
 		logical, _, err := f.toLogical(name)
@@ -1171,22 +1206,7 @@ func (s *LocalServer) openDecryptedReaderForVault(ctx context.Context, vault str
 	if err != nil {
 		return nil, err
 	}
-	var explicitKey, explicitPass []byte
-	if vi := s.vaultInfoBySlug(vault); vi != nil {
-		if vi.DefaultKey != "" {
-			explicitKey = []byte(vi.DefaultKey)
-		}
-		if manifest.KeyWrap != nil && manifest.KeyWrap.KEM != "" {
-			if strings.TrimSpace(vi.DefaultKEMPrivateKey) != "" {
-				explicitPass = []byte(strings.TrimSpace(vi.DefaultKEMPrivateKey))
-			} else if vi.DefaultPassword != "" {
-				explicitPass = []byte(vi.DefaultPassword)
-			}
-		} else if vi.DefaultPassword != "" {
-			explicitPass = []byte(vi.DefaultPassword)
-		}
-	}
-	effKey, err := aran.ResolveKey(explicitKey, manifest, explicitPass)
+	effKey, err := resolveVaultDecryptionKey(manifest, s.vaultInfoBySlug(vault), "", "", "")
 	if err != nil {
 		return nil, err
 	}
@@ -1483,9 +1503,7 @@ func (f *localWriteFile) targetVault() string {
 	if f.vault != "" {
 		return f.vault
 	}
-	f.fs.srv.mu.RLock()
-	defer f.fs.srv.mu.RUnlock()
-	return f.fs.srv.vaultSlug
+	return f.fs.srv.VaultSlug()
 }
 
 func (f *localWriteFile) commit() error {

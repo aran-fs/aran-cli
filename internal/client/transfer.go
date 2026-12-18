@@ -28,10 +28,11 @@ const (
 )
 
 var (
-	aranSchemeRe     = regexp.MustCompile(`(?i)(?:web\+|web%2b)?aran(?::\/\/|%3a%2f%2f)`)
-	cleanAranStartRe = regexp.MustCompile(`(?i)^(?:web\+)?aran://`)
-	pctEscapeRe      = regexp.MustCompile(`(?i)%[0-9a-f]{2}`)
-	blockHex40Re     = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
+	aranSchemeRe      = regexp.MustCompile(`(?i)(?:web\+|web%2b)?aran(?::\/\/|%3a%2f%2f)`)
+	aranSchemeStartRe = regexp.MustCompile(`(?i)^(?:web\+|web%2b)?aran(?::\/\/|%3a%2f%2f)`)
+	cleanAranStartRe  = regexp.MustCompile(`(?i)^(?:web\+)?aran://`)
+	pctEscapeRe       = regexp.MustCompile(`(?i)%[0-9a-f]{2}`)
+	blockHex40Re      = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 )
 
 // AranURLInfo holds the resolved components of an aran:// or web+aran:// link.
@@ -52,16 +53,34 @@ func IsAranURL(raw string) bool {
 
 func normalizeAranURLInput(raw string) string {
 	t := strings.TrimSpace(raw)
+	if !aranSchemeStartRe.MatchString(t) {
+		return t
+	}
 	for i := 0; i < 8; i++ {
 		before := t
 		if locs := aranSchemeRe.FindAllStringIndex(t, -1); len(locs) > 0 {
 			last := locs[len(locs)-1]
-			if last[0] > 0 {
-				t = t[last[0]:]
+			if last[0] > 0 && aranSchemeStartRe.MatchString(t) {
+				// Only strip doubled/nested aran:// prefixes at the start (e.g. aran://aran://host/...),
+				// never arbitrary substrings after a non-aran prefix.
+				prefix := t[:last[0]]
+				rest := prefix
+				allAranPrefixes := true
+				for rest != "" {
+					m := aranSchemeStartRe.FindStringIndex(rest)
+					if m == nil {
+						allAranPrefixes = false
+						break
+					}
+					rest = rest[m[1]:]
+				}
+				if allAranPrefixes {
+					t = t[last[0]:]
+				}
 			}
 		}
 		if !cleanAranStartRe.MatchString(t) && pctEscapeRe.MatchString(t) {
-			if decoded, err := url.PathUnescape(t); err == nil && decoded != t {
+			if decoded, err := url.PathUnescape(t); err == nil && decoded != t && aranSchemeStartRe.MatchString(strings.TrimSpace(decoded)) {
 				t = strings.TrimSpace(decoded)
 			}
 		}
@@ -70,6 +89,46 @@ func normalizeAranURLInput(raw string) string {
 		}
 	}
 	return t
+}
+
+// sanitizeDerivedFilename safely derives a single local filename from an untrusted URL path,
+// blocking Windows backslash traversal, drive prefixes, NUL/control bytes, and "." / "..".
+func sanitizeDerivedFilename(rawPath string) string {
+	normalized := strings.ReplaceAll(rawPath, "\\", "/")
+	name := strings.TrimSpace(path.Base(normalized))
+	if name == "" || name == "/" || name == "." || name == ".." {
+		return "download.bin"
+	}
+	if strings.ContainsAny(name, `/\:`+"\x00") || filepath.VolumeName(name) != "" {
+		return "download.bin"
+	}
+	for _, r := range name {
+		if r < 0x20 || r == 0x7f {
+			return "download.bin"
+		}
+	}
+	if strings.Trim(name, ". ") == "" {
+		return "download.bin"
+	}
+	if isWindowsReservedDeviceName(name) {
+		return "download.bin"
+	}
+	return name
+}
+
+func isWindowsReservedDeviceName(name string) bool {
+	base := strings.TrimRight(name, ". ")
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
 }
 
 // ParseAranURL parses an aran:// or web+aran:// link into HTTPS manifest and /meta block endpoints.
@@ -101,10 +160,10 @@ func ParseAranURL(raw string) (*AranURLInfo, error) {
 	}
 	manifestURL := "https://" + u.Host + escPath
 	blockBase := "https://" + u.Host + "/meta"
-	baseName := path.Base(u.Path)
+	baseName := sanitizeDerivedFilename(u.Path)
 	filename := baseName
 	if stripped, ok := protocol.StripAranSuffix(baseName); ok {
-		filename = stripped
+		filename = sanitizeDerivedFilename(stripped)
 	}
 	q := u.Query()
 	return &AranURLInfo{
@@ -201,7 +260,14 @@ func (f *localPoolBlockFetcher) FetchBlock(ctx context.Context, hash string) ([]
 		return nil, fmt.Errorf("invalid block hash %q", hash)
 	}
 	p := filepath.Join(f.dir, norm)
-	data, err := os.ReadFile(p)
+	var data []byte
+	var err error
+	if fp, openErr := os.Open(p); openErr != nil {
+		err = openErr
+	} else {
+		data, err = readBoundedBody(fp, -1, maxBlockTransferBytes)
+		_ = fp.Close()
+	}
 	if err == nil {
 		if aran.BlockHash(data) != norm {
 			log.Printf("[aran-client] local pool block %s corrupted (dir=%s); falling back=%v", shortHash(norm), f.dir, f.fallback != nil)
@@ -234,6 +300,7 @@ func resolveFetchSecret(keyOverride, passwordOverride, kemPrivOverride, urlKey, 
 	} else if urlKey != "" {
 		keyBytes = []byte(urlKey)
 	}
+	defer clear(keyBytes)
 
 	var passBytes []byte
 	if manifest != nil && manifest.KeyWrap != nil && manifest.KeyWrap.KEM != "" {
@@ -252,7 +319,16 @@ func resolveFetchSecret(keyOverride, passwordOverride, kemPrivOverride, urlKey, 
 			passBytes = []byte(urlPass)
 		}
 	}
-	return aran.ResolveKey(keyBytes, manifest, passBytes)
+	defer clear(passBytes)
+	resolved, err := aran.ResolveKey(keyBytes, manifest, passBytes)
+	if err != nil {
+		return nil, err
+	}
+	// Return an independent copy so deferred clear(keyBytes) cannot wipe the
+	// returned slice and callers clearing the returned key cannot mutate aran.DefaultKey.
+	out := make([]byte, len(resolved))
+	copy(out, resolved)
+	return out, nil
 }
 
 // FetchFromCDN downloads and decrypts a .Aran file using a CDN (default https://cdn.ivjn.cn/meta), BlockServer, or aran:// link.
@@ -293,11 +369,11 @@ func FetchFromCDN(ctx context.Context, opts FetchOptions) (*FetchResult, error) 
 			return nil, fmt.Errorf("download manifest %s: %w", redactSourceURL(fetchSrc), err)
 		}
 		if u, uErr := url.Parse(fetchSrc); uErr == nil {
-			inferredName = path.Base(u.Path)
+			inferredName = sanitizeDerivedFilename(u.Path)
 		}
 	} else {
 		isLocalManifest = true
-		rawManifest, err = os.ReadFile(fetchSrc)
+		rawManifest, err = readBoundedManifestFile(fetchSrc)
 		if err != nil {
 			return nil, fmt.Errorf("read local manifest %s: %w", fetchSrc, err)
 		}
@@ -306,13 +382,10 @@ func FetchFromCDN(ctx context.Context, opts FetchOptions) (*FetchResult, error) 
 
 	outPath := strings.TrimSpace(opts.OutputPath)
 	if outPath == "" {
-		name := inferredName
-		if name == "" || name == "/" || name == "." {
-			name = "download.bin"
-		}
+		name := sanitizeDerivedFilename(inferredName)
 		if !opts.Raw {
 			if stripped, ok := protocol.StripAranSuffix(name); ok {
-				name = stripped
+				name = sanitizeDerivedFilename(stripped)
 			}
 		} else if !protocol.HasAranSuffix(name) {
 			name += ".Aran"
@@ -665,7 +738,7 @@ func resolveVaultWriteOptions(vi *VaultInfo, methodOverride string, blockSizeOve
 		if blockSize <= 0 && vi.DefaultBlockSize > 0 {
 			blockSize = vi.DefaultBlockSize
 		}
-		if vi.DefaultKey != "" {
+		if vi.DefaultKey != "" && explicitKemPub == "" && explicitPw == "" {
 			keyBytes = []byte(vi.DefaultKey)
 		}
 	}
@@ -881,36 +954,11 @@ func DownloadFile(ctx context.Context, prof *Profile, opts DownloadOptions) (*Fe
 		return nil, fmt.Errorf("parse manifest: %w", err)
 	}
 
-	var keyBytes, passBytes []byte
-	if opts.Key != "" {
-		keyBytes = []byte(opts.Key)
-	} else if vi != nil && vi.DefaultKey != "" {
-		keyBytes = []byte(vi.DefaultKey)
-	}
-
-	if manifest.KeyWrap != nil && manifest.KeyWrap.KEM != "" {
-		switch {
-		case strings.TrimSpace(opts.KEMPrivateKey) != "":
-			passBytes = []byte(strings.TrimSpace(opts.KEMPrivateKey))
-		case vi != nil && strings.TrimSpace(vi.DefaultKEMPrivateKey) != "":
-			passBytes = []byte(strings.TrimSpace(vi.DefaultKEMPrivateKey))
-		case opts.Password != "":
-			passBytes = []byte(opts.Password)
-		case vi != nil && vi.DefaultPassword != "":
-			passBytes = []byte(vi.DefaultPassword)
-		}
-	} else {
-		if opts.Password != "" {
-			passBytes = []byte(opts.Password)
-		} else if vi != nil && vi.DefaultPassword != "" {
-			passBytes = []byte(vi.DefaultPassword)
-		}
-	}
-
-	resolvedKey, err := aran.ResolveKey(keyBytes, manifest, passBytes)
+	resolvedKey, err := resolveVaultDecryptionKey(manifest, vi, opts.Key, opts.Password, opts.KEMPrivateKey)
 	if err != nil {
 		return nil, fmt.Errorf("resolve decryption key: %w", err)
 	}
+	defer clear(resolvedKey)
 
 	fetcher := buildProfileFetcher(api, prof, bundle, vault)
 	defer fetcher.Close()
@@ -1175,14 +1223,14 @@ FeedLoop:
 	if finalWritten != manifest.Size {
 		return finalWritten, fmt.Errorf("downloaded size mismatch: got %d bytes, expected %d", finalWritten, manifest.Size)
 	}
+	if err := tmp.Sync(); err != nil {
+		return finalWritten, err
+	}
 	if err := tmp.Close(); err != nil {
 		return finalWritten, err
 	}
-	if err := os.Rename(tmpName, outPath); err != nil {
-		_ = os.Remove(outPath)
-		if err2 := os.Rename(tmpName, outPath); err2 != nil {
-			return finalWritten, fmt.Errorf("save output %s: %w", outPath, err2)
-		}
+	if err := renameAtomicWithRetry(tmpName, outPath); err != nil {
+		return finalWritten, fmt.Errorf("save output %s: %w", outPath, err)
 	}
 	success = true
 	if progress != nil && finalWritten > 0 {
@@ -1220,18 +1268,31 @@ func writeFileAtomic(outPath string, writeFn func(w io.Writer) (int64, error)) e
 	if _, err := writeFn(tmp); err != nil {
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, outPath); err != nil {
-		// On Windows os.Rename fails if outPath already exists; remove then rename.
-		_ = os.Remove(outPath)
-		if err2 := os.Rename(tmpName, outPath); err2 != nil {
-			return fmt.Errorf("save output %s: %w", outPath, err2)
-		}
+	if err := renameAtomicWithRetry(tmpName, outPath); err != nil {
+		return fmt.Errorf("save output %s: %w", outPath, err)
 	}
 	success = true
 	return nil
+}
+
+func renameAtomicWithRetry(tmpName, outPath string) error {
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		if err = os.Rename(tmpName, outPath); err == nil {
+			return nil
+		}
+		if os.PathSeparator != '\\' {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	return err
 }
 
 type uploadProgressReader struct {
@@ -1304,4 +1365,47 @@ func newUploadProgressReader(r io.Reader, total int64, progress io.Writer, worke
 		})
 	}
 	return pr, finish
+}
+
+// resolveVaultDecryptionKey resolves the effective decryption key for a vault manifest without
+// allowing a vault's DefaultKey to silently override an explicit manifest.Key or manifest.KeyWrap.
+func resolveVaultDecryptionKey(manifest *aran.Manifest, vi *VaultInfo, explicitKey, explicitPassword, explicitKEMPriv string) ([]byte, error) {
+	var keyBytes, passBytes []byte
+	if explicitKey != "" {
+		keyBytes = []byte(explicitKey)
+	} else if manifest != nil && manifest.Key == "" && manifest.KeyWrap == nil && vi != nil && vi.DefaultKey != "" {
+		keyBytes = []byte(vi.DefaultKey)
+	}
+	defer clear(keyBytes)
+
+	if manifest != nil && manifest.KeyWrap != nil && manifest.KeyWrap.KEM != "" {
+		switch {
+		case strings.TrimSpace(explicitKEMPriv) != "":
+			passBytes = []byte(strings.TrimSpace(explicitKEMPriv))
+		case vi != nil && strings.TrimSpace(vi.DefaultKEMPrivateKey) != "":
+			passBytes = []byte(strings.TrimSpace(vi.DefaultKEMPrivateKey))
+		case explicitPassword != "":
+			passBytes = []byte(explicitPassword)
+		case vi != nil && vi.DefaultPassword != "":
+			passBytes = []byte(vi.DefaultPassword)
+		}
+	} else {
+		switch {
+		case explicitPassword != "":
+			passBytes = []byte(explicitPassword)
+		case vi != nil && vi.DefaultPassword != "":
+			passBytes = []byte(vi.DefaultPassword)
+		}
+	}
+	defer clear(passBytes)
+
+	resolved, err := aran.ResolveKey(keyBytes, manifest, passBytes)
+	if err != nil {
+		return nil, err
+	}
+	// Return an independent copy so deferred clear(keyBytes) cannot wipe the
+	// returned slice and callers clearing the returned key cannot mutate aran.DefaultKey.
+	out := make([]byte, len(resolved))
+	copy(out, resolved)
+	return out, nil
 }

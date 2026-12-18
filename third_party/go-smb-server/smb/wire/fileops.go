@@ -222,7 +222,11 @@ func (r *WriteRequest) Parse(msg []byte) error {
 	r.Length = binary.LittleEndian.Uint32(b[4:8])
 	r.Offset = binary.LittleEndian.Uint64(b[8:16])
 	copy(r.FileId[:], b[16:32])
-	if dataOff+int(r.Length) > len(msg) {
+	if r.Length == 0 {
+		r.Data = nil
+		return nil
+	}
+	if dataOff < createBody+48 || uint64(dataOff)+uint64(r.Length) > uint64(len(msg)) {
 		return fmt.Errorf("wire: write data out of range")
 	}
 	r.Data = msg[dataOff : dataOff+int(r.Length)]
@@ -371,12 +375,16 @@ func (r *SetInfoRequest) Parse(msg []byte) error {
 	}
 	r.InfoType = b[2]
 	r.FileInfoClass = b[3]
-	bufLen := int(binary.LittleEndian.Uint32(b[4:8]))
-	bufOff := int(binary.LittleEndian.Uint16(b[8:10]))
-	if bufOff+bufLen > len(msg) {
+	bufLen := uint64(binary.LittleEndian.Uint32(b[4:8]))
+	bufOff := uint64(binary.LittleEndian.Uint16(b[8:10]))
+	if bufLen > 0 && (bufOff < uint64(createBody+32) || bufOff+bufLen > uint64(len(msg))) {
 		return fmt.Errorf("wire: set_info buffer out of range")
 	}
-	r.Buffer = msg[bufOff : bufOff+bufLen]
+	if bufLen == 0 {
+		r.Buffer = nil
+	} else {
+		r.Buffer = msg[int(bufOff) : int(bufOff+bufLen)]
+	}
 	copy(r.FileId[:], b[16:32])
 	return nil
 }

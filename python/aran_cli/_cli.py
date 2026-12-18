@@ -8,6 +8,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Mapping, NoReturn, Sequence
 
@@ -125,29 +126,58 @@ def run_aran_client(
     argv = [str(bin_path), *(sys.argv[1:] if args is None else args)]
     proc_env = dict(os.environ) if env is None else dict(env)
 
-    prev_sigint = None
-    if os.name == "nt":
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    saved_handlers: dict[int, object] = {}
+
+    if os.name == "nt" and is_main_thread:
         # Windows delivers CTRL_C_EVENT directly to the console group; let the Go binary
         # handle graceful unmount & shutdown without Python interrupting early.
-        prev_sigint = signal.getsignal(signal.SIGINT)
+        saved_handlers[signal.SIGINT] = signal.getsignal(signal.SIGINT)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
 
+    proc: subprocess.Popen[bytes] | None = None
     try:
         proc = subprocess.Popen(argv, cwd=cwd, env=proc_env)
+        if os.name != "nt" and is_main_thread:
+            for sig_name in ("SIGTERM", "SIGHUP"):
+                sig = getattr(signal, sig_name, None)
+                if sig is None:
+                    continue
+                saved_handlers[sig] = signal.getsignal(sig)
+
+                def _forward(signum: int, _frame: object, p: subprocess.Popen[bytes] = proc) -> None:
+                    try:
+                        p.send_signal(signum)
+                    except OSError:
+                        pass
+
+                signal.signal(sig, _forward)
+
         while True:
             try:
                 code = proc.wait()
                 break
             except KeyboardInterrupt:
-                if os.name != "nt":
+                is_tty = False
+                if sys.stdin is not None and not sys.stdin.closed:
+                    try:
+                        is_tty = bool(sys.stdin.isatty())
+                    except (AttributeError, ValueError, OSError):
+                        is_tty = False
+                if os.name != "nt" and not is_tty:
+                    # Only forward SIGINT when not attached to a foreground TTY;
+                    # on a foreground TTY the kernel already sent SIGINT to the process group.
                     try:
                         proc.send_signal(signal.SIGINT)
                     except OSError:
                         pass
         return 128 + (-code) if code < 0 else code
     finally:
-        if prev_sigint is not None:
-            signal.signal(signal.SIGINT, prev_sigint)
+        for sig, prev in saved_handlers.items():
+            try:
+                signal.signal(sig, prev)  # type: ignore[arg-type]
+            except (OSError, ValueError):
+                pass
 
 
 def main(argv: Sequence[str] | None = None) -> NoReturn:
@@ -161,6 +191,10 @@ def main(argv: Sequence[str] | None = None) -> NoReturn:
     cli_args = list(sys.argv[1:] if argv is None else argv)
 
     if os.name != "nt":
-        os.execv(str(bin_path), [str(bin_path), *cli_args])
+        try:
+            os.execv(str(bin_path), [str(bin_path), *cli_args])
+        except OSError as exc:
+            print(f"aran-cli: failed to execute {bin_path}: {exc}", file=sys.stderr)
+            raise SystemExit(126 if isinstance(exc, PermissionError) else 127) from exc
 
     raise SystemExit(run_aran_client(cli_args))
