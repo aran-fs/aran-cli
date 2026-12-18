@@ -1,3 +1,12 @@
+aran-cli (0.7.3-1) unstable; urgency=medium
+
+  * Comprehensive security, concurrency, protocol, and packaging hardening
+    across SMB2/3, NFSv3, WebDAV, WinFsp, Manager, transfer/pack/compact,
+    autonomy mesh, best-effort cache, diagnostics, and npm/PyPI/Linux
+    packaging pipelines.
+
+ -- Aran Maintainers <maintainers@aran.ivjn.us>  Fri, 18 Dec 2026 14:00:00 +0000
+
 aran-cli (0.7.2-1) unstable; urgency=medium
 
   * Harden block/manifest transfer retries, integrity error logging, and

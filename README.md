@@ -58,8 +58,8 @@ sudo dnf install aran-cli
 aran-cli --version
 
 # Direct .deb / .rpm from GitHub Releases (see packaging/linux/README.md)
-curl -fsSLO https://github.com/aran-fs/aran-cli/releases/download/v0.7.2/aran-cli_0.7.2_amd64.deb
-sudo apt install ./aran-cli_0.7.2_amd64.deb
+curl -fsSLO https://github.com/aran-fs/aran-cli/releases/download/v0.7.3/aran-cli_0.7.3_amd64.deb
+sudo apt install ./aran-cli_0.7.3_amd64.deb
 
 # Run directly with uvx (PyPI platform wheel — no Node.js required)
 uvx aran-cli --version

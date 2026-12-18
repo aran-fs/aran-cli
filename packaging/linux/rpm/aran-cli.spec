@@ -1,7 +1,7 @@
 %global debug_package %{nil}
 
 Name:           aran-cli
-Version:        0.7.2
+Version:        0.7.3
 Release:        1%{?dist}
 Summary:        Local cache client for Aran MetaServer (WebDAV, SMB2, NFSv3, P2P)
 
@@ -47,6 +47,9 @@ ln -sf aran-cli %{buildroot}%{_bindir}/aran-client
 %{_bindir}/aran-client
 
 %changelog
+* Fri Dec 18 2026 Aran Maintainers <maintainers@aran.ivjn.us> - 0.7.3-1
+- Comprehensive security, concurrency, SMB2/3, NFSv3, WebDAV, WinFsp, autonomy, cache, diagnostics, and packaging hardening
+
 * Sat Dec 12 2026 Aran Maintainers <maintainers@aran.ivjn.us> - 0.7.2-1
 - Harden block/manifest retries, integrity logging, singleflight cancellation isolation, and NFS/WinFsp write-open safety; add offline decrypt, remote fs commands, and opt-in debug/Sentry diagnostics
 

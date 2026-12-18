@@ -2,6 +2,15 @@
 
 All notable changes to `aran-cli` are documented in this file.
 
+## [0.7.3] - 2026-12-18
+
+### Fixed & Hardened
+- **SMB2/3 Server (`third_party/go-smb-server`) & Local Gateways**: Fixed SPNEGO DER length panic, oversized `SMB2 READ` OOM, `FileRenameInformation` uint32 wraparound, VFS path traversal, mid-frame timeout desync (`ErrIdleTimeout`), SMB3 encrypted compound session binding & fail-closed response sealing (compatible with `SigningRequired`), lock/ChangeNotify cleanup on rename/close, and mDNS compression pointer/length validation. Blocked unauthenticated non-loopback NFSv3 (including wildcard `:port`) and anonymous non-loopback SMB by default, and enabled SMB3 encryption on non-loopback authenticated shares.
+- **WebDAV / Manager / WinFsp / Mounts**: Enforced `Host` and `Sec-Fetch-Site: cross-site` checks across all Manager & WebDAV routes, constant-time Basic Auth, unconditional sandbox CSP on WebDAV downloads, strict `<profileDir>/logs/` confinement (including ancestor symlink validation) for `/_api/debug` `log_file`, WinFsp installer URL whitelist & file-lock anti-TOCTOU, and fixed `localWriteFile.targetVault` recursive `RLock` deadlock and concurrent `apiLogin`/`MountLocal` races.
+- **Transfers, Key Resolution, Packing & Offline Safety**: Hardened derived download filenames (blocking backslash/drive/control/Windows reserved device names), anchored `aran://` prefix normalization, prevented vault `DefaultKey` from overriding `manifest.Key`/`KeyWrap` (and copied resolved keys so `defer clear` never wipes caller keys or `aran.DefaultKey`), added `Sync` + atomic rename retries, added optimistic `If-Match` concurrency on remote compaction, and enforced pool containment + lockfiles for `--prune-unreferenced`.
+- **Autonomy Mesh, Best-Effort Cache, Diagnostics & CLI**: Upgraded autonomy KDF to 200k-round PBKDF2 with bounded cache, added beacon full-field HMAC + nonce replay protection + mTLS verification, eliminated best-effort cache budget TOCTOU via `committingBytes`, drained `UsageTracker` background flushes on close, hardened diagnostic secret/URL redaction and Sentry disable ordering, fixed `x509`/TLS retry classification, and added finite timeouts + custom transport preservation for block proxy clients.
+- **CI/CD, Launchers & Packaging**: Tightened workflow permissions and SemVer/tag validation with fail-closed `SHA256SUMS.txt` verification for PyPI/Linux packaging, embedded `dist/checksums.json` into `aran-cli-slim` with HTTPS-only/anti-downgrade/bounded downloads and cache re-verification, fixed POSIX TTY double `SIGINT` forwarding in npm/Python launchers, and hardened Homebrew/Linux packaging scripts.
+
 ## [0.7.2] - 2026-12-12
 
 ### Added

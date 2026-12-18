@@ -30,7 +30,7 @@ import (
 	"github.com/aran-fs/aran-cli/internal/client"
 )
 
-var version = "0.7.2"
+var version = "0.7.3"
 
 var (
 	cliDebugOverride   *bool
