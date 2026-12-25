@@ -27,16 +27,18 @@ Cross-platform local caching client for **Aran MetaServer** (`aran-client`), pow
   - **Homebrew** (`macOS` & `Linux`): `brew install aran-fs/tap/aran-cli` installs both `aran-cli` and `aran-client` natively from the official [aran-fs/homebrew-tap](https://github.com/aran-fs/homebrew-tap) tap.
   - **`uvx aran-cli`** (~3.3–4.2 MB per platform): Native platform-specific wheels on PyPI (`win_amd64`, `win_arm64`, `macosx_11_0_arm64`, `macosx_10_15_x86_64`, `manylinux`/`musllinux` `x86_64` & `aarch64`) — `uvx` downloads only your platform's binary.
   - **`npx aran-cli`** (~23 MB): Self-contained single npm package bundling all 6 platform binaries (`win32`/`darwin`/`linux` × `x64`/`arm64`) — works purely through npm / npmmirror without GitHub access.
-  - **`npx aran-cli-slim`** (~4.5 KB): Lightweight launcher that downloads only your platform's binary on first run from GitHub Releases with **fail-closed `SHA256SUMS.txt` verification** and local caching (supports `ARAN_DOWNLOAD_BASE_URL` mirrors).
+  - **`npx aran-cli-slim`** (~4.5 KB): Lightweight launcher that downloads only your platform's binary on first run from GitHub Releases over HTTPS with **embedded `dist/checksums.json` + fail-closed `SHA256SUMS.txt` verification** and cached binary re-verification (supports HTTPS `ARAN_DOWNLOAD_BASE_URL` mirrors).
 - **Native mounting without `rclone`**:
-  - **Windows**: Native WinFsp direct mount (`go-winfsp`, no 50 MB WebClient limit, smooth GB-scale video seeking) + guided WinFsp installer.
+  - **Windows**: Native WinFsp direct mount (`go-winfsp`, no 50 MB WebClient limit, smooth GB-scale video seeking) + guided Authenticode-verified WinFsp installer.
   - **macOS**: Native `mount_webdav` / built-in NFSv3 / built-in SMB2/3 + native Apple Silicon menu bar tray.
   - **Linux**: Built-in NFSv3 / `davfs2` / `gio` / optional `rclone`.
-- **Direct CLI file & offline tools**:
-  - `fetch` / `decrypt`: Decrypt & download `.Aran` files offline from a local pool (`--pool`, auto-detects sibling `meta/`) or online from `https://cdn.ivjn.cn/meta` (fallback `https://cdn.ivjn.us/meta`), custom HTTP mirrors, BlockServer, or `aran://` links (supports `--kem-private-key` / `--kem-private-key-file` / `--password-file` / env vars).
-  - `keygen` / `encrypt` / `inspect` / `verify`: Offline FIPS 203 `ML-KEM-768/1024` key generation (`0600` private key file), local `AES-GCM-DET` encrypted pool creation, manifest inspection, and SHA-1 integrity verification.
-  - `ls` / `upload` / `download` / `mkdir` / `mv` / `rm`: List, encrypt + deduplicate upload (with live progress, Vault ML-KEM defaults, and `--method AES-GCM-DET`), cached download, and remote directory management against MetaServer after logging in.
-- **Multi-protocol local server**: Local WebDAV (decrypted `/` & raw `/raw/` + Range 206), built-in SMB2/3, built-in NFSv3, P2P UDP swarm acceleration & seeding, and local Web UI (`/_ui/` with per-upload cipher selector).
+- **Direct CLI file, packing & offline tools (default 4-thread concurrency + retries)**:
+  - `fetch` / `decrypt`: Parallel multi-threaded (`-j 4`) decrypt & download of `.Aran` files offline from a local pool (`--pool`, auto-detects sibling `meta/`) or online from `https://cdn.ivjn.cn/meta` (fallback `https://cdn.ivjn.us/meta`), custom HTTP mirrors, BlockServer, or `aran://` links (with exponential-backoff retries and `--kem-private-key` / `--kem-private-key-file` / `--password-file` / env vars).
+  - `keygen` / `encrypt` / `inspect` / `verify`: Offline FIPS 203 `ML-KEM-768/1024` key generation (`0600` private key file), local `AES-GCM-DET` encrypted pool creation, manifest inspection, and parallel SHA-1 integrity verification.
+  - `pack` / `compact` / `unpack`: Protocol-native `@offset` sub-block packing (`hybrid` / `ffd` / `stream`), folder compaction (`--dry-run` / `--prune-unreferenced`), and standalone file unpacking.
+  - `ls` / `upload` / `download` / `mkdir` / `mv` / `rm` / `warm`: List, encrypt + deduplicate upload (with live progress, `--pack`, Vault ML-KEM defaults, and `--method AES-GCM-DET`), cached parallel download, pre-warming, and remote directory management against MetaServer after logging in.
+- **Multi-protocol local server, Best-Effort Cache & Regional Autonomy**:
+  - Local WebDAV (decrypted `/` & raw `/raw/` + Range 206), built-in SMB2/3 single share (`aran`: `\` + `\raw`, mDNS discovery, SMB3 encryption on authenticated non-loopback shares), built-in NFSv3 (loopback-only by default), P2P UDP swarm acceleration & seeding, Best-Effort Disk Cache, LAN Regional Autonomy / Domain Acceleration & Collaboration, and local Web UI (`/_ui/` with per-upload cipher selector).
 
 ---
 
@@ -129,7 +131,9 @@ npx aran-cli
 npx aran-cli mount --mount X: --driver winfsp
 npx aran-cli winfsp install   # guided official WinFsp MSI installer if not present
 
-# Headless server / NAS (non-loopback bindings require --auth user:pass)
+# Headless server / NAS (non-loopback WebDAV/UI requires --auth user:pass;
+# non-loopback SMB requires smb_user/smb_pass and enables SMB3 encryption;
+# non-loopback NFSv3 is blocked by default unless ARAN_ALLOW_NONLOOPBACK_NFS=1)
 npx aran-cli config set --smb true --nfs true --p2p true
 npx aran-cli ui --no-open --listen 0.0.0.0:18080 --auth admin:strongpass
 ```

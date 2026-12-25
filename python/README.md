@@ -35,6 +35,11 @@ uvx aran-cli encrypt ./video.mp4 --method AES-GCM-DET --kem-public-key-file ./ke
 uvx aran-cli inspect ./video.mp4.Aran
 uvx aran-cli verify ./video.mp4.Aran
 
+# Pack small files & tails offline into shared 4MB blocks, compact, or unpack
+uvx aran-cli pack ./photos -o ./photos-aran --method AES-GCM-DET --strategy hybrid
+uvx aran-cli compact ./photos-aran --dry-run
+uvx aran-cli unpack ./photos-aran/thumb.jpg.Aran -o ./thumb-standalone.jpg.Aran
+
 # Decrypt offline directly from local pool (auto-detects ./meta/ or pass --pool)
 uvx aran-cli decrypt ./video.mp4.Aran --kem-private-key-file ./kem.priv -o ./video-restored.mp4
 
@@ -49,17 +54,25 @@ uvx aran-cli fetch aran://cdn.ivjn.cn/path/to/demo.mp4.Aran --kem-private-key-fi
 # Login and sync cloud config from MetaServer
 uvx aran-cli login --server https://meta.ivjn.us --email you@example.com
 
-# List files
+# List & manage remote directories/files
 uvx aran-cli ls /
+uvx aran-cli mkdir /videos
+uvx aran-cli mv /videos/old.mp4 /videos/demo.mp4
+uvx aran-cli rm /videos/tmp.txt
 
-# Encrypt, deduplicate & upload a local file to your vault
+# Encrypt, deduplicate & upload a local file or packed directory (default 4 threads)
 uvx aran-cli upload ./demo.mp4 /videos/demo.mp4 --method AES-GCM-DET
+uvx aran-cli upload --pack ./photos /photos --strategy hybrid
+uvx aran-cli compact /photos --dry-run
 
 # Download & decrypt a remote file (local cache -> P2P -> CDN/BlockServer -> proxy)
 uvx aran-cli download /videos/demo.mp4 ./demo.mp4
+
+# Pre-warm a file or directory into local cache / CDN edge
+uvx aran-cli warm /videos/ --mode local
 ```
 
-### 3. System tray, local WebDAV / SMB2 / NFSv3 & drive mount
+### 3. System tray, local WebDAV / SMB2 / NFSv3, cache & autonomy
 
 ```bash
 # Start system tray + local Web UI (default when no args are given)
@@ -72,6 +85,11 @@ uvx aran-cli serve
 uvx aran-cli mount --mount X: --driver winfsp
 uvx aran-cli winfsp status
 uvx aran-cli winfsp install
+
+# Best-Effort Cache, Regional Autonomy & Opt-in Debug / Sentry
+uvx aran-cli cache policy --enabled true --target 80 --strategy head --head-blocks 2
+uvx aran-cli autonomy status
+uvx aran-cli debug status
 ```
 
 ## Supported Platforms
@@ -95,3 +113,6 @@ exit_code = run_aran_client(["--version"])
 
 - `ARAN_CLIENT_BINARY`: Override the resolved binary path with a custom local `aran-client` executable.
 - `ARAN_KEY` / `ARAN_PASSWORD` / `ARAN_KEM_PUBLIC_KEY` / `ARAN_KEM_PRIVATE_KEY`: Supply secrets out-of-band without exposing them on the command line.
+- `ARAN_TOKEN` / `ARAN_AUTH`: MetaServer API token / local HTTP Basic Auth credentials (`user:pass`).
+- `ARAN_DEBUG` / `ARAN_DEBUG_LOG_FILE` / `ARAN_SENTRY_ENABLED` / `ARAN_SENTRY_DSN` / `ARAN_SENTRY_ENV`: Opt-in debug logging and Sentry error reporting (both disabled by default).
+- `ARAN_ALLOW_NONLOOPBACK_NFS=1`: Explicitly allow unauthenticated NFSv3 on non-loopback addresses (trusted LAN only).

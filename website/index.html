@@ -590,29 +590,29 @@
             <div class="card-icon">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
             </div>
-            <h3 data-i18n="f3_t">双层缓存 + P2P 加速</h3>
-            <p data-i18n="f3_d">内存 + 磁盘双层本地缓存搭配智能顺序预读；多节点 P2P UDP 协同传输与块源自动竞速，所有密文块自动校验完整性。</p>
+            <h3 data-i18n="f3_t">尽力缓存 + 自治域协同 + P2P</h3>
+            <p data-i18n="f3_d">内存 + 磁盘双层 LRU 缓存支持动态磁盘占比水位与尽力缓存（首包/热度/随机）；局域网自治域 mTLS 加速、上传中协同与多副本区域自治，搭配 P2P UDP 竞速与全块 SHA-1 完整性校验。</p>
           </div>
           <div class="card">
             <div class="card-icon">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
             </div>
             <h3 data-i18n="f4_t">多协议本地网关</h3>
-            <p data-i18n="f4_d">单个客户端即可同时提供本地 WebDAV、SMB2/3 共享与 NFSv3 服务，并附带直观的本地 Web 控制台，轻松适配 Infuse、Kodi、Apple TV 等终端。</p>
+            <p data-i18n="f4_d">单个客户端同时提供本地 WebDAV、单共享 SMB2/3（mDNS 自动发现 + 非回环 SMB3 加密）与 NFSv3 服务，并附带本地 Web 控制台，轻松适配 Infuse、Kodi、VLC、Apple TV 等终端。</p>
           </div>
           <div class="card">
             <div class="card-icon">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>
             </div>
             <h3 data-i18n="f5_t">开箱即用的全平台分发</h3>
-            <p data-i18n="f5_d">原生支持 PyPI（uvx 按平台轮子仅 3–4 MB）、Homebrew Tap、Ubuntu 官方 Launchpad PPA、Fedora / EPEL COPR、npm（npx 全量/轻量版）与 GitHub Releases 独立二进制及 .deb/.rpm。</p>
+            <p data-i18n="f5_d">原生支持 PyPI（uvx 按平台轮子仅 3–4 MB）、Homebrew Tap、Ubuntu 官方 Launchpad PPA、Fedora / EPEL COPR、npm（npx 全量/轻量校验版）与 GitHub Releases 独立二进制及 .deb/.rpm。</p>
           </div>
           <div class="card">
             <div class="card-icon">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
             </div>
-            <h3 data-i18n="f6_t">命令行直连上传下载</h3>
-            <p data-i18n="f6_d">登录云端后通过 ls / upload / download 一行命令完成加密分块上传与高速下载；亦支持独立解析 .Aran 清单从任意块源离线解密拉取。</p>
+            <h3 data-i18n="f6_t">多线程 CLI 传输与小文件拼块</h3>
+            <p data-i18n="f6_d">默认 4 线程并发与指数退避重试，支持 ls / mkdir / mv / rm / upload / download / warm 云端管理，以及协议原生 @offset 小文件打包（pack / compact / unpack）与离线加解密（keygen / encrypt / decrypt / verify）。</p>
           </div>
         </div>
       </div>
@@ -630,8 +630,8 @@
           <div class="qs-tabs" role="tablist">
             <button class="cmd-tab active" role="tab" aria-selected="true" data-qs="install" type="button" data-i18n="qt_install">1. 全平台安装渠道</button>
             <button class="cmd-tab" role="tab" aria-selected="false" data-qs="auth" type="button" data-i18n="qt_auth">2. 登录后上传与下载</button>
-            <button class="cmd-tab" role="tab" aria-selected="false" data-qs="mount" type="button" data-i18n="qt_mount">3. 挂载磁盘 &amp; 托盘常驻</button>
-            <button class="cmd-tab" role="tab" aria-selected="false" data-qs="fetch" type="button" data-i18n="qt_fetch">4. 离线清单直连解密</button>
+            <button class="cmd-tab" role="tab" aria-selected="false" data-qs="mount" type="button" data-i18n="qt_mount">3. 挂载磁盘、缓存与自治域</button>
+            <button class="cmd-tab" role="tab" aria-selected="false" data-qs="fetch" type="button" data-i18n="qt_fetch">4. 离线工具与拼块解密</button>
             <button class="cmd-tab" role="tab" aria-selected="false" data-qs="sdk" type="button" data-i18n="qt_sdk">5. 五语言 SDK (Go / Rust / Android / Python / JS)</button>
           </div>
 
@@ -653,7 +653,7 @@ sudo apt update &amp;&amp; sudo apt install aran-cli
 sudo dnf copr enable ivjnus/aran-cli
 sudo dnf install aran-cli
 
-# Node.js / npx（全量离线版 / 4.5 KB 轻量按需版）
+# Node.js / npx（全量离线版 / 4.5 KB 轻量校验版）
 npx aran-cli --version
 npx aran-cli-slim --version</code></pre>
             </div>
@@ -664,55 +664,67 @@ npx aran-cli-slim --version</code></pre>
             <div class="code-block">
               <button class="btn btn-sm copy-abs" data-copy-target="code-auth" type="button" data-i18n="copy">复制</button>
               <pre><code id="code-auth" data-i18n="code_auth"># 1. 登录云端账号并自动同步仓库与块源配置
-npx aran-cli login --server https://meta.ivjn.us --email you@example.com
+aran-cli login --server https://meta.ivjn.us --email you@example.com
 
-# 2. 列出云端目录与文件
-npx aran-cli ls /
+# 2. 列出并管理云端目录与文件
+aran-cli ls /
+aran-cli mkdir /videos
+aran-cli mv /videos/old.mp4 /videos/demo.mp4
 
-# 3. 加密分块、自动去重并上传本地文件
-npx aran-cli upload ./demo.mp4 /videos/demo.mp4
+# 3. 加密分块、自动去重并上传（默认 4 线程；支持 --pack 合并小文件与尾部）
+aran-cli upload ./demo.mp4 /videos/demo.mp4 --method AES-GCM-DET
+aran-cli upload --pack ./photos /photos --strategy hybrid
+aran-cli compact /photos --dry-run
 
-# 4. 下载并实时解密云端文件（优先命中本地缓存与 P2P 加速）
-npx aran-cli download /videos/demo.mp4 ./demo-downloaded.mp4
+# 4. 多线程下载解密与目录预热（优先命中本地缓存、自治域与 P2P）
+aran-cli download /videos/demo.mp4 ./demo-downloaded.mp4
+aran-cli warm /videos/ --mode local
 
 # 仅导出原始 .Aran 清单文件
-npx aran-cli download --raw /videos/demo.mp4 ./demo.mp4.Aran</code></pre>
+aran-cli download --raw /videos/demo.mp4 ./demo.mp4.Aran</code></pre>
             </div>
-            <p class="qs-note" data-i18n-html="qs_auth_note">支持多仓库切换（<code>--vault &lt;slug&gt;</code>）、后量子封装（<code>--kem-public-key</code> / <code>keygen</code>）、离线工具（<code>encrypt</code> / <code>inspect</code> / <code>verify</code>）、自定义加密算法（<code>--method AES-GCM-DET|AES-GCM|AES|SM4|NONE</code>）和分块大小（<code>--block-size 4MB</code>）。</p>
+            <p class="qs-note" data-i18n-html="qs_auth_note">支持多仓库切换（<code>--vault &lt;slug&gt;</code>）、后量子封装（<code>--kem-public-key-file</code> / <code>keygen</code>）、并发调优（<code>-j 4</code>）、自定义加密算法（<code>--method AES-GCM-DET|AES-GCM|AES|SM4|NONE</code>）与按需调试日志（<code>--debug</code> / <code>debug set</code>，默认关闭）。</p>
           </div>
 
           <div class="qs-panel" id="qs-mount">
             <div class="code-block">
               <button class="btn btn-sm copy-abs" data-copy-target="code-mount" type="button" data-i18n="copy">复制</button>
               <pre><code id="code-mount" data-i18n="code_mount"># 方式 1：启动系统托盘 + 本地 Web 控制台，在界面中一键挂载磁盘
-npx aran-cli
+aran-cli
 
 # 方式 2：直接通过命令行独立挂载 Windows 原生 WinFsp 盘符（无 50MB 限制）
-npx aran-cli mount --driver winfsp --mount X:
+aran-cli mount --driver winfsp --mount X:
+aran-cli winfsp install   # Windows 尚未安装 WinFsp 时一键引导安装（签名校验）
 
-# 若 Windows 尚未安装 WinFsp，可一键引导安装官方驱动
-npx aran-cli winfsp install
+# 尽力缓存策略（head / usage / random）与局域网自治域状态
+aran-cli cache policy --enabled true --target 80 --strategy head --head-blocks 2
+aran-cli autonomy status
+aran-cli autonomy set --enabled true --replicas 2 --generate-id
 
-# 无头服务器 / NAS：同时启用 WebDAV + SMB2/3 + NFSv3 + P2P 加速
-npx aran-cli config set --smb true --nfs true --p2p true
-npx aran-cli ui --no-open --listen 0.0.0.0:18080 --auth admin:strongpass</code></pre>
+# 无头服务器 / NAS：启用 WebDAV + SMB2/3 + NFSv3 + P2P（非回环监听强制认证/SMB3 加密）
+aran-cli config set --smb true --nfs true --p2p true
+aran-cli ui --no-open --listen 0.0.0.0:18080 --auth admin:strongpass</code></pre>
             </div>
-            <p class="qs-note" data-i18n-html="qs_mount_note">若托盘已在运行，可直接在托盘菜单或本地 Web 控制台内挂载；独立命令行挂载时也可通过 <code>--listen 127.0.0.1:18081</code> 指定独立端口。监听非本机地址时需传入 <code>--auth user:pass</code>。</p>
+            <p class="qs-note" data-i18n-html="qs_mount_note">若托盘已在运行，可直接在托盘菜单或本地 Web 控制台内挂载。监听非本机地址时 WebDAV/UI 强制要求 <code>--auth user:pass</code>，SMB 强制配置账密并启用 SMB3 加密，NFSv3 默认仅限回环（可信局域网需显式设置 <code>ARAN_ALLOW_NONLOOPBACK_NFS=1</code>）。</p>
           </div>
 
           <div class="qs-panel" id="qs-fetch">
             <div class="code-block">
               <button class="btn btn-sm copy-abs" data-copy-target="code-fetch" type="button" data-i18n="copy">复制</button>
-              <pre><code id="code-fetch" data-i18n="code_fetch"># 方式 A：使用本地 .Aran 清单，从指定块源拉取密文块并实时解密
-npx aran-cli fetch --cdn https://your-block-cdn.example.com -o ./demo.mp4 ./demo.mp4.Aran
+              <pre><code id="code-fetch" data-i18n="code_fetch"># 离线后量子加密、校验与小文件拼块（无需登录）
+aran-cli keygen --kem ml-kem-768 --out-pub ./kem.pub --out-priv ./kem.priv
+aran-cli encrypt ./secret.zip --method AES-GCM-DET --kem-public-key-file ./kem.pub -o ./secret.zip.Aran
+aran-cli pack ./photos -o ./photos-aran --method AES-GCM-DET --strategy hybrid
+aran-cli verify ./secret.zip.Aran
 
-# 方式 B：直接传入远程 .Aran 清单 URL 或 aran:// 链接（也可用 4.5 KB 的 aran-cli-slim）
-npx aran-cli-slim fetch aran://your-block-cdn.example.com/demo.mp4.Aran -o ./demo.mp4
+# 离线从本地 meta/ 块池解密（自动探测相邻 meta/ 或传入 --pool）
+aran-cli decrypt ./secret.zip.Aran --kem-private-key-file ./kem.priv -o ./secret-restored.zip
 
-# 若清单启用了口令或 ML-KEM 后量子保护：
-npx aran-cli fetch --cdn https://your-block-cdn.example.com --kem-private-key-file ./kem.priv -o ./secret.zip ./secret.zip.Aran</code></pre>
+# 在线从 HTTPS CDN 或 aran:// 链接并行拉取解密（也可用 4.5 KB 的 npx aran-cli-slim）
+aran-cli fetch ./demo.mp4.Aran --cdn https://cdn.ivjn.cn/meta -o ./demo.mp4
+npx aran-cli-slim fetch aran://cdn.ivjn.cn/path/to/demo.mp4.Aran -o ./demo.mp4</code></pre>
             </div>
-            <p class="qs-note" data-i18n-html="qs_fetch_note">无需登录账号，兼容任意静态 HTTP 块源或对象存储，内置本地块缓存与原子写盘保护。</p>
+            <p class="qs-note" data-i18n-html="qs_fetch_note">无需登录账号，默认 4 线程并发 + 失败退避重试，兼容任意静态 HTTP 块源或对象存储，内置本地块缓存与原子写盘保护。</p>
           </div>
 
           <div class="qs-panel" id="qs-sdk">
@@ -722,7 +734,7 @@ npx aran-cli fetch --cdn https://your-block-cdn.example.com --kem-private-key-fi
 go get github.com/aran-fs/aran-core
 
 # Rust SDK (Cargo.toml)
-aran-core = { git = "https://github.com/aran-fs/aran-core.git", tag = "v0.2.1" }
+aran-core = "0.2.1"
 
 # Android / Kotlin SDK (Gradle)
 implementation 'org.fos.aran:aran:0.2.1'
@@ -733,7 +745,7 @@ pip install aran-core
 # JavaScript / TypeScript SDK (npm, zero-dependency ESM/CJS/Browser)
 npm install @aran-fs/core</code></pre>
             </div>
-            <p class="qs-note" data-i18n-html="qs_sdk_note"><code>aran-core</code> 统一提供 Go、Rust、Android/Kotlin、Python 与 JS/TS 五套开源 SDK，全部对齐 <code>AES-GCM</code> / <code>AES-GCM-DET</code> 与 FIPS 203 <code>ML-KEM-768/1024</code> 标准测试向量。</p>
+            <p class="qs-note" data-i18n-html="qs_sdk_note"><code>aran-core</code> 统一提供 Go、Rust、Android/Kotlin、Python 与 JS/TS 五套开源 SDK，全面对齐 <code>AES-GCM</code> / <code>AES-GCM-DET</code>、FIPS 203 <code>ML-KEM-768/1024</code> 与 <code>@offset</code> 子块切片标准测试向量。</p>
           </div>
         </div>
       </div>
@@ -752,18 +764,18 @@ npm install @aran-fs/core</code></pre>
             <h4 data-i18n="a1_t">客户端与本地挂载 (aran-cli)</h4>
             <ul>
               <li data-i18n="a1_1">一行命令零安装启动（桌面托盘 + 本地 Web 控制台）</li>
-              <li data-i18n="a1_2">原生 WinFsp / WebDAV / SMB2 / NFSv3 多协议挂载</li>
-              <li data-i18n="a1_3">内存 + 磁盘双层块缓存与大文件顺序预读</li>
-              <li data-i18n="a1_4">命令行直连上传、下载与离线清单解密</li>
+              <li data-i18n="a1_2">原生 WinFsp / WebDAV / SMB2/3 (mDNS) / NFSv3 多协议挂载</li>
+              <li data-i18n="a1_3">双层缓存、尽力缓存策略与局域网自治域 mTLS 加速/协同</li>
+              <li data-i18n="a1_4">多线程 CLI 上传下载、小文件拼块打包与离线清单解密</li>
             </ul>
           </div>
           <div class="arch-col">
             <span class="arch-step">02 · CORE ENGINE</span>
             <h4 data-i18n="a2_t">多语言核心引擎 (aran-core)</h4>
             <ul>
-              <li data-i18n="a2_1">.Aran 清单解析与流式随机加解密引擎</li>
-              <li data-i18n="a2_2">高命中率二级 LRU 块缓存与完整性校验</li>
-              <li data-i18n="a2_3">P2P UDP 节点协同传输与限速做种</li>
+              <li data-i18n="a2_1">.Aran 清单解析、@offset 子块切片与流式随机加解密引擎</li>
+              <li data-i18n="a2_2">高命中率二级 LRU 块缓存（支持磁盘占比水位）与完整性校验</li>
+              <li data-i18n="a2_3">P2P UDP 节点协同传输、坏块归因与限速做种</li>
               <li data-i18n="a2_4">Go / Rust / Android / Python / JS 五端开源 SDK</li>
             </ul>
           </div>
@@ -791,7 +803,7 @@ npm install @aran-fs/core</code></pre>
         <div class="grid-2">
           <div class="card">
             <h3>github.com/aran-fs/aran-core</h3>
-            <p data-i18n="r1_d">五语言公共核心库（Go / Rust / Android / Python / JS）：统一实现 .Aran 分块认证加密、后量子 ML-KEM 密钥封装、二级块缓存与 P2P UDP 协同传输。</p>
+            <p data-i18n="r1_d">五语言公共核心库（Go / Rust / Android / Python / JS）：统一实现 .Aran 分块认证加密、@offset 子块切片与拼块、后量子 ML-KEM 密钥封装、二级块缓存与 P2P UDP 协同传输。</p>
             <div class="repo-meta">
               <span class="pill">Go</span>
               <span class="pill">Rust</span>
@@ -803,7 +815,7 @@ npm install @aran-fs/core</code></pre>
             <div style="display:flex;gap:10px;flex-wrap:wrap">
               <a class="btn btn-sm btn-primary" href="https://github.com/aran-fs/aran-core" target="_blank" rel="noopener">GitHub Repo</a>
               <a class="btn btn-sm" href="https://pkg.go.dev/github.com/aran-fs/aran-core" target="_blank" rel="noopener">Go</a>
-              <a class="btn btn-sm" href="https://github.com/aran-fs/aran-core/tree/main/rust-sdk" target="_blank" rel="noopener">Rust</a>
+              <a class="btn btn-sm" href="https://crates.io/crates/aran-core" target="_blank" rel="noopener">crates.io</a>
               <a class="btn btn-sm" href="https://github.com/aran-fs/aran-core/tree/main/android-sdk" target="_blank" rel="noopener">Android</a>
               <a class="btn btn-sm" href="https://pypi.org/project/aran-core/" target="_blank" rel="noopener">PyPI: aran-core</a>
               <a class="btn btn-sm" href="https://www.npmjs.com/package/@aran-fs/core" target="_blank" rel="noopener">npm: @aran-fs/core</a>
@@ -867,9 +879,6 @@ npm install @aran-fs/core</code></pre>
         cta_start: "Get Started",
         cta_meta: "Open Cloud Console",
         cta_dl: "Download Client",
-        cmd_full: "Launch Client",
-        cmd_slim: "Slim (4.5 KB)",
-        cmd_mount: "Mount Drive",
         copy: "Copy",
         copied: "Copied",
         copy_failed: "Failed",
@@ -883,41 +892,41 @@ npm install @aran-fs/core</code></pre>
         f1_d: "Supports AES-GCM, AES-GCM-DET (authenticated dedup), SM4, AES-256-CBC, plus password and FIPS 203 ML-KEM-768/1024 post-quantum key wrapping with instant video seeking.",
         f2_t: "Native Cross-Platform Drive Mounts",
         f2_d: "Native WinFsp local drives on Windows without the 50 MB file cap, native Finder mounting & menu bar tray on macOS, and built-in NFSv3 & desktop mounts on Linux.",
-        f3_t: "Two-Tier Cache + P2P Acceleration",
-        f3_d: "Memory and disk LRU caching with smart sequential prefetching. Races UDP P2P peers against block storage on cache misses while verifying every block's integrity.",
+        f3_t: "Best-Effort Cache + Autonomy + P2P",
+        f3_d: "Memory & disk LRU caching with dynamic volume watermarks and best-effort fill (head/usage/random), LAN mTLS domain acceleration, in-flight collaboration, multi-replica regional autonomy, and UDP P2P swarming.",
         f4_t: "Multi-Protocol Local Gateway",
-        f4_d: "Serve local WebDAV, SMB2/3 shares, NFSv3, and an intuitive local Web console from a single client — seamlessly compatible with Infuse, Kodi, and Apple TV.",
+        f4_d: "Serve local WebDAV, single-share SMB2/3 (mDNS discovery + SMB3 encryption on non-loopback shares), NFSv3, and a local Web console — compatible with Infuse, Kodi, VLC, and Apple TV.",
         f5_t: "Ready Out of the Box",
-        f5_d: "Install anywhere via PyPI (uvx platform wheels ~3–4 MB), Homebrew Tap, Ubuntu Launchpad PPA, Fedora / EPEL COPR, npm (npx full or 4.5 KB slim), or standalone GitHub Release binaries & .deb/.rpm packages.",
-        f6_t: "Direct CLI File Transfers",
-        f6_d: "Log in for one-command ls, deduplicated encrypted upload, and cached download — or use fetch offline to decrypt .Aran manifests directly from any block source.",
+        f5_d: "Install anywhere via PyPI (uvx platform wheels ~3–4 MB), Homebrew Tap, Ubuntu Launchpad PPA, Fedora / EPEL COPR, npm (npx full or 4.5 KB verified slim), or standalone GitHub Release binaries & .deb/.rpm packages.",
+        f6_t: "Parallel CLI & Sub-Block Packing",
+        f6_d: "Default 4-thread transfers with backoff retries for ls / mkdir / mv / rm / upload / download / warm, protocol-native @offset packing (pack / compact / unpack), and offline PQC tools (keygen / encrypt / decrypt / verify).",
         qs_title: "Up and Running in 30 Seconds",
         qs_desc: "Install via uvx (PyPI), Homebrew, Ubuntu PPA, Fedora / EPEL COPR, npx (npm), or standalone binaries.",
         qt_install: "1. Install Everywhere",
         qt_auth: "2. Login, Upload & Download",
-        qt_mount: "3. Drive Mount & System Tray",
-        qt_fetch: "4. Direct Manifest Decrypt",
+        qt_mount: "3. Mount, Cache & Autonomy",
+        qt_fetch: "4. Offline Tools & Packing",
         qt_sdk: "5. 5-Language SDKs (Go / Rust / Android / Python / JS)",
-        code_install: "# PyPI / uvx (zero-compile native platform wheel, ~3.5 MB)\nuvx aran-cli --version\nuv tool install aran-cli\n\n# macOS / Linux (Homebrew)\nbrew install aran-fs/tap/aran-cli\n\n# Ubuntu 22.04 / 24.04 / 26.04 (Launchpad PPA, amd64 & arm64)\nsudo add-apt-repository ppa:aran-fs/aran-cli\nsudo apt update && sudo apt install aran-cli\n\n# Fedora / RHEL / Rocky / AlmaLinux (Fedora COPR, x86_64 & aarch64)\nsudo dnf copr enable ivjnus/aran-cli\nsudo dnf install aran-cli\n\n# Node.js / npx (offline all-in-one or 4.5 KB slim)\nnpx aran-cli --version\nnpx aran-cli-slim --version",
+        code_install: "# PyPI / uvx (zero-compile native platform wheel, ~3.5 MB)\nuvx aran-cli --version\nuv tool install aran-cli\n\n# macOS / Linux (Homebrew)\nbrew install aran-fs/tap/aran-cli\n\n# Ubuntu 22.04 / 24.04 / 26.04 (Launchpad PPA, amd64 & arm64)\nsudo add-apt-repository ppa:aran-fs/aran-cli\nsudo apt update && sudo apt install aran-cli\n\n# Fedora / RHEL / Rocky / AlmaLinux (Fedora COPR, x86_64 & aarch64)\nsudo dnf copr enable ivjnus/aran-cli\nsudo dnf install aran-cli\n\n# Node.js / npx (offline all-in-one or 4.5 KB verified slim)\nnpx aran-cli --version\nnpx aran-cli-slim --version",
         qs_install_note: "All distribution channels install both <code>aran-cli</code> and <code>aran-client</code>. Standalone binaries, <code>.deb</code>, <code>.rpm</code>, and vendored source archives are also published on GitHub Releases.",
-        code_auth: "# 1. Log in and sync vault & block source config\nnpx aran-cli login --server https://meta.ivjn.us --email you@example.com\n\n# 2. List cloud directories and files\nnpx aran-cli ls /\n\n# 3. Encrypt, deduplicate, and upload a local file\nnpx aran-cli upload ./demo.mp4 /videos/demo.mp4\n\n# 4. Download & decrypt (uses local cache & P2P acceleration)\nnpx aran-cli download /videos/demo.mp4 ./demo-downloaded.mp4\n\n# Export raw .Aran manifest only\nnpx aran-cli download --raw /videos/demo.mp4 ./demo.mp4.Aran",
-        code_mount: "# Option 1: Launch system tray + local Web UI and mount from the UI\nnpx aran-cli\n\n# Option 2: Standalone native WinFsp mount on Windows (no 50 MB limit)\nnpx aran-cli mount --driver winfsp --mount X:\n\n# Guided WinFsp driver installer on Windows\nnpx aran-cli winfsp install\n\n# Headless server / NAS: enable WebDAV + SMB2/3 + NFSv3 + P2P\nnpx aran-cli config set --smb true --nfs true --p2p true\nnpx aran-cli ui --no-open --listen 0.0.0.0:18080 --auth admin:strongpass",
-        code_fetch: "# Option A: Decrypt using a local .Aran manifest from any block source\nnpx aran-cli fetch --cdn https://your-block-cdn.example.com -o ./demo.mp4 ./demo.mp4.Aran\n\n# Option B: Fetch directly from an aran:// link or remote manifest URL (or 4.5 KB aran-cli-slim)\nnpx aran-cli-slim fetch aran://your-block-cdn.example.com/demo.mp4.Aran -o ./demo.mp4\n\n# With passphrase or post-quantum ML-KEM protection:\nnpx aran-cli fetch --cdn https://your-block-cdn.example.com --kem-private-key-file ./kem.priv -o ./secret.zip ./secret.zip.Aran",
-        qs_auth_note: "Supports multi-vault (<code>--vault &lt;slug&gt;</code>), post-quantum wrapping (<code>--kem-public-key</code> / <code>keygen</code>), offline tools (<code>encrypt</code> / <code>inspect</code> / <code>verify</code>), custom ciphers (<code>--method AES-GCM-DET|AES-GCM|AES|SM4|NONE</code>), and chunk sizes (<code>--block-size 4MB</code>).",
-        qs_mount_note: "If the tray app is already running, mount directly from the tray menu or local Web UI — or pass <code>--listen 127.0.0.1:18081</code> for a standalone mount. Binding non-loopback addresses requires <code>--auth user:pass</code>.",
-        qs_fetch_note: "No account login needed. Compatible with any static HTTP block source or object storage, with local caching and atomic file writes.",
-        qs_sdk_note: "<code>aran-core</code> provides Go, Rust, Android/Kotlin, Python, and JS/TS SDKs — all aligned on <code>AES-GCM</code> / <code>AES-GCM-DET</code> and FIPS 203 <code>ML-KEM-768/1024</code> canonical test vectors.",
+        code_auth: "# 1. Log in and sync vault & block source config\naran-cli login --server https://meta.ivjn.us --email you@example.com\n\n# 2. List and manage cloud directories & files\naran-cli ls /\naran-cli mkdir /videos\naran-cli mv /videos/old.mp4 /videos/demo.mp4\n\n# 3. Encrypt, deduplicate & upload (4 threads default; --pack merges small files/tails)\naran-cli upload ./demo.mp4 /videos/demo.mp4 --method AES-GCM-DET\naran-cli upload --pack ./photos /photos --strategy hybrid\naran-cli compact /photos --dry-run\n\n# 4. Parallel download & pre-warming (hits local cache, autonomy peers & P2P first)\naran-cli download /videos/demo.mp4 ./demo-downloaded.mp4\naran-cli warm /videos/ --mode local\n\n# Export raw .Aran manifest only\naran-cli download --raw /videos/demo.mp4 ./demo.mp4.Aran",
+        code_mount: "# Option 1: Launch system tray + local Web UI and mount from the UI\naran-cli\n\n# Option 2: Standalone native WinFsp mount on Windows (no 50 MB limit)\naran-cli mount --driver winfsp --mount X:\naran-cli winfsp install   # Guided Authenticode-verified WinFsp installer\n\n# Best-effort cache (head / usage / random) & LAN regional autonomy\naran-cli cache policy --enabled true --target 80 --strategy head --head-blocks 2\naran-cli autonomy status\naran-cli autonomy set --enabled true --replicas 2 --generate-id\n\n# Headless server / NAS: WebDAV + SMB2/3 + NFSv3 + P2P (non-loopback enforces auth/SMB3)\naran-cli config set --smb true --nfs true --p2p true\naran-cli ui --no-open --listen 0.0.0.0:18080 --auth admin:strongpass",
+        code_fetch: "# Offline post-quantum encrypt, verify & sub-block pack (no login required)\naran-cli keygen --kem ml-kem-768 --out-pub ./kem.pub --out-priv ./kem.priv\naran-cli encrypt ./secret.zip --method AES-GCM-DET --kem-public-key-file ./kem.pub -o ./secret.zip.Aran\naran-cli pack ./photos -o ./photos-aran --method AES-GCM-DET --strategy hybrid\naran-cli verify ./secret.zip.Aran\n\n# Decrypt offline from a local meta/ block pool (auto-detects sibling meta/ or --pool)\naran-cli decrypt ./secret.zip.Aran --kem-private-key-file ./kem.priv -o ./secret-restored.zip\n\n# Fetch & decrypt online from HTTPS CDN or aran:// link (or 4.5 KB npx aran-cli-slim)\naran-cli fetch ./demo.mp4.Aran --cdn https://cdn.ivjn.cn/meta -o ./demo.mp4\nnpx aran-cli-slim fetch aran://cdn.ivjn.cn/path/to/demo.mp4.Aran -o ./demo.mp4",
+        qs_auth_note: "Supports multi-vault (<code>--vault &lt;slug&gt;</code>), post-quantum wrapping (<code>--kem-public-key-file</code> / <code>keygen</code>), concurrency tuning (<code>-j 4</code>), custom ciphers (<code>--method AES-GCM-DET|AES-GCM|AES|SM4|NONE</code>), and opt-in diagnostics (<code>--debug</code> / <code>debug set</code>, off by default).",
+        qs_mount_note: "If the tray app is already running, mount directly from the tray menu or local Web UI. Non-loopback listeners require <code>--auth user:pass</code> for WebDAV/UI, credentials + SMB3 encryption for SMB, and explicit <code>ARAN_ALLOW_NONLOOPBACK_NFS=1</code> on a trusted LAN for NFSv3.",
+        qs_fetch_note: "No account login needed. Default 4-thread parallel fetches with backoff retries, compatible with any static HTTP block source or object storage, with local caching and atomic writes.",
+        qs_sdk_note: "<code>aran-core</code> provides Go, Rust, Android/Kotlin, Python, and JS/TS SDKs — all aligned on <code>AES-GCM</code> / <code>AES-GCM-DET</code>, FIPS 203 <code>ML-KEM-768/1024</code>, and <code>@offset</code> sub-block slicing canonical test vectors.",
         arch_title: "Clean, Layered Open-Source Architecture",
         arch_desc: "Metadata, encrypted blocks, and client decryption are decoupled so one encrypted dataset powers desktop drives, media gateways, mobile apps, and P2P.",
         a1_t: "Client & Local Mounts (aran-cli)",
         a1_1: "Zero-install launch with system tray & local Web console",
-        a1_2: "Native WinFsp, WebDAV, SMB2/3, and NFSv3 mounts",
-        a1_3: "Memory + disk tiered caching & sequential prefetching",
-        a1_4: "Direct CLI upload, download, and offline manifest decryption",
+        a1_2: "Native WinFsp, WebDAV, SMB2/3 (mDNS), and NFSv3 mounts",
+        a1_3: "Tiered & best-effort cache plus LAN mTLS autonomy acceleration",
+        a1_4: "Parallel CLI transfers, sub-block packing, and offline decryption",
         a2_t: "Multi-Language Core (aran-core)",
-        a2_1: ".Aran manifest parsing & streaming random-access crypto",
-        a2_2: "High-hit-rate two-tier LRU block cache & integrity verification",
-        a2_3: "P2P UDP peer swarm acceleration & rate-limited seeding",
+        a2_1: ".Aran manifest parsing, @offset sub-block slicing & streaming crypto",
+        a2_2: "Two-tier LRU block cache (with volume % watermarks) & SHA-1 checks",
+        a2_3: "P2P UDP peer swarm, corruption blame attribution & rate-limited seeding",
         a2_4: "Native Go, Rust, Android/Kotlin, Python, and JS/TS SDKs",
         a3_t: "Metadata & Elastic Block Storage",
         a3_1: "MetaServer: multi-tenant directory tree, permissions & share links",
@@ -926,7 +935,7 @@ npm install @aran-fs/core</code></pre>
         a3_4: "Dual View: live decrypted access & raw .Aran manifest export",
         repo_title: "Aran-FS Open-Source Ecosystem",
         repo_desc: "All core libraries and clients are MIT licensed — transparent, self-hostable, and ready to integrate.",
-        r1_d: "Five-language core libraries (Go / Rust / Android / Python / JS) implementing .Aran AEAD encryption, FIPS 203 ML-KEM key wrap, tiered block caching, and UDP P2P swarming.",
+        r1_d: "Five-language core libraries (Go / Rust / Android / Python / JS) implementing .Aran AEAD encryption, @offset sub-block slicing & packing, FIPS 203 ML-KEM key wrap, tiered block caching, and UDP P2P swarming.",
         r2_d: "Cross-platform desktop & CLI client with native drive mounts, WebDAV / SMB2 / NFSv3 local gateway, system tray, and local Web console — distributed via PyPI (uvx), Homebrew, Ubuntu PPA, Fedora COPR, and npm."
       }
     };

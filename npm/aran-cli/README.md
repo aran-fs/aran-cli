@@ -35,10 +35,13 @@ npx aran-cli fetch aran://cdn.ivjn.cn/path/to/demo.mp4.Aran --kem-private-key-fi
 # Login and sync cloud config from MetaServer
 npx aran-cli login --server https://meta.ivjn.us --email you@example.com
 
-# List files
+# List & manage remote directories/files
 npx aran-cli ls /
+npx aran-cli mkdir /videos
+npx aran-cli mv /videos/old.mp4 /videos/demo.mp4
+npx aran-cli rm /videos/tmp.txt
 
-# Upload a local file (encrypts + deduplicates blocks + saves .Aran manifest)
+# Upload a local file (4-thread parallel encrypt + deduplicate + .Aran manifest)
 npx aran-cli upload ./demo.mp4 /videos/demo.mp4 --method AES-GCM-DET
 
 # Batch-upload a folder while packing small files & file tails into shared 4MB blocks
@@ -48,14 +51,14 @@ npx aran-cli upload --pack ./photos /photos --strategy hybrid
 npx aran-cli compact /photos --dry-run
 npx aran-cli compact /photos
 
-# Download & decrypt a remote file
+# Download & decrypt a remote file (default 4-thread parallel block download)
 npx aran-cli download /videos/demo.mp4 ./demo.mp4
 
 # Warm a file or folder recursively into local cache (or --mode cdn/both)
 npx aran-cli warm /videos/ --mode local
 ```
 
-### 3. System tray, local WebDAV & drive mount
+### 3. System tray, local WebDAV / SMB2 / NFSv3, cache & autonomy
 
 ```bash
 # Start system tray + local Web UI (default when no args are given)
@@ -64,12 +67,17 @@ npx aran-cli
 # Start local cached WebDAV / SMB2 / NFSv3 + Web UI
 npx aran-cli serve
 
-# Mount as a local drive (Windows: native WinFsp / WebClient; macOS: mount_webdav; Linux: davfs2 / gio / rclone)
+# Mount as a local drive (Windows: native WinFsp / WebClient; macOS: mount_webdav; Linux: NFSv3 / davfs2 / gio / rclone)
 npx aran-cli mount --mount X: --driver winfsp
 
 # Check or install WinFsp on Windows
 npx aran-cli winfsp status
 npx aran-cli winfsp install
+
+# Best-Effort Cache, Regional Autonomy & Opt-in Debug / Sentry
+npx aran-cli cache policy --enabled true --target 80 --strategy head --head-blocks 2
+npx aran-cli autonomy status
+npx aran-cli debug status
 ```
 
 ## Global Install
@@ -102,3 +110,6 @@ const code = await runAranClient(["--version"]);
 
 - `ARAN_CLIENT_BINARY`: Override the resolved binary path with a custom local `aran-client` executable.
 - `ARAN_KEY` / `ARAN_PASSWORD` / `ARAN_KEM_PUBLIC_KEY` / `ARAN_KEM_PRIVATE_KEY`: Supply secrets out-of-band without exposing them on the command line (alongside `--password-file`, `--kem-public-key-file`, and `--kem-private-key-file`).
+- `ARAN_TOKEN` / `ARAN_AUTH`: MetaServer API token / local HTTP Basic Auth credentials (`user:pass`).
+- `ARAN_DEBUG` / `ARAN_DEBUG_LOG_FILE` / `ARAN_SENTRY_ENABLED` / `ARAN_SENTRY_DSN` / `ARAN_SENTRY_ENV`: Opt-in debug logging and Sentry error reporting (both disabled by default).
+- `ARAN_ALLOW_NONLOOPBACK_NFS=1`: Explicitly allow unauthenticated NFSv3 on non-loopback addresses (trusted LAN only).
